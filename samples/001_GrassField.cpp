@@ -5,7 +5,7 @@
  * LICENSE file in the root directory of this source tree.
  */
 
-// Vegetation demo: 1M grass blades + procedural trees.
+// Vegetation demo: a 16 km landscape covered with GPU-driven grass + procedural trees.
 //
 // Tree generation and rendering follow "Real-Time GPU Tree Generation" (Kuth et al., HPG 2025):
 //  - Weber-Penn stem levels with curvature, clones (splits), phyllotaxis, crown shapes and upward attraction
@@ -23,6 +23,13 @@
 //  - physically based sky and aerial perspective (Hillaire 2020): transmittance, multiple scattering, sky-view and
 //    aerial perspective LUTs
 //  - camera-relative rendering and reversed-Z with an infinite far plane
+//
+// Grass (GPU-driven, mesh shaders; Ghost of Tsushima-style distance thinning):
+//  - a grid of 4x4 m tiles around the camera; a task shader thread culls a tile against the frustum and picks its blade LOD
+//  - mesh shaders generate blades from per-tile hashes, so no blade data is stored and blades are stable under motion
+//  - density follows the ground area covered by a pixel (about one blade per pixel, more when seen from above);
+//    thinned out blades grow wider to keep coverage, and distant blades lean away from a camera looking down
+//  - density and height follow the terrain: slope, altitude, forest mask, snow line and seasonal snow
 
 #include "VulkanApp.h"
 
@@ -32,10 +39,8 @@
 #include <string>
 #include <thread>
 
-constexpr uint32_t kNumBlades = 1000000;
 constexpr float kFieldSize = 20.0f;
 constexpr uint32_t kWindTexSize = 256;
-constexpr uint32_t kBladesPerStrip = 7;
 constexpr uint32_t kMSAASamples = 4;
 constexpr float kNearPlane = 0.1f;
 
@@ -84,7 +89,6 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   float time;
   uint windTex;
   uint windSamp;
-  float fieldSize;
   uint texShadow;
   uint sampShadow;
   uint texSSAO;
@@ -94,7 +98,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   float leafLodDist; // distance where leaf thinning starts
   // terrain
   uint texHeight;    // near heightmap (R32F, mipmapped)
-  uint texAttrib;    // near attributes: r = curvature, g = forest, b = rock breakup
+  uint texAttrib;    // near attributes: r = curvature, g = forest, b = rock breakup, a = tan(slope) / 4
   uint texHeightFar;
   uint texAttribFar;
   uint sampTerrain;
@@ -147,7 +151,7 @@ layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
 layout (set = 0, binding = 1) uniform sampler   kSamplers[];
 
 vec2 sampleWind(PerFrame pf, vec2 xz) {
-  vec2 uv = xz / (2.0 * pf.fieldSize) + 0.5;
+  vec2 uv = xz / 128.0; // the wind texture is periodic and tiles the world every 128 m
   return textureLod(nonuniformEXT(sampler2D(kTextures2D[pf.windTex], kSamplers[pf.windSamp])), uv, 0.0).xy;
 }
 )";
@@ -389,24 +393,27 @@ vec2 hash2(vec2 p) {
   return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
 }
 
-float gradientNoise(vec2 p) {
+// periodic: the lattice wraps every 'period' cells, so the wind texture tiles
+float gradientNoise(vec2 p, float period) {
   vec2 i = floor(p);
   vec2 f = fract(p);
+  vec2 i1 = mod(i + 1.0, period);
+  i = mod(i, period);
   // quintic Hermite for C2 continuity (no jerky derivative discontinuities)
   vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
 
-  return mix(mix(dot(hash2(i + vec2(0.0, 0.0)), f - vec2(0.0, 0.0)),
-                 dot(hash2(i + vec2(1.0, 0.0)), f - vec2(1.0, 0.0)), u.x),
-             mix(dot(hash2(i + vec2(0.0, 1.0)), f - vec2(0.0, 1.0)),
-                 dot(hash2(i + vec2(1.0, 1.0)), f - vec2(1.0, 1.0)), u.x), u.y);
+  return mix(mix(dot(hash2(vec2(i.x, i.y)), f - vec2(0.0, 0.0)),
+                 dot(hash2(vec2(i1.x, i.y)), f - vec2(1.0, 0.0)), u.x),
+             mix(dot(hash2(vec2(i.x, i1.y)), f - vec2(0.0, 1.0)),
+                 dot(hash2(vec2(i1.x, i1.y)), f - vec2(1.0, 1.0)), u.x), u.y);
 }
 
-float fbm(vec2 p) {
+float fbm(vec2 p, float period) {
   float value = 0.0;
   float amplitude = 0.5;
   float frequency = 1.0;
   for (int i = 0; i < 5; i++) {
-    value += amplitude * gradientNoise(p * frequency);
+    value += amplitude * gradientNoise(p * frequency, period * frequency);
     frequency *= 2.0;
     amplitude *= 0.5;
   }
@@ -420,27 +427,31 @@ void main() {
 
   vec2 uv = vec2(pos) / float(pc.texSize);
 
+  // integer frequencies keep the texture periodic
+  float windFreq = max(round(pc.windFreq), 1.0);
+  float gustFreq = max(round(pc.gustFreq), 1.0);
+
   // wind direction vector
   vec2 windDir = vec2(pc.windDirX, pc.windDirY);
   vec2 windPerp = vec2(-windDir.y, windDir.x); // perpendicular for cross-flow
 
   // scroll noise along wind direction
   float scrollT = pc.time * pc.windSpeed * 0.15;
-  vec2 windUV = uv * pc.windFreq + windDir * scrollT + windPerp * scrollT * 0.3;
+  vec2 windUV = uv * windFreq + windDir * scrollT + windPerp * scrollT * 0.3;
 
   // domain warp: distort sampling coords with high-freq noise scaled by wind strength
   // produces turbulent eddies at strong wind (Ghost of Tsushima technique)
   float warpScale = 0.4 * pc.windStrength;
-  vec2 warpUV = uv * pc.windFreq * 3.0 + windDir * pc.time * 0.2;
-  vec2 warp = vec2(gradientNoise(warpUV), gradientNoise(warpUV + vec2(7.3, 2.9)));
+  vec2 warpUV = uv * windFreq * 3.0 + windDir * pc.time * 0.2;
+  vec2 warp = vec2(gradientNoise(warpUV, 3.0 * windFreq), gradientNoise(warpUV + vec2(7.3, 2.9), 3.0 * windFreq));
   windUV += warp * warpScale;
 
-  float noiseX = fbm(windUV);
-  float noiseZ = fbm(windUV + vec2(5.2, 1.3));
+  float noiseX = fbm(windUV, windFreq);
+  float noiseZ = fbm(windUV + vec2(5.2, 1.3), windFreq);
 
   // broad rolling gusts (low frequency, slow movement)
-  vec2 gustUV = uv * pc.gustFreq + windDir * pc.time * 0.07;
-  float gust = fbm(gustUV + vec2(17.0, 31.0));
+  vec2 gustUV = uv * gustFreq + windDir * pc.time * 0.07;
+  float gust = fbm(gustUV + vec2(17.0, 31.0), gustFreq);
   gust = smoothstep(-0.3, 0.6, gust); // soft gust envelope
 
   // directional base wind + noise variation + gusts along wind direction
@@ -722,7 +733,7 @@ void main() {
                  (1.0 - smoothstep(0.7, 1.0, slope)) * smoothstep(150.0, 450.0, length(p));
 
   float breakup = fbmValue(p * 0.02, 4) * 0.5 + 0.5;
-  imageStore(kTextures2DInOut[pc.texOut], xy, vec4(curv, forest, breakup, 1.0));
+  imageStore(kTextures2DInOut[pc.texOut], xy, vec4(curv, forest, breakup, clamp(slope * 0.25, 0.0, 1.0)));
 }
 )";
 
@@ -865,11 +876,6 @@ void main() {
   rockAmount = max(rockAmount, smoothstep(2100.0, 2500.0, h + 200.0 * breakup) * smoothstep(0.03, 0.15, slope));
   albedo = mix(albedo, rock, rockAmount);
   N = normalize(N + 0.45 * rockAmount * rockBump(v_WorldPos, N, footprint));
-
-  // bare soil under the grass field (the grass blades cover it)
-  float cell = hashCell(ivec2(floor(xz * 4.0)));
-  float field = 1.0 - smoothstep(pc.perFrame.fieldSize - 1.0, pc.perFrame.fieldSize + 2.0, max(abs(xz.x), abs(xz.y)));
-  albedo = mix(albedo, mix(vec3(0.28, 0.20, 0.10), vec3(0.35, 0.25, 0.12), cell), field);
 
   // snow: seasonal cover everywhere plus the snow line on the mountains; it slides off steep rock
   float snowLine = smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup + 120.0 * n0 + 400.0 * max(curvature, 0.0));
@@ -1307,177 +1313,361 @@ void main() {
 }
 )";
 
-// Grass vertex shader: instanced 7-vertex triangle strips
-// Manually declares bindless texture arrays for vertex-stage texture sampling
-const char* codeGrassVS = R"(
-layout (location=0) out vec3 v_Color;
-layout (location=1) out float v_AO;
-layout (location=2) out vec3 v_Normal;
-layout (location=3) out float v_BendAmount;
-layout (location=4) out vec4 v_ShadowCoords;
-layout (location=5) out vec3 v_WorldPos;
+// Shared GLSL: grass push constants (injected as %GRASS_PC%), mirrored by GrassPushConstants
+const char* codeGrassPC = R"(
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  uvec2 counters;        // GrassCounters: drawn blades per pass
+  ivec2 tileOrigin;      // the tile grid around the camera
+  uint gridSize;
+  uint counterSlot;
+  float tileSize;        // meters
+  float density;         // blades per square meter up close
+  float bladesPerPixel;  // target blade density on screen, the world density follows the pixel footprint
+  float range;           // no grass beyond
+  vec2 lodDist;          // 3 -> 2 -> 1 blade segments
+  float maxWidening;     // thinned out blades get wider to keep the coverage, up to this factor
+  float pixelAngle;      // main camera: angle covered by a pixel (radians)
+} pc;
+)";
 
-struct GrassBlade {
-  float posX, posZ;
-  float height, width;
-  float lean, phase;
-  float stiffness;
-  float colorVariation;
-  float curvature; // natural rest bend amount
-  float posY;      // terrain height at the root
+// Shared GLSL: GPU-driven grass on a grid of tiles around the camera (injected as %GRASS_FUNC%)
+// Every tile hashes its own blade candidates; candidate i survives while i < density * area * keep(distance) * cover,
+// so blades are stable under camera motion and thin out smoothly (Ghost of Tsushima: fewer, wider blades far away).
+// Needs %CONSTS%, %HASH_FUNC%, %TERRAIN_FUNC%, kTextures2D[], kSamplers[] and the grass push constants below.
+const char* codeGrassFunc = R"(
+const uint kBladesPerGroup = 32u;
+const uint kTilesPerTask = 32u;
+
+struct GrassTile {
+  ivec2 tile;
+  uint numBlades;  // candidates processed in this tile
+  uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices)
+  uint firstGroup; // first mesh workgroup of this tile
 };
+
+struct GrassPayload {
+  GrassTile tiles[kTilesPerTask];
+  uint numTiles;
+};
+
+// x = how much grass grows here [0..1], y = blade height multiplier
+vec2 grassCover(vec2 p, float h) {
+  vec4 a = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texAttrib], kSamplers[pc.perFrame.sampTerrain])),
+                      p / (2.0 * kWorldHalf) + 0.5, 0.0);
+  float curvature = a.r * 2.0 - 1.0;
+  float forest = a.g;
+  float breakup = a.b - 0.5;
+  float tanSlope = a.a * 4.0;
+  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  // no grass on rock (same rule as the terrain material, slightly earlier), above the alpine zone and the snow line
+  float cover = 1.0 - smoothstep(0.12, 0.34, slope + 0.12 * breakup - 0.25 * curvature);
+  float alpine = smoothstep(1450.0, 1900.0, h + 300.0 * breakup);
+  cover *= 1.0 - smoothstep(2000.0, 2300.0, h + 200.0 * breakup);
+  cover *= 1.0 - smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup);
+  cover *= (1.0 - 0.7 * forest) * (1.0 - 0.4 * alpine);
+  cover *= clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
+  cover *= 1.0 - terrainFarBlend(p);
+  cover *= 1.0 - 0.5 * pc.perFrame.snow; // seasonal snow buries the short grass
+  float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x);
+  heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
+  return vec2(cover, heightScale);
+}
+
+// Fraction of the candidates kept at distance d, where cosView = cosine between the view ray and the vertical.
+// The density follows the ground area covered by a pixel, (d * pixelAngle)^2 / cosView: about the same number of blades
+// per pixel at any distance, and many more when the ground is seen from above. At grazing angles every blade covers more
+// pixels with its height, so the footprint stretch is limited.
+float grassKeep(float d, float cosView) {
+  float pixel = d * pc.pixelAngle;
+  float footprint = pixel * pixel / max(cosView, 0.15);
+  return min(pc.bladesPerPixel / (pc.density * footprint + 1e-9), 1.0);
+}
+
+)";
+
+// Grass task shader: one thread per tile; culls tiles, picks the blade LOD and launches one mesh workgroup per 32 blades
+const char* codeGrassTask = R"(
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+
+%PER_FRAME%
+%GRASS_PC%
+%CONSTS%
+%HASH_FUNC%
+%TERRAIN_FUNC%
+%GRASS_FUNC%
+
+taskPayloadSharedEXT GrassPayload payload;
+
+shared uint sNumTiles;
+shared uint sGroups[kTilesPerTask];
+
+// conservative frustum test of a camera-relative box against the current pass (camera or light)
+bool boxVisible(vec3 bmin, vec3 bmax) {
+  mat4 vp = pc.perFrame.proj * pc.perFrame.view;
+  uint outside = 63u;
+  for (int i = 0; i != 8; i++) {
+    vec3 c = vec3((i & 1) != 0 ? bmax.x : bmin.x, (i & 2) != 0 ? bmax.y : bmin.y, (i & 4) != 0 ? bmax.z : bmin.z);
+    vec4 p = vp * vec4(c, 1.0);
+    uint o = 0u;
+    if (p.x < -p.w) o |= 1u;
+    if (p.x > p.w) o |= 2u;
+    if (p.y < -p.w) o |= 4u;
+    if (p.y > p.w) o |= 8u;
+    if (p.z < 0.0) o |= 16u;
+    if (p.z > p.w) o |= 32u;
+    outside &= o;
+  }
+  return outside == 0u;
+}
+
+void main() {
+  if (gl_LocalInvocationIndex == 0u)
+    sNumTiles = 0u;
+  barrier();
+
+  uint i = gl_GlobalInvocationID.x;
+  uint groups = 0u;
+  GrassTile tile;
+  if (i < pc.gridSize * pc.gridSize) {
+    tile.tile = pc.tileOrigin + ivec2(i % pc.gridSize, i / pc.gridSize);
+    float T = pc.tileSize;
+    vec2 o = vec2(tile.tile) * T;
+    vec3 cam = pc.perFrame.cameraPos.xyz;
+    float hmin = 1e9;
+    float hmax = -1e9;
+    float coverMax = 0.0;
+    for (int k = 0; k != 5; k++) {
+      vec2 p = o + (k == 4 ? vec2(0.5 * T) : vec2(k & 1, k >> 1) * T);
+      float h = terrainHeight(p, 1.0);
+      hmin = min(hmin, h);
+      hmax = max(hmax, h);
+      coverMax = max(coverMax, grassCover(p, h).x);
+    }
+    vec3 bmin = vec3(o.x, hmin - 0.3, o.y) - cam;
+    vec3 bmax = vec3(o.x + T, hmax + 1.3, o.y + T) - cam;
+    float dMin = length(max(max(bmin, -bmax), vec3(0.0)));
+    if (coverMax > 0.0 && dMin < pc.range && boxVisible(bmin, bmax)) {
+      float maxBlades = pc.density * T * T;
+      // conservative: the nearest point of the tile and the steepest view
+      float cosViewMax = min(max(abs(bmin.y), abs(bmax.y)) / max(dMin, 1e-3), 1.0);
+      tile.numBlades = uint(ceil(maxBlades * grassKeep(dMin, cosViewMax) * min(1.25 * coverMax, 1.0)));
+      float dCenter = length(0.5 * (bmin + bmax));
+      tile.segments = dCenter < pc.lodDist.x ? 3u : dCenter < pc.lodDist.y ? 2u : 1u;
+      groups = (tile.numBlades + kBladesPerGroup - 1u) / kBladesPerGroup;
+    }
+  }
+
+  // compact the visible tiles into the payload
+  uint slot = 0u;
+  if (groups > 0u) {
+    slot = atomicAdd(sNumTiles, 1u);
+    sGroups[slot] = groups;
+  }
+  barrier();
+  uint numTiles = sNumTiles;
+  uint total = 0u;
+  for (uint k = 0u; k != numTiles; k++) {
+    if (k == slot && groups > 0u)
+      tile.firstGroup = total;
+    total += sGroups[k];
+  }
+  if (groups > 0u)
+    payload.tiles[slot] = tile;
+  if (gl_LocalInvocationIndex == 0u)
+    payload.numTiles = numTiles;
+  barrier(); // the payload written by all invocations must be complete
+  EmitMeshTasksEXT(total, 1, 1);
+}
+)";
+
+// Grass mesh shader: one thread per blade, the surviving blades are packed into the output
+const char* codeGrassMesh = R"(
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 224, max_primitives = 160) out; // 32 blades x (7 vertices, 5 triangles)
+
+layout (location=0) out vec3 v_Color[];
+layout (location=1) out float v_AO[];
+layout (location=2) out vec3 v_Normal[];
+layout (location=3) out float v_BendAmount[];
+layout (location=4) out vec4 v_ShadowCoords[];
+layout (location=5) out vec3 v_WorldPos[];
 
 %PER_FRAME%
 %WIND_FUNC%
+%GRASS_PC%
+%CONSTS%
+%HASH_FUNC%
+%TERRAIN_FUNC%
+%GRASS_FUNC%
 
-layout(std430, buffer_reference) readonly buffer BladeData {
-  GrassBlade blades[];
+layout(std430, buffer_reference) buffer GrassCounters {
+  uint count[];
 };
 
-layout(push_constant) uniform constants {
-  PerFrame perFrame;
-  BladeData bladeData;
-} pc;
+taskPayloadSharedEXT GrassPayload payload;
+
+shared uint sVisible;
+
+vec2 rand2(inout uvec2 state) {
+  state = pcg2d(state ^ uvec2(0x9e3779b9u, 0x85ebca6bu));
+  return vec2(state >> 8u) * (1.0 / 16777216.0);
+}
 
 void main() {
-  GrassBlade blade = pc.bladeData.blades[gl_InstanceIndex];
+  if (gl_LocalInvocationIndex == 0u)
+    sVisible = 0u;
+  barrier();
 
-  // 7 vertices form a tapered blade: wide at base, pointed at tip
-  // Pairs: (0,1), (2,3), (4,5) then 6 is the tip
-  int segment = gl_VertexIndex / 2;
-  int side = gl_VertexIndex % 2;
-  float t; // 0 at base, 1 at tip
-  float widthScale;
+  uint g = gl_WorkGroupID.x;
+  uint t = 0u;
+  for (uint k = 1u; k < payload.numTiles; k++)
+    if (payload.tiles[k].firstGroup <= g)
+      t = k;
+  GrassTile tile = payload.tiles[t];
+  uint idx = (g - tile.firstGroup) * kBladesPerGroup + gl_LocalInvocationIndex;
 
-  if (gl_VertexIndex == 6) {
-    // tip vertex
-    t = 1.0;
-    widthScale = 0.0;
+  // blade attributes: 45% short, 35% medium and 20% tall grass
+  uvec2 state = pcg2d(uvec2(tile.tile) * uvec2(1597334677u, 3812015801u) + uvec2(idx, idx ^ 0x5bd1e995u));
+  vec2 u0 = rand2(state);
+  vec2 u1 = rand2(state);
+  vec2 u2 = rand2(state);
+  vec2 u3 = rand2(state);
+  vec2 u4 = rand2(state);
+  vec2 xz = (vec2(tile.tile) + u0) * pc.tileSize;
+  float h, w, stiffness, curvature;
+  if (u1.x < 0.45) {
+    h = mix(0.12, 0.30, u1.y); w = mix(0.010, 0.022, u2.x); stiffness = mix(1.5, 3.0, u2.y); curvature = mix(0.03, 0.12, u3.x);
+  } else if (u1.x < 0.80) {
+    h = mix(0.30, 0.60, u1.y); w = mix(0.008, 0.018, u2.x); stiffness = mix(0.8, 1.8, u2.y); curvature = mix(0.08, 0.22, u3.x);
   } else {
-    t = float(segment) / 3.0;
-    widthScale = (side == 0) ? -1.0 : 1.0;
+    h = mix(0.55, 1.00, u1.y); w = mix(0.006, 0.014, u2.x); stiffness = mix(0.4, 1.0, u2.y); curvature = mix(0.15, 0.40, u3.x);
   }
+  float lean = u3.y * 2.0 - 1.0;
+  float phase = u4.x * 6.2831853;
+  float cv = u4.y;
 
-  // taper varies with blade height: short blades stay wide, tall blades narrow quickly
-  float taperRate = mix(0.5, 0.9, clamp(blade.height / 0.8, 0.0, 1.0));
-  float bladeWidth = blade.width * (1.0 - t * taperRate);
+  // density and size from the terrain and the distance
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  float ground = terrainHeight(xz, 1.0);
+  vec2 cover = grassCover(xz, ground);
+  float d = distance(vec3(xz.x, ground, xz.y), cam);
+  float cosView = abs(cam.y - ground) / max(d, 1e-3);
+  float keep = grassKeep(d, cosView);
+  float kept = pc.density * pc.tileSize * pc.tileSize * keep * cover.x;
+  float fade = clamp((kept - float(idx)) / max(0.25 * kept, 1.0), 0.0, 1.0);
+  h *= cover.y * fade * (1.0 - smoothstep(0.75 * pc.range, pc.range, d));
+  w *= min(inversesqrt(max(keep, 1e-4)), pc.maxWidening);
+  w = max(w, 0.75 * d * pc.pixelAngle); // no blades thinner than a pixel (they would alias)
+  bool visible = idx < tile.numBlades && h > 0.01;
 
-  // sample wind texture
-  vec2 windDisplacement = sampleWind(pc.perFrame, vec2(blade.posX, blade.posZ));
+  uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
+  barrier();
+  uint S = tile.segments;
+  uint vpb = 2u * S + 1u;
+  uint tpb = 2u * S - 1u;
+  uint count = sVisible;
+  SetMeshOutputsEXT(count * vpb, count * tpb);
+  if (gl_LocalInvocationIndex == 0u && pc.counters != uvec2(0u))
+    atomicAdd(GrassCounters(pc.counters).count[pc.counterSlot], count);
+  if (!visible)
+    return;
 
-  // wind-alignment attenuation: blades facing into/away from wind bend less
-  // than blades perpendicular to it (Jahrmann-Wimmer model)
-  vec2 bladeDir = normalize(vec2(cos(blade.phase), sin(blade.phase)));
+  // per-blade terms
+  vec2 windDisplacement = sampleWind(pc.perFrame, xz);
+  // wind-alignment attenuation: blades facing into/away from wind bend less than blades perpendicular to it (Jahrmann-Wimmer)
+  vec2 bladeDir = vec2(cos(phase), sin(phase));
   float windLen = length(windDisplacement);
-  float alignment = (windLen > 0.001)
-    ? 1.0 - 0.6 * abs(dot(bladeDir, windDisplacement / windLen))
-    : 1.0;
-
-  // --- main bending: smooth cubic arc from wind ---
-  float bendFactor = t * t * t * alignment / blade.stiffness;
-
-  // --- detail flutter: 4 SmoothTriangleWaves at different frequencies (Crysis model) ---
-  // per-blade phase from world position + random phase; per-vertex variation from segment
-  float objPhase = blade.posX * 0.7 + blade.posZ * 1.3 + blade.phase;
-  float vtxPhase = float(segment) * 0.37 + objPhase;
+  float alignment = windLen > 0.001 ? 1.0 - 0.6 * abs(dot(bladeDir, windDisplacement / windLen)) : 1.0;
+  float taperRate = mix(0.5, 0.9, clamp(h / 0.8, 0.0, 1.0));
+  float objPhase = xz.x * 0.7 + xz.y * 1.3 + phase;
   float time = pc.perFrame.time;
-
-  // SmoothTriangleWave: abs(frac(x+0.5)*2-1) smoothed by x*x*(3-2*x)
-  vec4 wavesIn = vec4(vtxPhase + time, objPhase + time,
-                      vtxPhase + time, objPhase + time);
-  vec4 freqs = vec4(1.975, 0.793, 0.375, 0.193);
-  vec4 waves = fract(wavesIn * freqs) * 2.0 - 1.0;       // triangle wave
-  waves = abs(waves);
-  waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0; // smooth + remap to [-1,1]
-
-  // combine: x-pair for lateral flutter, y-pair for vertical bob
-  float detailLateral = (waves.x + waves.y) * 0.015;
-  float detailVertical = (waves.z + waves.w) * 0.008;
-  // only upper segments flutter (scale by t^2), attenuated by stiffness
-  float detailAtten = t * t / blade.stiffness;
-
-  // billboard: orient blade width to face the camera (XZ plane only)
+  // billboard: orient the blade width to face the camera (XZ plane only)
   mat4 view = pc.perFrame.view;
   vec2 camRightXZ = normalize(vec2(view[0][0], view[2][0]));
-  float halfW = widthScale * bladeWidth * 0.5;
+  vec3 faceNormal = vec3(-camRightXZ.y, 0.0, camRightXZ.x);
+  // seen from above, upright blades show only their tips: distant blades lean away from the camera to show their sides
+  vec2 away = xz - cam.xz;
+  away = length(away) > 1e-3 ? normalize(away) : bladeDir;
+  vec2 viewBend = away * (h * 1.2 * cosView * smoothstep(3.0, 20.0, d));
+  mat4 viewProj = pc.perFrame.proj * view;
+  mat4 light = pc.perFrame.light;
 
-  // --- arc-based bending ---
-  // natural rest curvature: blade droops in its lean direction even without wind
-  vec2 restBend = bladeDir * blade.curvature;
-
-  // compute total horizontal bend at this vertex's height as an arc angle
-  // rest curvature + wind bend + lean + detail flutter all contribute
-  vec2 totalBendXZ = restBend
-                   + windDisplacement * bendFactor
-                   + vec2(blade.lean * 0.3) * alignment
-                   + vec2(detailLateral, detailLateral * 0.7) * detailAtten;
-  float bendMag = length(totalBendXZ);
-
-  // convert displacement to arc angle (clamp to prevent over-rotation)
-  // angle = displacement / radius, where radius = blade height
-  float h = blade.height;
-  float arcAngle = clamp(bendMag / max(h, 0.01), 0.0, 1.2) * t;
-
-  // bend direction in XZ plane
-  vec2 bendDir = (bendMag > 0.001) ? totalBendXZ / bendMag : vec2(1.0, 0.0);
-
-  // rotate the vertex along the bend arc: base stays fixed, upper verts arc over
-  // sin(angle) = horizontal offset, cos(angle) = height factor
-  float arcY = cos(arcAngle) * t * h;
-  float arcH = sin(arcAngle) * t * h;
-
-  vec3 pos;
-  pos.x = blade.posX + halfW * camRightXZ.x + bendDir.x * arcH;
-  pos.y = arcY;
-  pos.z = blade.posZ + halfW * camRightXZ.y + bendDir.y * arcH;
-
-  // detail vertical bob
-  pos.y += detailVertical * detailAtten;
-
-  // terrain height offset
-  pos.y += blade.posY;
-
-  // rich meadow color palette: interpolate across multiple hues based on colorVariation
-  float cv = blade.colorVariation;
+  // rich meadow color palette
   vec3 baseColor, tipColor;
   if (cv < 0.3) {
-    // dark green / emerald
-    float f = cv / 0.3;
+    float f = cv / 0.3; // dark green / emerald
     baseColor = mix(vec3(0.03, 0.10, 0.02), vec3(0.05, 0.14, 0.02), f);
     tipColor  = mix(vec3(0.15, 0.40, 0.05), vec3(0.25, 0.55, 0.10), f);
   } else if (cv < 0.6) {
-    // bright green / spring
-    float f = (cv - 0.3) / 0.3;
+    float f = (cv - 0.3) / 0.3; // bright green / spring
     baseColor = mix(vec3(0.05, 0.14, 0.02), vec3(0.08, 0.13, 0.03), f);
     tipColor  = mix(vec3(0.25, 0.55, 0.10), vec3(0.40, 0.65, 0.12), f);
   } else if (cv < 0.85) {
-    // olive / warm green
-    float f = (cv - 0.6) / 0.25;
+    float f = (cv - 0.6) / 0.25; // olive / warm green
     baseColor = mix(vec3(0.08, 0.13, 0.03), vec3(0.12, 0.11, 0.04), f);
     tipColor  = mix(vec3(0.40, 0.65, 0.12), vec3(0.50, 0.50, 0.15), f);
   } else {
-    // dried golden / straw
-    float f = (cv - 0.85) / 0.15;
+    float f = (cv - 0.85) / 0.15; // dried golden / straw
     baseColor = mix(vec3(0.12, 0.11, 0.04), vec3(0.18, 0.14, 0.05), f);
     tipColor  = mix(vec3(0.55, 0.50, 0.18), vec3(0.70, 0.60, 0.25), f);
   }
-  v_Color = mix(baseColor, tipColor, t);
-
   // seasons: grass dries out in late fall and winter and gets dusted with snow
-  float S = pc.perFrame.season;
-  float dry = max(smoothstep(2.9, 3.7, S), 1.0 - smoothstep(0.6, 1.4, S)) * (0.4 + 0.4 * cv);
-  v_Color = mix(v_Color, vec3(0.42, 0.36, 0.18) * (0.35 + 0.65 * t), dry);
-  v_Color = mix(v_Color, vec3(0.80, 0.84, 0.90), pc.perFrame.snow * smoothstep(0.2, 1.0, t) * 0.75);
+  float season = pc.perFrame.season;
+  float dry = max(smoothstep(2.9, 3.7, season), 1.0 - smoothstep(0.6, 1.4, season)) * (0.4 + 0.4 * cv);
 
-  v_AO = mix(0.6, 1.0, t); // ambient occlusion: darker at base
-  v_BendAmount = length(windDisplacement) * bendFactor;
-  // normal faces camera in XZ, with vertical and wind tilt
-  vec3 faceNormal = vec3(-camRightXZ.y, 0.0, camRightXZ.x); // perpendicular to camRight in XZ
-  v_Normal = normalize(faceNormal * widthScale * 0.3 + vec3(windDisplacement.x * 0.2, 1.0, windDisplacement.y * 0.2));
+  uint baseVertex = slot * vpb;
+  for (uint v = 0u; v != vpb; v++) {
+    uint segment = v / 2u;
+    bool tip = v == 2u * S;
+    float t = tip ? 1.0 : float(segment) / float(S); // 0 at the base, 1 at the tip
+    float widthScale = tip ? 0.0 : ((v & 1u) == 0u ? -1.0 : 1.0);
+    float bladeWidth = w * (1.0 - t * taperRate);
 
-  v_WorldPos = pos;
-  v_ShadowCoords = pc.perFrame.light * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
-  gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
+    // main bending: smooth cubic arc from the wind
+    float bendFactor = t * t * t * alignment / stiffness;
+    // detail flutter: 4 smooth triangle waves at different frequencies (Crysis)
+    float vtxPhase = float(segment) * 0.37 * 3.0 / float(S) + objPhase;
+    vec4 waves = abs(fract((vec4(vtxPhase, objPhase, vtxPhase, objPhase) + time) * vec4(1.975, 0.793, 0.375, 0.193)) * 2.0 - 1.0);
+    waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0;
+    float detailLateral = (waves.x + waves.y) * 0.015;
+    float detailVertical = (waves.z + waves.w) * 0.008;
+    float detailAtten = t * t / stiffness;
+
+    // arc-based bending: rest curvature + wind + lean + flutter, converted to an arc angle around the root
+    vec2 totalBendXZ = bladeDir * curvature + windDisplacement * bendFactor + vec2(lean * 0.3) * alignment +
+                       vec2(detailLateral, detailLateral * 0.7) * detailAtten + viewBend;
+    float bendMag = length(totalBendXZ);
+    float arcAngle = clamp(bendMag / max(h, 0.01), 0.0, 1.3) * t;
+    vec2 bendDir = bendMag > 0.001 ? totalBendXZ / bendMag : vec2(1.0, 0.0);
+    float arcH = sin(arcAngle) * t * h;
+    float halfW = widthScale * bladeWidth * 0.5;
+
+    vec3 rel = vec3(xz.x - cam.x + halfW * camRightXZ.x + bendDir.x * arcH,
+                    ground - cam.y + cos(arcAngle) * t * h + detailVertical * detailAtten,
+                    xz.y - cam.z + halfW * camRightXZ.y + bendDir.y * arcH);
+
+    vec3 color = mix(baseColor, tipColor, t);
+    color = mix(color, vec3(0.42, 0.36, 0.18) * (0.35 + 0.65 * t), dry);
+    color = mix(color, vec3(0.80, 0.84, 0.90), pc.perFrame.snow * smoothstep(0.2, 1.0, t) * 0.75);
+
+    uint o = baseVertex + v;
+    v_Color[o] = color;
+    v_AO[o] = mix(0.6, 1.0, t); // darker at the base
+    v_BendAmount[o] = windLen * bendFactor;
+    v_Normal[o] = normalize(faceNormal * widthScale * 0.3 + vec3(windDisplacement.x * 0.2, 1.0, windDisplacement.y * 0.2));
+    v_WorldPos[o] = cam + rel;
+    v_ShadowCoords[o] = light * vec4(rel, 1.0);
+    gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
+  }
+  uint baseTri = slot * tpb;
+  for (uint k = 0u; k != tpb; k++) {
+    uint a = baseVertex + k;
+    gl_PrimitiveTriangleIndicesEXT[baseTri + k] = (k & 1u) == 0u ? uvec3(a, a + 1u, a + 2u) : uvec3(a + 1u, a, a + 2u);
+  }
 }
 )";
 
@@ -1535,93 +1725,6 @@ void main() {
              + transColor * shd
              + sunColor * spec * shd;
   out_FragColor = vec4(applyAerialPerspective(color, v_WorldPos), 1.0);
-}
-)";
-
-// Shadow pass: depth-only grass vertex shader (light perspective)
-// Simplified: wind + arc bending + terrain offset + billboarding, no detail flutter or color
-const char* codeShadowGrassVS = R"(
-struct GrassBlade {
-  float posX, posZ;
-  float height, width;
-  float lean, phase;
-  float stiffness;
-  float colorVariation;
-  float curvature;
-  float posY;
-};
-
-%PER_FRAME%
-%WIND_FUNC%
-
-layout(std430, buffer_reference) readonly buffer BladeData {
-  GrassBlade blades[];
-};
-
-layout(push_constant) uniform constants {
-  PerFrame perFrame;
-  BladeData bladeData;
-} pc;
-
-void main() {
-  GrassBlade blade = pc.bladeData.blades[gl_InstanceIndex];
-
-  int segment = gl_VertexIndex / 2;
-  int side = gl_VertexIndex % 2;
-  float t;
-  float widthScale;
-
-  if (gl_VertexIndex == 6) {
-    t = 1.0;
-    widthScale = 0.0;
-  } else {
-    t = float(segment) / 3.0;
-    widthScale = (side == 0) ? -1.0 : 1.0;
-  }
-
-  float taperRate = mix(0.5, 0.9, clamp(blade.height / 0.8, 0.0, 1.0));
-  float bladeWidth = blade.width * (1.0 - t * taperRate);
-
-  // sample wind texture
-  vec2 windDisplacement = sampleWind(pc.perFrame, vec2(blade.posX, blade.posZ));
-
-  // wind-alignment attenuation
-  vec2 bladeDir = normalize(vec2(cos(blade.phase), sin(blade.phase)));
-  float windLen = length(windDisplacement);
-  float alignment = (windLen > 0.001)
-    ? 1.0 - 0.6 * abs(dot(bladeDir, windDisplacement / windLen))
-    : 1.0;
-
-  float bendFactor = t * t * t * alignment / blade.stiffness;
-
-  // billboard: orient blade width to face the light (via view matrix)
-  mat4 view = pc.perFrame.view;
-  vec2 camRightXZ = normalize(vec2(view[0][0], view[2][0]));
-  float halfW = widthScale * bladeWidth * 0.5;
-
-  // arc-based bending
-  vec2 restBend = bladeDir * blade.curvature;
-  vec2 totalBendXZ = restBend
-                   + windDisplacement * bendFactor
-                   + vec2(blade.lean * 0.3) * alignment;
-  float bendMag = length(totalBendXZ);
-
-  float h = blade.height;
-  float arcAngle = clamp(bendMag / max(h, 0.01), 0.0, 1.2) * t;
-  vec2 bendDir = (bendMag > 0.001) ? totalBendXZ / bendMag : vec2(1.0, 0.0);
-
-  float arcY = cos(arcAngle) * t * h;
-  float arcH = sin(arcAngle) * t * h;
-
-  vec3 pos;
-  pos.x = blade.posX + halfW * camRightXZ.x + bendDir.x * arcH;
-  pos.y = arcY;
-  pos.z = blade.posZ + halfW * camRightXZ.y + bendDir.y * arcH;
-
-  // terrain height offset
-  pos.y += blade.posY;
-
-  gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
 )";
 
@@ -2334,14 +2437,20 @@ void main() {
 
 // clang-format on
 
-struct GrassBlade {
-  float posX, posZ;
-  float height, width;
-  float lean, phase;
-  float stiffness;
-  float colorVariation;
-  float curvature;
-  float posY;
+// mirrors %GRASS_PC%
+struct GrassPushConstants {
+  uint64_t perFrame;
+  uint64_t counters;
+  glm::ivec2 tileOrigin;
+  uint32_t gridSize;
+  uint32_t counterSlot;
+  float tileSize;
+  float density;
+  float bladesPerPixel;
+  float range;
+  vec2 lodDist;
+  float maxWidening;
+  float pixelAngle;
 };
 
 struct PerFrame {
@@ -2356,7 +2465,6 @@ struct PerFrame {
   float time;
   uint32_t windTex;
   uint32_t windSamp;
-  float fieldSize;
   uint32_t texShadow;
   uint32_t sampShadow;
   uint32_t texSSAO;
@@ -2379,7 +2487,7 @@ struct PerFrame {
   float exposure;
   float aerialScale;
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 4 * 16 + 25 * 4);
+static_assert(sizeof(PerFrame) == 4 * 64 + 4 * 16 + 24 * 4);
 
 // GLSL constants shared by the terrain and atmosphere shaders (injected as %CONSTS%)
 static std::string makeShaderConstants() {
@@ -3487,6 +3595,7 @@ VULKAN_APP_MAIN {
   float sunAzimuth = 53.0f; // degrees around Y axis
   float exposure = 12.0f;
   bool logTimings = false; // print the GPU pass timings every 120 frames
+  bool noGrass = false;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--camera-preset") && i + 1 < argc)
       initialPreset = atoi(argv[++i]);
@@ -3497,6 +3606,8 @@ VULKAN_APP_MAIN {
       sunAzimuth = (float)atof(argv[++i]);
     } else if (!strcmp(argv[i], "--exposure") && i + 1 < argc)
       exposure = (float)atof(argv[++i]);
+    else if (!strcmp(argv[i], "--no-grass"))
+      noGrass = true;
     else if (!strcmp(argv[i], "--profile"))
       logTimings = true;
   }
@@ -3515,6 +3626,8 @@ VULKAN_APP_MAIN {
         {"%HASH_FUNC%", codeHashFunc},
         {"%ATMOSPHERE_FUNC%", codeAtmosphereFunc},
         {"%AERIAL_FUNC%", codeAerialFunc},
+        {"%GRASS_FUNC%", codeGrassFunc},
+        {"%GRASS_PC%", codeGrassPC},
         {"%CONSTS%", shaderConstants.c_str()},
     };
     std::string s(src);
@@ -3673,68 +3786,6 @@ VULKAN_APP_MAIN {
           range.y);
   }
   auto groundHeight = [&heightfield](float x, float z) { return heightfield.height(x, z); };
-
-  // Generate blade data with 3 grass types for meadow-like variety
-  std::vector<GrassBlade> blades(kNumBlades);
-  {
-    std::mt19937 rng(42);
-    std::uniform_real_distribution<float> distPos(-kFieldSize, kFieldSize);
-    std::uniform_real_distribution<float> distLean(-1.0f, 1.0f);
-    std::uniform_real_distribution<float> distPhase(0.0f, 6.2831853f);
-    std::uniform_real_distribution<float> distColor(0.0f, 1.0f);
-    std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
-
-    // Type A: short grass (45%) — thin blades, stiff, slight droop
-    std::uniform_real_distribution<float> distHeightA(0.12f, 0.30f);
-    std::uniform_real_distribution<float> distWidthA(0.010f, 0.022f);
-    std::uniform_real_distribution<float> distStiffA(1.5f, 3.0f);
-    std::uniform_real_distribution<float> distCurvA(0.03f, 0.12f);
-
-    // Type B: medium grass (35%) — moderate height, slender
-    std::uniform_real_distribution<float> distHeightB(0.30f, 0.60f);
-    std::uniform_real_distribution<float> distWidthB(0.008f, 0.018f);
-    std::uniform_real_distribution<float> distStiffB(0.8f, 1.8f);
-    std::uniform_real_distribution<float> distCurvB(0.08f, 0.22f);
-
-    // Type C: tall grass (20%) — thin, flexible, graceful droop
-    std::uniform_real_distribution<float> distHeightC(0.55f, 1.00f);
-    std::uniform_real_distribution<float> distWidthC(0.006f, 0.014f);
-    std::uniform_real_distribution<float> distStiffC(0.4f, 1.0f);
-    std::uniform_real_distribution<float> distCurvC(0.15f, 0.40f);
-
-    for (uint32_t i = 0; i < kNumBlades; i++) {
-      const float typeRoll = dist01(rng);
-      float h, w, stiff, curv;
-      if (typeRoll < 0.45f) {
-        h = distHeightA(rng); w = distWidthA(rng); stiff = distStiffA(rng); curv = distCurvA(rng);
-      } else if (typeRoll < 0.80f) {
-        h = distHeightB(rng); w = distWidthB(rng); stiff = distStiffB(rng); curv = distCurvB(rng);
-      } else {
-        h = distHeightC(rng); w = distWidthC(rng); stiff = distStiffC(rng); curv = distCurvC(rng);
-      }
-      blades[i] = {
-          .posX = distPos(rng),
-          .posZ = distPos(rng),
-          .height = h,
-          .width = w,
-          .lean = distLean(rng),
-          .phase = distPhase(rng),
-          .stiffness = stiff,
-          .colorVariation = distColor(rng),
-          .curvature = curv,
-      };
-    }
-    for (GrassBlade& b : blades)
-      b.posY = groundHeight(b.posX, b.posZ);
-  }
-
-  lvk::Holder<lvk::BufferHandle> bufBlades = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = blades.size() * sizeof(GrassBlade),
-      .data = blades.data(),
-      .debugName = "Buffer: blade data",
-  });
 
   // Generate trees
   std::vector<TreeSegment> treeSegments;
@@ -3907,6 +3958,16 @@ VULKAN_APP_MAIN {
       .debugName = "Buffer: per frame (shadow)",
   });
 
+  // grass statistics: blades drawn per pass, kGrassCounterSlots frames in flight, read back when a slot is reused
+  constexpr uint32_t kGrassCounterSlots = 4;
+  lvk::Holder<lvk::BufferHandle> bufGrassCounters = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_HostVisible,
+      .size = sizeof(uint32_t) * 3 * kGrassCounterSlots,
+      .debugName = "Buffer: grass counters",
+  });
+  memset(ctx->getMappedPtr(bufGrassCounters), 0, sizeof(uint32_t) * 3 * kGrassCounterSlots);
+
   // SSAO resources: clamp sampler for depth texture reading
   lvk::Holder<lvk::SamplerHandle> ssaoSampler = ctx->createSampler({
       .wrapU = lvk::SamplerWrap_Clamp,
@@ -3935,10 +3996,9 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smSkyViewComp = createShader(codeSkyViewLutCompute, lvk::Stage_Comp, "Shader Module: sky-view LUT");
   lvk::Holder<lvk::ShaderModuleHandle> smAerialComp =
       createShader(codeAerialLutCompute, lvk::Stage_Comp, "Shader Module: aerial perspective LUT");
-  lvk::Holder<lvk::ShaderModuleHandle> smGrassVert = createShader(codeGrassVS, lvk::Stage_Vert, "Shader Module: grass (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassTask = createShader(codeGrassTask, lvk::Stage_Task, "Shader Module: grass (task)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassMesh = createShader(codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassFrag = createShader(codeGrassFS, lvk::Stage_Frag, "Shader Module: grass (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smShadowGrassVert =
-      createShader(codeShadowGrassVS, lvk::Stage_Vert, "Shader Module: shadow grass (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smShadowFrag = createShader(codeShadowFS, lvk::Stage_Frag, "Shader Module: shadow (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smSSAOComp = createShader(codeSSAOCompute, lvk::Stage_Comp, "Shader Module: SSAO compute");
   lvk::Holder<lvk::ShaderModuleHandle> smSSAOBlurComp =
@@ -3998,8 +4058,8 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineGrass = ctx->createRenderPipeline({
-      .topology = lvk::Topology_TriangleStrip,
-      .smVert = smGrassVert,
+      .smTask = smGrassTask,
+      .smMesh = smGrassMesh,
       .smFrag = smGrassFrag,
       .color = {{.format = ctx->getSwapchainFormat()}},
       .depthFormat = lvk::Format_Z_F32,
@@ -4018,8 +4078,8 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowGrass = ctx->createRenderPipeline({
-      .topology = lvk::Topology_TriangleStrip,
-      .smVert = smShadowGrassVert,
+      .smTask = smGrassTask,
+      .smMesh = smGrassMesh,
       .smFrag = smShadowFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
@@ -4037,8 +4097,8 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthGrass = ctx->createRenderPipeline({
-      .topology = lvk::Topology_TriangleStrip,
-      .smVert = smShadowGrassVert,
+      .smTask = smGrassTask,
+      .smMesh = smGrassMesh,
       .smFrag = smShadowFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
@@ -4121,10 +4181,10 @@ VULKAN_APP_MAIN {
 
   // ImGui parameters
   float windStrength = 0.5f;
-  float windFrequency = 2.0f;
+  float windFrequency = 6.0f; // waves per 128 m wind tile
   float windSpeed = 1.5f;
   float gustStrength = 0.3f;
-  float gustFrequency = 0.5f;
+  float gustFrequency = 1.0f;
   float windAngle = 45.0f; // degrees
   float treeWind = 1.0f;
   float depthBiasMeters = 0.03f;
@@ -4138,6 +4198,18 @@ VULKAN_APP_MAIN {
   float seasonSpeed = 0.1f; // seasons per second
   float leafLodDist = 22.0f;
   float terrainLodBase = 160.0f; // CDLOD range of the finest level (1 m vertex spacing)
+  // grass
+  bool grassEnabled = !noGrass;
+  float grassDensity = 400.0f; // blades per square meter
+  float grassBladesPerPixel = 1.0f;
+  float grassRange = 400.0f;
+  float grassShadowRange = 40.0f;
+  float grassLodDist = 12.0f;
+  float grassMaxWidening = 4.0f;
+  float grassTileSize = 4.0f;
+  uint32_t grassBlades[3] = {}; // drawn in the main, depth and shadow passes (a few frames ago)
+  uint32_t grassCounterSlot = 0;
+  uint64_t grassFrame = 0;
   float aerialScale = 1.0f;
   float cameraSpeed = 10.0f; // m/s, Shift = x10
   bool cameraClampToGround = true;
@@ -4206,6 +4278,13 @@ VULKAN_APP_MAIN {
                        vec3(summitPos.x, std::max(peak.y, groundHeight(summitPos.x, summitPos.z)) + 6.0f, summitPos.z),
                        vec3(0.0f, 0.5f * peak.y, 0.0f)});
     presets.push_back({"Flight", vec3(-2500.0f, groundHeight(-2500.0f, 3500.0f) + 700.0f, 3500.0f), vec3(1500.0f, 500.0f, -3000.0f)});
+    // eye level in the valley, looking across the meadows towards the mountains
+    presets.push_back({"Prairie",
+                       vec3(150.0f, groundHeight(150.0f, 400.0f) + 1.7f, 400.0f),
+                       vec3(-250.0f, groundHeight(-250.0f, -400.0f) + 10.0f, -400.0f)});
+    // looking down at the meadows from a low flight
+    presets.push_back(
+        {"Overview", vec3(300.0f, groundHeight(300.0f, 600.0f) + 40.0f, 600.0f), vec3(100.0f, groundHeight(100.0f, 400.0f), 400.0f)});
   }
   auto applyPreset = [&](int index) {
     const CameraPreset& p = presets[std::clamp(index, 0, (int)presets.size() - 1)];
@@ -4404,7 +4483,6 @@ VULKAN_APP_MAIN {
         .time = currentTime,
         .windTex = windTexture.index(),
         .windSamp = windSampler.index(),
-        .fieldSize = kFieldSize,
         .texShadow = shadowMap.index(),
         .sampShadow = shadowSampler.index(),
         .texSSAO = ssaoEnabled ? ssaoBlurred.index() : whiteTex.index(),
@@ -4435,6 +4513,15 @@ VULKAN_APP_MAIN {
     perFrameShadow.cameraPos.w = float(kShadowMapSize);
 
     lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+
+    // grass statistics from kGrassCounterSlots frames ago, then reuse the slot
+    {
+      grassCounterSlot = uint32_t(grassFrame++ % kGrassCounterSlots);
+      uint32_t* counters = reinterpret_cast<uint32_t*>(ctx->getMappedPtr(bufGrassCounters)) + 3 * grassCounterSlot;
+      if (grassFrame > kGrassCounterSlots)
+        std::copy(counters, counters + 3, grassBlades);
+      std::fill(counters, counters + 3, 0u);
+    }
 
     const bool profiling = profileGpu;
     if (profiling)
@@ -4467,17 +4554,28 @@ VULKAN_APP_MAIN {
           buffer.cmdPushConstants(pc);
           buffer.cmdDrawIndexed(numPatchIndices, numNodes);
         };
-    auto drawGrass = [&](lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer) {
-      buffer.cmdBindRenderPipeline(pipeline);
-      const struct {
-        uint64_t perFrame;
-        uint64_t bladeData;
-      } pc = {
+    // GPU-driven grass: a grid of tiles around the camera, one task shader thread per tile
+    auto drawGrass = [&](lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, uint32_t pass, float range) {
+      if (!grassEnabled || range <= 0.0f)
+        return;
+      const uint32_t gridSize = 2 * uint32_t(ceilf(range / grassTileSize)) + 1;
+      const GrassPushConstants pc = {
           .perFrame = ctx->gpuAddress(perFrameBuffer),
-          .bladeData = ctx->gpuAddress(bufBlades),
+          .counters = ctx->gpuAddress(bufGrassCounters),
+          .tileOrigin = glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / grassTileSize)) - glm::ivec2(gridSize / 2),
+          .gridSize = gridSize,
+          .counterSlot = grassCounterSlot * 3 + pass,
+          .tileSize = grassTileSize,
+          .density = grassDensity,
+          .bladesPerPixel = grassBladesPerPixel * (pass == 2 ? 0.3f : 1.0f), // sparser shadow casters
+          .range = range,
+          .lodDist = vec2(grassLodDist, 3.0f * grassLodDist),
+          .maxWidening = grassMaxWidening,
+          .pixelAngle = 2.0f / (projMatrix[1][1] * float(height)),
       };
+      buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
-      buffer.cmdDraw(kBladesPerStrip, kNumBlades);
+      buffer.cmdDrawMeshTasks({(gridSize * gridSize + 31) / 32, 1, 1});
     };
     lvk::TextureHandle terrainTextures[] = {windTexture, texHeight, texHeightFar, texAttrib, texAttribFar};
 
@@ -4576,7 +4674,7 @@ VULKAN_APP_MAIN {
         buffer.cmdBindScissorRect({0, 0, kShadowMapSize, kShadowMapSize});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTerrain(pipelineShadowTerrain, bufPerFrameShadow, bufTerrainNodesShadow, (uint32_t)terrainNodesShadow.size());
-        drawGrass(pipelineShadowGrass, bufPerFrameShadow);
+        drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, std::min(grassRange, grassShadowRange));
         drawTrees(buffer, bufPerFrameShadow, pipelineShadowStem, pipelineShadowLeaf);
       }
       buffer.cmdEndRendering();
@@ -4598,7 +4696,7 @@ VULKAN_APP_MAIN {
         buffer.cmdBindScissorRect({0, 0, width, height});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
         drawTerrain(pipelineDepthTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
-        drawGrass(pipelineDepthGrass, bufPerFrame);
+        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange);
         drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf);
       }
       buffer.cmdEndRendering();
@@ -4691,7 +4789,7 @@ VULKAN_APP_MAIN {
 
         drawTerrain(pipelineTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
         markPass("Terrain");
-        drawGrass(pipelineGrass, bufPerFrame);
+        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange);
         markPass("Grass");
         drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf);
         markPass("Trees");
@@ -4749,13 +4847,23 @@ VULKAN_APP_MAIN {
         ImGui::SliderFloat("Exposure", &exposure, 2.0f, 40.0f);
         ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
         ImGui::Separator();
+        ImGui::Text("Grass");
+        ImGui::Checkbox("Grass", &grassEnabled);
+        ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
+        ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
+        ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
+        ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
+        ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
+        ImGui::SliderFloat("Max Blade Widening", &grassMaxWidening, 1.0f, 8.0f);
+        ImGui::Text("Blades: %.2fM (depth %.2fM, shadow %.2fM)", grassBlades[0] * 1e-6f, grassBlades[1] * 1e-6f, grassBlades[2] * 1e-6f);
+        ImGui::Separator();
         ImGui::Text("Wind");
         ImGui::SliderFloat("Wind Strength", &windStrength, 0.0f, 2.0f);
         ImGui::SliderFloat("Wind Direction", &windAngle, 0.0f, 360.0f, "%.0f deg");
-        ImGui::SliderFloat("Wind Frequency", &windFrequency, 0.5f, 5.0f);
+        ImGui::SliderFloat("Wind Frequency", &windFrequency, 1.0f, 16.0f, "%.0f");
         ImGui::SliderFloat("Wind Speed", &windSpeed, 0.5f, 5.0f);
         ImGui::SliderFloat("Gust Strength", &gustStrength, 0.0f, 1.0f);
-        ImGui::SliderFloat("Gust Frequency", &gustFrequency, 0.1f, 2.0f);
+        ImGui::SliderFloat("Gust Frequency", &gustFrequency, 1.0f, 4.0f, "%.0f");
         ImGui::Separator();
         ImGui::Text("Trees");
         char seasonFormat[32];
@@ -4820,11 +4928,14 @@ VULKAN_APP_MAIN {
           line += buf;
           total += profiler.ms[i];
         }
-        LLOGL("GPU ms: %stotal %.2f; terrain patches %u (shadow %u)\n",
+        LLOGL("GPU ms: %stotal %.2f; terrain patches %u (shadow %u); grass blades %.2fM (depth %.2fM, shadow %.2fM)\n",
               line.c_str(),
               total,
               (uint32_t)terrainNodes.size(),
-              (uint32_t)terrainNodesShadow.size());
+              (uint32_t)terrainNodesShadow.size(),
+              grassBlades[0] * 1e-6f,
+              grassBlades[1] * 1e-6f,
+              grassBlades[2] * 1e-6f);
       }
     }
 
