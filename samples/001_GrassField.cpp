@@ -40,6 +40,15 @@
 //    thinned out blades grow wider to keep coverage, and distant blades lean away from a camera looking down
 //  - density and height follow the terrain: slope, altitude, forest mask, snow line and seasonal snow
 //
+// Lighting (physically based, linear HDR; the units of the atmosphere model: the sun's illuminance is 1):
+//  - sunlight through the atmosphere's transmittance at every point, skylight and the ground bounce from the sky-view LUT
+//    projected onto spherical harmonics every frame, GGX specular; leaves and grass transmit light from behind
+//  - the shadows of the mountains (the height above which the sun is visible, marched over the heightmaps when the sun
+//    moves, with penumbrae from the sun's disk) and the sky hidden by the terrain's horizon; a shadow map up close
+//  - aerial perspective froxels with per-channel transmittance, the in-scattering shadowed by the terrain (light shafts),
+//    an adjustable amount of haze (aerosols)
+//  - auto exposure, bloom (Jimenez 2014) and AgX tone mapping; 4x MSAA resolved on compressed radiance
+//
 // Forest (GPU-driven: a compute shader scatters the trees around the camera every frame, indirect draws):
 //  - 9 tree prototypes (spruce, birch, maple, oak) with 4 wind animation variants, placed by the ecosystem out to 4 km
 //  - the geometry of the prototypes out to 150 m: leaf LOD buckets, so distant trees only fetch the leaves they keep;
@@ -63,6 +72,8 @@
 constexpr float kFieldSize = 20.0f;
 constexpr uint32_t kWindTexSize = 256;
 constexpr uint32_t kMSAASamples = 4;
+constexpr lvk::Format kHDRFormat = lvk::Format_RGBA_F16;
+constexpr uint32_t kBloomLevels = 6; // half resolution and below // the main pass: exposed scene radiance, compressed for the resolve
 constexpr float kNearPlane = 0.1f;
 
 // terrain: the near heightmap covers the 16x16 km world, the far heightmap covers 64x64 km around it
@@ -81,7 +92,8 @@ static_assert((kLeafNodeSize * float(1u << (kTerrainLevels - 1))) == 2.0f * kFar
 constexpr uint32_t kTransmittanceLutW = 256, kTransmittanceLutH = 64;
 constexpr uint32_t kMultiScatLutSize = 32;
 constexpr uint32_t kSkyViewLutW = 192, kSkyViewLutH = 108;
-constexpr uint32_t kAerialLutSize = 32;
+constexpr uint32_t kAerialLutW = 128, kAerialLutH = 72; // aerial perspective froxels across the screen
+constexpr uint32_t kAerialLutSize = 48; // depth slices
 constexpr float kAerialMaxKm = 64.0f; // aerial perspective slices are spread quadratically up to this distance
 constexpr uint32_t kShadowMapSize = 4096;
 constexpr uint32_t kNumTrees = 52;
@@ -123,6 +135,12 @@ constexpr uint32_t kImpostorAtlasSize = kImpostorFrames * kImpostorFrameRes;
 
 // Shared GLSL: per-frame data (injected as %PER_FRAME%)
 const char* codePerFrame = R"(
+// irradiance from the sky and the ground bounce: second order spherical harmonics, already convolved with the cosine
+layout(std430, buffer_reference) readonly buffer SkyLight {
+  vec4 sh[9];
+  vec4 exposure; // x = the camera's exposure (auto exposure), y = average scene luminance
+};
+
 // All positions are world-space, but every transform is camera-relative: gl_Position = proj * view * (pos - cameraPos)
 layout(std430, buffer_reference) readonly buffer PerFrame {
   mat4 proj;         // main pass: reversed-Z, infinite far plane
@@ -131,7 +149,6 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   mat4 invViewProj;  // main camera: clip -> camera-relative world
   vec4 cameraPos;    // xyz = main camera position (also in the shadow pass), w = viewport height in pixels
   vec4 lightDir;     // xyz = direction towards the sun, w = shadow depth bias
-  vec4 sunColor;     // rgb = sunlight reaching the camera (atmospheric transmittance)
   vec4 viewport;     // xy = main viewport size in pixels, zw = 1 / xy
   float time;
   uint windTex;
@@ -159,8 +176,15 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texSkyView;
   uint texAerial;
   uint sampAtmosphere;
-  float exposure;
+  float exposure;       // manual exposure, see SkyLight::exposure
   float aerialScale;    // aerial perspective strength (1 = physically based)
+  uint texTerrainShadow;    // near and far: r = height above which the sun is visible, g = distance to the occluder
+  uint texTerrainShadowFar;
+  uint texSkyVisibility;    // near and far: the share of the sky above the terrain's horizon
+  uint texSkyVisibilityFar;
+  uint texAerialTransmittance;
+  uint texSkyShadow;        // the in-scattering the terrain's shadows take from the sky
+  SkyLight skyLight;
 };
 )";
 
@@ -201,8 +225,7 @@ float shadow(vec4 s) {
   float edge = max(abs(uv.x - 0.5), abs(uv.y - 0.5)) * 2.0;
   if (s.z > 0.0 && s.z < 1.0 && edge < 1.0) {
     float shadowSample = PCF3(vec3(uv, s.z + pc.perFrame.lightDir.w));
-    shadowSample = mix(shadowSample, 1.0, smoothstep(0.8, 1.0, edge));
-    return mix(0.4, 1.0, shadowSample);
+    return mix(shadowSample, 1.0, smoothstep(0.8, 1.0, edge));
   }
   return 1.0;
 }
@@ -1072,25 +1095,30 @@ void main() {
 
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
-  vec3 sunColor = pc.perFrame.sunColor.rgb;
-
-  float skyBlend = N.y * 0.5 + 0.5;
-  vec3 ambient = mix(vec3(0.10, 0.08, 0.05), vec3(0.20, 0.25, 0.35), skyBlend);
-  float wrapDiffuse = max(0.0, (dot(N, L) + 0.3) / 1.3);
-  vec3 H = normalize(L + V);
-  float spec = pow(max(dot(N, H), 0.0), 24.0) * mix(0.04 * (1.0 - rockAmount), 0.3, snowCover);
-
-  float shd = shadow(v_ShadowCoords);
-  float ao = sampleSSAO() * mix(1.0, 0.7, clamp(curvature * 2.0, 0.0, 1.0)) * mix(1.0, 0.85, forest);
-
-  vec3 color = albedo * (ambient * ao + sunColor * wrapDiffuse * shd) + sunColor * spec * shd;
-  out_FragColor = vec4(applyAerialPerspective(color, v_WorldPos), 1.0);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+  // the sky is partly hidden in the hollows and mostly under the canopy
+  float ao = sampleSSAO() * mix(1.0, 0.7, clamp(curvature * 2.0, 0.0, 1.0)) * mix(1.0, 0.45, forest) * skyVisibility(v_WorldPos);
+  float roughness = mix(mix(0.85, 0.65, rockAmount), 0.4, snowCover);
+  vec3 a = linearAlbedo(albedo);
+  // vegetation (the grass beyond its range, the forest floor) is lit like the grass: blades facing all directions, light
+  // transmitted through the ones lit from behind; it is no mirror either
+  float vegetation = (1.0 - rockAmount) * (1.0 - snowCover);
+  float diffuse = mix(max(dot(N, L), 0.0), max(0.0, (dot(N, L) + 0.4) / 1.4), vegetation);
+  float trans = vegetation * (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0));
+  float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25, vegetation);
+  vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * skyIrradiance(N) * ao) / PI + E * specular;
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
 )";
 
 // Shared GLSL: atmosphere model (Hillaire 2020, "A Scalable and Production Ready Sky and Atmosphere Rendering Technique")
 // Distances in km, the planet center is at (0, 0, 0), the camera above (0, kRb, 0). Needs kTextures2D[], kSamplers[].
 const char* codeAtmosphereFunc = R"(
+#ifndef ATMOSPHERE_FUNC_GLSL
+#define ATMOSPHERE_FUNC_GLSL
+#ifndef ATMOSPHERE_HAZE
+#define ATMOSPHERE_HAZE 1.0 // aerosol density relative to a clear atmosphere
+#endif
 const float PI = 3.14159265359;
 const float kRb = 6360.0; // ground radius
 const float kRt = 6460.0; // top of the atmosphere
@@ -1111,7 +1139,7 @@ struct Medium {
 
 Medium sampleMedium(float h) {
   float dR = exp(-h / kRayleighScaleHeight);
-  float dM = exp(-h / kMieScaleHeight);
+  float dM = exp(-h / kMieScaleHeight) * ATMOSPHERE_HAZE;
   float dO = max(0.0, 1.0 - abs(h - 25.0) / 15.0);
   Medium m;
   m.scatR = kRayleighScattering * dR;
@@ -1221,6 +1249,7 @@ float atmosphereRayLength(vec3 ro, vec3 rd) {
 float cameraRadius(vec3 cameraPos) {
   return kRb + max(cameraPos.y * 0.001, 0.002);
 }
+#endif // ATMOSPHERE_FUNC_GLSL
 )";
 
 // Atmosphere: transmittance LUT (computed once)
@@ -1235,7 +1264,10 @@ layout(push_constant) uniform constants {
   uint texOut;
   uint width;
   uint height;
+  float haze;
 } pc;
+
+#define ATMOSPHERE_HAZE pc.haze
 
 %ATMOSPHERE_FUNC%
 
@@ -1272,7 +1304,10 @@ layout(push_constant) uniform constants {
   uint size;
   uint texTransmittance;
   uint samp;
+  float haze;
 } pc;
+
+#define ATMOSPHERE_HAZE pc.haze
 
 %ATMOSPHERE_FUNC%
 
@@ -1350,7 +1385,10 @@ layout(push_constant) uniform constants {
   uint texTransmittance;
   uint texMultiScat;
   uint samp;
+  float haze;
 } pc;
+
+#define ATMOSPHERE_HAZE pc.haze
 
 %ATMOSPHERE_FUNC%
 
@@ -1388,71 +1426,569 @@ void main() {
 }
 )";
 
-// Atmosphere: aerial perspective froxels, per frame; one thread marches one screen column through all depth slices
+// Atmosphere: aerial perspective froxels, per frame; one thread marches one screen column through all depth slices.
+// The sunlight scattered in the air is shadowed by the terrain (light shafts, mountains casting their shadows into the haze),
+// the transmittance is kept per channel, and the in-scattering lost to the shadows is kept for the sky.
 const char* codeAerialLutCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
 layout (set = 0, binding = 1) uniform sampler   kSamplers[];
 layout (set = 0, binding = 2, rgba16f) uniform image3D kTextures3DInOut[];
+layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
   mat4 invViewProj; // clip -> camera-relative world
   vec4 sunDir;      // xyz = world direction towards the sun, w = camera radius (km)
-  uint texOut;
-  uint size;
+  vec4 cameraPos;   // xyz = world position of the camera (m)
+  uint texOut;      // rgb = in-scattering
+  uint texOutT;     // rgb = transmittance
+  uint texSkyShadow;
+  uint width;
+  uint height;
   uint texTransmittance;
   uint texMultiScat;
   uint samp;
+  uint texTerrainShadow;
+  uint texTerrainShadowFar;
+  uint sampTerrain;
+  float haze;
+} pc;
+
+#define ATMOSPHERE_HAZE pc.haze
+%CONSTS%
+%ATMOSPHERE_FUNC%
+
+// see terrainShadow(): softer, the froxels are large
+float sunVisibility(vec3 p) {
+  float d = max(abs(p.x), abs(p.z));
+  if (d > kFarHalf)
+    return 1.0;
+  float b = smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, d);
+  vec2 s = vec2(0.0);
+  if (b < 1.0)
+    s = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texTerrainShadow], kSamplers[pc.sampTerrain])),
+                   p.xz / (2.0 * kWorldHalf) + 0.5, 0.0).rg;
+  if (b > 0.0)
+    s = mix(s, textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texTerrainShadowFar], kSamplers[pc.sampTerrain])),
+                          p.xz / (2.0 * kFarHalf) + 0.5, 0.0).rg, b);
+  float w = 5.0 + 0.0047 * s.y;
+  return smoothstep(-w, w, p.y - s.x);
+}
+
+void main() {
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= int(pc.width) || xy.y >= int(pc.height))
+    return;
+  vec2 uv = (vec2(xy) + 0.5) / vec2(pc.width, pc.height);
+  vec4 q = pc.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+  vec3 rd = normalize(q.xyz / q.w);
+  vec3 ro = vec3(0.0, pc.sunDir.w, 0.0);
+  vec3 sunDir = pc.sunDir.xyz;
+  float tLimit = atmosphereRayLength(ro, rd);
+  float cosTheta = dot(rd, sunDir);
+  float pR = rayleighPhase(cosTheta);
+  float pM = miePhase(cosTheta);
+
+  vec3 L = vec3(0.0);   // shadowed
+  vec3 Lun = vec3(0.0); // without the terrain shadows
+  vec3 T = vec3(1.0);
+  float t0 = 0.0;
+  for (uint z = 0u; z < kAerialLutSize; z++) {
+    float s = (float(z) + 0.5) / float(kAerialLutSize);
+    float t1 = min(s * s * kAerialMaxKm, tLimit);
+    if (t1 > t0) {
+      const int kSteps = 3;
+      float dt = (t1 - t0) / float(kSteps);
+      for (int i = 0; i < kSteps; i++) {
+        float t = t0 + (float(i) + 0.5) * dt;
+        vec3 p = ro + rd * t;
+        float r = length(p);
+        float sunCos = dot(sunDir, p / r);
+        Medium m = sampleMedium(r - kRb);
+        vec3 sunT = sampleLut(pc.texTransmittance, pc.samp, transmittanceUv(r, sunCos));
+        float earthShadow = raySphere(p, sunDir, kRb) > 0.0 ? 0.0 : 1.0;
+        vec3 ms = sampleLut(pc.texMultiScat, pc.samp, multiScatUv(r, sunCos));
+        vec3 sun = earthShadow * sunT * (m.scatR * pR + m.scatM * pM);
+        vec3 ambient = ms * (m.scatR + m.scatM);
+        vec3 sampleT = exp(-m.ext * dt);
+        vec3 w = T * (1.0 - sampleT) / m.ext;
+        L += w * (sun * sunVisibility(pc.cameraPos.xyz + rd * (t * 1000.0)) + ambient);
+        Lun += w * (sun + ambient);
+        T *= sampleT;
+      }
+      t0 = t1;
+    }
+    imageStore(kTextures3DInOut[pc.texOut], ivec3(xy, z), vec4(L, 1.0));
+    imageStore(kTextures3DInOut[pc.texOutT], ivec3(xy, z), vec4(T, 1.0));
+  }
+  imageStore(kTextures2DInOut[pc.texSkyShadow], xy, vec4(max(Lun - L, vec3(0.0)), 0.0));
+}
+)";
+
+// Shared GLSL: physically based lighting and aerial perspective for opaque surfaces (fragment shaders, injected as
+// %AERIAL_FUNC%). Everything is linear scene radiance in the units of the atmosphere model (the sun's illuminance outside
+// the atmosphere is 1): sunlight through the atmosphere's transmittance, skylight from the same atmosphere. The output is
+// exposed and compressed (Reinhard on the max channel) so that the MSAA resolve averages perceptually; the post pass
+// expands it again and tone maps.
+const char* codeAerialFunc = R"(
+#ifndef AERIAL_FUNC_GLSL
+#define AERIAL_FUNC_GLSL
+%CONSTS%
+%ATMOSPHERE_FUNC%
+
+// material colors are authored display-referred: linearized and a little desaturated, closer to measured albedos
+const vec3 kLeafTransmission = vec3(1.0, 1.15, 0.5); // relative to the albedo: light through a leaf is yellower
+
+vec3 linearAlbedo(vec3 c) {
+  vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
+  return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, 0.8), vec3(0.0));
+}
+
+// a map of the landscape: the near map covers the world, the far map the far heightfield around it
+vec4 landscapeMap(uint texNear, uint texFar, vec2 p) {
+  float t = smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, max(abs(p.x), abs(p.y)));
+  vec4 a = vec4(0.0);
+  if (t < 1.0)
+    a = textureLod(nonuniformEXT(sampler2D(kTextures2D[texNear], kSamplers[pc.perFrame.sampTerrain])), p / (2.0 * kWorldHalf) + 0.5, 0.0);
+  if (t > 0.0)
+    a = mix(a, textureLod(nonuniformEXT(sampler2D(kTextures2D[texFar], kSamplers[pc.perFrame.sampTerrain])),
+                          p / (2.0 * kFarHalf) + 0.5, 0.0), t);
+  return a;
+}
+
+// the shadows of the mountains: the sun is visible above a height stored for every spot; the penumbra widens with the
+// distance to the occluder (the sun's disk is 0.53 deg wide), plus some slack for the coarser meshes far away
+float terrainShadow(vec3 p) {
+  vec2 s = landscapeMap(pc.perFrame.texTerrainShadow, pc.perFrame.texTerrainShadowFar, p.xz).rg;
+  float w = 0.4 + 0.0047 * s.y + 0.0015 * length(p - pc.perFrame.cameraPos.xyz);
+  return smoothstep(-w, w, p.y - s.x);
+}
+
+// the share of the sky above the terrain's horizon; the hidden part is replaced by the (dimmer) slopes around
+float skyVisibility(vec3 p) {
+  return mix(0.3, 1.0, landscapeMap(pc.perFrame.texSkyVisibility, pc.perFrame.texSkyVisibilityFar, p.xz).r);
+}
+
+// sunlight reaching a point (irradiance on a surface facing the sun): gone once the sun sets behind the planet or the
+// mountains
+vec3 sunIrradiance(vec3 worldPos) {
+  vec3 L = normalize(pc.perFrame.lightDir.xyz);
+  float r = kRb + max(worldPos.y * 0.001, 0.002);
+  float horizon = -sqrt(max(1.0 - kRb * kRb / (r * r), 0.0));
+  vec3 T = sampleLut(pc.perFrame.texTransmittance, pc.perFrame.sampAtmosphere, transmittanceUv(r, L.y));
+  return T * smoothstep(horizon - 0.004, horizon + 0.004, L.y) * terrainShadow(worldPos);
+}
+
+// irradiance from the sky and the ground bounce on a surface facing n
+vec3 skyIrradiance(vec3 n) {
+  SkyLight s = pc.perFrame.skyLight;
+  vec3 e = s.sh[0].rgb * 0.282095 + s.sh[1].rgb * (0.488603 * n.y) + s.sh[2].rgb * (0.488603 * n.z) +
+           s.sh[3].rgb * (0.488603 * n.x) + s.sh[4].rgb * (1.092548 * n.x * n.y) + s.sh[5].rgb * (1.092548 * n.y * n.z) +
+           s.sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0)) + s.sh[7].rgb * (1.092548 * n.x * n.z) +
+           s.sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+  return max(e, vec3(0.0));
+}
+
+// GGX specular BRDF times the cosine: height-correlated Smith visibility, Schlick Fresnel
+float specularGGX(vec3 N, vec3 V, vec3 L, float roughness, float F0) {
+  vec3 H = normalize(L + V);
+  float NdotL = max(dot(N, L), 0.0);
+  float NdotV = max(dot(N, V), 1e-4);
+  float NdotH = max(dot(N, H), 0.0);
+  float a = roughness * roughness;
+  float a2 = a * a;
+  float d = NdotH * NdotH * (a2 - 1.0) + 1.0;
+  float D = a2 / (PI * d * d);
+  float vis = 0.5 / (NdotL * sqrt(NdotV * NdotV * (1.0 - a2) + a2) + NdotV * sqrt(NdotL * NdotL * (1.0 - a2) + a2) + 1e-5);
+  float F = F0 + (1.0 - F0) * pow(1.0 - max(dot(V, H), 0.0), 5.0);
+  return D * vis * F * NdotL;
+}
+
+// aerial perspective: the surface radiance attenuated by the air in front of it, plus the light scattered towards the
+// camera; then exposed and compressed for the resolve
+vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
+  float distKm = length(worldPos - pc.perFrame.cameraPos.xyz) * 0.001 * pc.perFrame.aerialScale;
+  float z = sqrt(distKm / kAerialMaxKm);
+  vec3 uvw = vec3(gl_FragCoord.xy * pc.perFrame.viewport.zw, z);
+  vec3 inscatter = textureBindless3DLod(pc.perFrame.texAerial, pc.perFrame.sampAtmosphere, uvw, 0.0).rgb;
+  vec3 T = textureBindless3DLod(pc.perFrame.texAerialTransmittance, pc.perFrame.sampAtmosphere, uvw, 0.0).rgb;
+  // in front of the first slice: fade in from no scattering
+  float f = clamp(z * float(kAerialLutSize) * 2.0, 0.0, 1.0);
+  vec3 x = (radiance * mix(vec3(1.0), T, f) + inscatter * f) * pc.perFrame.skyLight.exposure.x;
+  return x / (1.0 + max(x.r, max(x.g, x.b)));
+}
+#endif // AERIAL_FUNC_GLSL
+)";
+
+// Sky light: projects the sky-view LUT and the light bounced off the ground onto second order spherical harmonics,
+// convolved with the cosine lobe (Ramamoorthi and Hanrahan 2001): surfaces get the irradiance for their normal
+const char* codeSkyLightCompute = R"(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+
+layout(std430, buffer_reference) writeonly buffer SkyLightOut {
+  vec4 sh[9];
+};
+
+layout(push_constant) uniform constants {
+  vec4 sunDir;       // xyz = world direction towards the sun, w = camera radius (km)
+  vec4 groundAlbedo; // average albedo of the landscape
+  SkyLightOut result;
+  uint texSkyView;
+  uint texTransmittance;
+  uint samp;
+} pc;
+
+%ATMOSPHERE_FUNC%
+
+const uint kThetaSteps = 64u;
+const uint kPhiSteps = 128u;
+const uint kDirs = kThetaSteps * kPhiSteps;
+
+shared vec3 sSum[9][256];
+shared vec3 sUp[256];
+
+// uniform over the sphere
+vec3 direction(uint i) {
+  float cosT = 1.0 - 2.0 * (float(i / kPhiSteps) + 0.5) / float(kThetaSteps);
+  float phi = 2.0 * PI * (float(i % kPhiSteps) + 0.5) / float(kPhiSteps);
+  float sinT = sqrt(max(1.0 - cosT * cosT, 0.0));
+  return vec3(sinT * cos(phi), cosT, sinT * sin(phi));
+}
+
+void basis(vec3 n, out float y[9]) {
+  y[0] = 0.282095;
+  y[1] = 0.488603 * n.y;
+  y[2] = 0.488603 * n.z;
+  y[3] = 0.488603 * n.x;
+  y[4] = 1.092548 * n.x * n.y;
+  y[5] = 1.092548 * n.y * n.z;
+  y[6] = 0.315392 * (3.0 * n.z * n.z - 1.0);
+  y[7] = 1.092548 * n.x * n.z;
+  y[8] = 0.546274 * (n.x * n.x - n.y * n.y);
+}
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  float r = pc.sunDir.w;
+  vec3 sunDir = pc.sunDir.xyz;
+  vec2 sunH = sunDir.xz / max(length(sunDir.xz), 1e-5);
+  vec3 ro = vec3(0.0, r, 0.0);
+
+  vec3 sum[9];
+  for (int k = 0; k != 9; k++)
+    sum[k] = vec3(0.0);
+  vec3 up = vec3(0.0);
+  // the sky (and the air in front of the ground)
+  for (uint i = t; i < kDirs; i += 256u) {
+    vec3 d = direction(i);
+    bool ground = raySphere(ro, d, kRb) > 0.0;
+    vec2 dH = d.xz / max(length(d.xz), 1e-5);
+    vec3 L = sampleLut(pc.texSkyView, pc.samp, skyViewUv(ground, d.y, dot(dH, sunH), r));
+    float y[9];
+    basis(d, y);
+    for (int k = 0; k != 9; k++)
+      sum[k] += L * y[k];
+    if (!ground)
+      up += L * max(d.y, 0.0);
+  }
+  const float dw = 4.0 * PI / float(kDirs);
+  sUp[t] = up * dw;
+  barrier();
+  for (uint n = 128u; n != 0u; n >>= 1u) {
+    if (t < n)
+      sUp[t] += sUp[t + n];
+    barrier();
+  }
+  // the ground: lit by the sun and the sky, a Lambertian reflector
+  vec3 sunT = sampleLut(pc.texTransmittance, pc.samp, transmittanceUv(r, sunDir.y));
+  vec3 Lg = pc.groundAlbedo.rgb / PI * (sunT * max(sunDir.y, 0.0) + sUp[0]);
+  for (uint i = t; i < kDirs; i += 256u) {
+    vec3 d = direction(i);
+    if (raySphere(ro, d, kRb) > 0.0) {
+      float y[9];
+      basis(d, y);
+      for (int k = 0; k != 9; k++)
+        sum[k] += Lg * y[k];
+    }
+  }
+  for (int k = 0; k != 9; k++)
+    sSum[k][t] = sum[k] * dw;
+  barrier();
+  for (uint n = 128u; n != 0u; n >>= 1u) {
+    if (t < n)
+      for (int k = 0; k != 9; k++)
+        sSum[k][t] += sSum[k][t + n];
+    barrier();
+  }
+  if (t < 9u) {
+    const float kBand[9] = float[9](PI, 2.0 * PI / 3.0, 2.0 * PI / 3.0, 2.0 * PI / 3.0, PI / 4.0, PI / 4.0, PI / 4.0, PI / 4.0, PI / 4.0);
+    pc.result.sh[t] = vec4(sSum[t][0] * kBand[t], 0.0);
+  }
+}
+)";
+
+// Light on the landscape from the heightmaps, on the near (world) and the far map:
+//  - sun shadows: marching towards the sun, the height above which the sun is visible and the distance to the occluder
+//    (recomputed when the sun moves)
+//  - sky visibility (SKY_VISIBILITY): the share of the cosine-weighted sky above the horizon of 12 directions (once)
+const char* codeTerrainLightCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+#ifdef SKY_VISIBILITY
+layout (set = 0, binding = 2, r8) uniform writeonly image2D kTextures2DOut[];
+#else
+layout (set = 0, binding = 2, rg32f) uniform writeonly image2D kTextures2DOut[];
+#endif
+
+layout(push_constant) uniform constants {
+  vec4 sun;     // xy = horizontal direction towards the sun, z = tan(elevation), w = the highest terrain
+  uint texHeight;
+  uint texHeightFar;
+  uint samp;
+  uint texOut;
+  uint size;
+  float extent; // the map covers [-extent, extent]^2
 } pc;
 
 %CONSTS%
-%ATMOSPHERE_FUNC%
+
+// bilinear heights, prefiltered to the footprint
+float coarseHeight(vec2 p, float footprint) {
+  float t = smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, max(abs(p.x), abs(p.y)));
+  float h = 0.0;
+  if (t < 1.0)
+    h = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHeight], kSamplers[pc.samp])), p / (2.0 * kWorldHalf) + 0.5,
+                   max(log2(footprint / kNearTexel), 0.0)).r;
+  if (t > 0.0)
+    h = mix(h, textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHeightFar], kSamplers[pc.samp])), p / (2.0 * kFarHalf) + 0.5,
+                          max(log2(footprint / kFarTexel), 0.0)).r, t);
+  return h;
+}
 
 void main() {
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
   if (xy.x >= int(pc.size) || xy.y >= int(pc.size))
     return;
-  vec2 uv = (vec2(xy) + 0.5) / float(pc.size);
-  vec4 p = pc.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
-  vec3 rd = normalize(p.xyz / p.w);
-  vec3 ro = vec3(0.0, pc.sunDir.w, 0.0);
-  float tLimit = atmosphereRayLength(ro, rd);
-
-  vec3 L = vec3(0.0);
-  vec3 T = vec3(1.0);
-  float t0 = 0.0;
-  for (uint z = 0; z < pc.size; z++) {
-    float s = (float(z) + 0.5) / float(pc.size);
-    float t1 = min(s * s * kAerialMaxKm, tLimit);
-    if (t1 > t0) {
-      integrateSegment(ro, rd, t0, t1, 2, pc.sunDir.xyz, pc.texTransmittance, pc.texMultiScat, pc.samp, L, T);
-      t0 = t1;
+  float texel = 2.0 * pc.extent / float(pc.size);
+  vec2 p = ((vec2(xy) + 0.5) / float(pc.size) * 2.0 - 1.0) * pc.extent;
+#ifdef SKY_VISIBILITY
+  float h0 = coarseHeight(p, texel) + 2.0;
+  const int kDirs = 12;
+  float vis = 0.0;
+  for (int i = 0; i != kDirs; i++) {
+    float a = (float(i) + 0.5) * 6.2831853 / float(kDirs);
+    vec2 d = vec2(cos(a), sin(a));
+    float tanH = 0.0;
+    float t = texel;
+    for (int k = 0; k != 48 && max(abs(p.x + d.x * t), abs(p.y + d.y * t)) < kFarHalf; k++) {
+      tanH = max(tanH, (coarseHeight(p + d * t, 0.15 * t) - h0) / t);
+      t *= 1.15;
     }
-    imageStore(kTextures3DInOut[pc.texOut], ivec3(xy, z), vec4(L, dot(T, vec3(1.0 / 3.0))));
+    vis += 1.0 / (1.0 + tanH * tanH); // cos^2 of the horizon's elevation
+  }
+  imageStore(kTextures2DOut[pc.texOut], xy, vec4(vis / float(kDirs)));
+#else
+  float yMin = -1e6;
+  float tOcc = 0.0;
+  float t = texel;
+  for (int k = 0; k != 240 && max(abs(p.x + pc.sun.x * t), abs(p.y + pc.sun.y * t)) < kFarHalf; k++) {
+    float y = coarseHeight(p + pc.sun.xy * t, 0.04 * t) - t * pc.sun.z;
+    if (y > yMin) {
+      yMin = y;
+      tOcc = t;
+    }
+    if (pc.sun.w - t * pc.sun.z < yMin)
+      break; // nothing further away can rise above
+    t *= 1.04;
+  }
+  imageStore(kTextures2DOut[pc.texOut], xy, vec4(yMin, tOcc, 0.0, 0.0));
+#endif
+}
+)";
+
+// Auto exposure: the center-weighted log average of the scene luminance (decoded from the resolved image of this frame)
+// sets the exposure of the next frames, adapting like an eye or a camera; it only partly compensates dark scenes
+const char* codeExposureCompute = R"(
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+
+layout(std430, buffer_reference) buffer ExposureState {
+  vec4 sh[9];
+  vec4 exposure;
+};
+
+layout(push_constant) uniform constants {
+  ExposureState state;
+  uint texHDR;
+  uint samp;
+  float dt;
+  float compensation; // EV
+  float manual;       // > 0: a fixed exposure
+  uint reset;         // jump to the target
+} pc;
+
+shared float sLog[256];
+shared float sWeight[256];
+
+void main() {
+  uint t = gl_LocalInvocationID.x;
+  ivec2 size = textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), 0);
+  float current = pc.state.exposure.x;
+  float sumLog = 0.0;
+  float sumWeight = 0.0;
+  const uint kW = 64u, kH = 36u;
+  for (uint i = t; i < kW * kH; i += 256u) {
+    vec2 uv = (vec2(i % kW, i / kW) + 0.5) / vec2(kW, kH);
+    vec3 y = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), ivec2(uv * vec2(size)), 0).rgb;
+    vec3 x = y / max(1.0 - max(y.r, max(y.g, y.b)), 1e-3);
+    float lum = dot(x, vec3(0.2126, 0.7152, 0.0722)) / current;
+    float w = 1.0 - 0.6 * smoothstep(0.1, 0.7, length((uv - 0.5) * vec2(1.6, 1.0)));
+    sumLog += w * log2(clamp(lum, 1e-5, 10.0));
+    sumWeight += w;
+  }
+  sLog[t] = sumLog;
+  sWeight[t] = sumWeight;
+  barrier();
+  for (uint n = 128u; n != 0u; n >>= 1u) {
+    if (t < n) {
+      sLog[t] += sLog[t + n];
+      sWeight[t] += sWeight[t + n];
+    }
+    barrier();
+  }
+  if (t == 0u) {
+    float average = exp2(sLog[0] / sWeight[0]);
+    // 6 for a sunny landscape (average 0.03); darker scenes get only partly brighter, like a photograph of them
+    float target = 6.0 * exp2(pc.compensation) * pow(0.03 / clamp(average, 1e-4, 1.0), 0.75);
+    float e = pc.reset != 0u ? target : exp(mix(log(current), log(target), 1.0 - exp(-1.5 * pc.dt)));
+    pc.state.exposure = vec4(pc.manual > 0.0 ? pc.manual : e, average, 0.0, 0.0);
   }
 }
 )";
 
-// Shared GLSL: tone mapping and aerial perspective for opaque surfaces (fragment shaders, injected as %AERIAL_FUNC%)
-// Surface colors are display-referred: they are mapped to scene radiance, attenuated and in-scattered, and mapped back.
-const char* codeAerialFunc = R"(
-%CONSTS%
-vec3 toneMap(vec3 x) {
-  return pow(1.0 - exp(-x * pc.perFrame.exposure), vec3(1.0 / 2.2));
+// Bloom: the glow of a camera lens around bright light (Jimenez 2014). The resolved image is decoded and downsampled into
+// a chain of half resolutions (13 taps, a Karis average on the first level against fireflies), then upsampled back with a
+// tent filter, adding up the levels.
+const char* codeBloomCompute = R"(
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+layout (set = 0, binding = 2, rgba16f) uniform writeonly image2D kTextures2DOut[];
+
+layout(push_constant) uniform constants {
+  uint texIn;
+  uint texAdd;  // upsampling: the level of the downsampling chain to add
+  uint texOut;
+  uint samp;
+  uint width;   // of the output
+  uint height;
+  uint mode;    // 0 = first downsample (decodes the resolved image), 1 = downsample, 2 = upsample
+} pc;
+
+vec3 tap(vec2 uv) {
+  vec3 c = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.samp])), uv, 0.0).rgb;
+  if (pc.mode == 0u)
+    c = c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3);
+  return c;
 }
 
-vec3 inverseToneMap(vec3 c) {
-  return -log(max(1.0 - pow(clamp(c, 0.0, 0.999), vec3(2.2)), 1e-4)) / pc.perFrame.exposure;
+float karis(vec3 a, vec3 b, vec3 c, vec3 d) {
+  return 1.0 / (1.0 + dot(a + b + c + d, vec3(0.25 * 0.2126, 0.25 * 0.7152, 0.25 * 0.0722)));
 }
 
-vec3 applyAerialPerspective(vec3 color, vec3 worldPos) {
-  float distKm = length(worldPos - pc.perFrame.cameraPos.xyz) * 0.001 * pc.perFrame.aerialScale;
-  float z = sqrt(distKm / kAerialMaxKm);
-  vec4 ap = textureBindless3DLod(pc.perFrame.texAerial, pc.perFrame.sampAtmosphere, vec3(gl_FragCoord.xy * pc.perFrame.viewport.zw, z), 0.0);
-  // in front of the first slice: fade in from no scattering
-  ap = mix(vec4(0.0, 0.0, 0.0, 1.0), ap, clamp(z * float(kAerialLutSize) * 2.0, 0.0, 1.0));
-  return toneMap(inverseToneMap(color) * ap.a + ap.rgb);
+void main() {
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= int(pc.width) || xy.y >= int(pc.height))
+    return;
+  vec2 uv = (vec2(xy) + 0.5) / vec2(pc.width, pc.height);
+  vec3 c;
+  if (pc.mode == 2u) {
+    vec2 d = 1.0 / vec2(textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.samp])), 0));
+    c = (tap(uv + vec2(-d.x, -d.y)) + 2.0 * tap(uv + vec2(0.0, -d.y)) + tap(uv + vec2(d.x, -d.y)) +
+         2.0 * tap(uv + vec2(-d.x, 0.0)) + 4.0 * tap(uv) + 2.0 * tap(uv + vec2(d.x, 0.0)) +
+         tap(uv + vec2(-d.x, d.y)) + 2.0 * tap(uv + vec2(0.0, d.y)) + tap(uv + vec2(d.x, d.y))) / 16.0;
+    c += texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texAdd], kSamplers[pc.samp])), xy, 0).rgb;
+  } else {
+    vec2 d = 1.0 / vec2(textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.samp])), 0));
+    vec3 a = tap(uv + d * vec2(-2.0, -2.0)), b = tap(uv + d * vec2(0.0, -2.0)), e = tap(uv + d * vec2(2.0, -2.0));
+    vec3 f = tap(uv + d * vec2(-2.0, 0.0)), g = tap(uv), h = tap(uv + d * vec2(2.0, 0.0));
+    vec3 i = tap(uv + d * vec2(-2.0, 2.0)), j = tap(uv + d * vec2(0.0, 2.0)), k = tap(uv + d * vec2(2.0, 2.0));
+    vec3 l = tap(uv + d * vec2(-1.0, -1.0)), m = tap(uv + d * vec2(1.0, -1.0));
+    vec3 n = tap(uv + d * vec2(-1.0, 1.0)), o = tap(uv + d * vec2(1.0, 1.0));
+    if (pc.mode == 0u) {
+      // weighted by brightness: single bright pixels do not flicker in the glow
+      float wc = karis(l, m, n, o), w0 = karis(a, b, f, g), w1 = karis(b, e, g, h), w2 = karis(f, g, i, j), w3 = karis(g, h, j, k);
+      c = (wc * 0.5 * (l + m + n + o) +
+           0.125 * (w0 * (a + b + f + g) + w1 * (b + e + g + h) + w2 * (f + g + i + j) + w3 * (g + h + j + k))) /
+          (4.0 * (wc * 0.5 + 0.125 * (w0 + w1 + w2 + w3)));
+    } else {
+      c = (l + m + n + o) * 0.125 + (a + e + i + k) * 0.03125 + (b + f + h + j) * 0.0625 + g * 0.125;
+    }
+  }
+  imageStore(kTextures2DOut[pc.texOut], xy, vec4(c, 1.0));
+}
+)";
+
+// Post: expands the resolved image (see outputRadiance()), adds the bloom, tone maps it with AgX (Sobotka; polynomial fit by Wrensch) and
+// encodes it for the display, with a little dither against banding in the sky
+const char* codePostFS = R"(
+layout (location=0) out vec4 out_FragColor;
+
+const uint kBloomLevels = %BLOOM_LEVELS%;
+
+layout(push_constant) uniform constants {
+  uint texHDR;
+  uint samp;
+  uint texBloom;
+  float bloom; // strength
+} pc;
+
+vec3 agxContrast(vec3 x) {
+  vec3 x2 = x * x;
+  vec3 x4 = x2 * x2;
+  return 15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232;
+}
+
+vec3 agx(vec3 c) {
+  const mat3 kInset = mat3(0.842479062253094, 0.0423282422610123, 0.0423756549057051,
+                           0.0784335999999992, 0.878468636469772, 0.0784336,
+                           0.0792237451477643, 0.0791661274605434, 0.879142973793104);
+  const mat3 kOutset = mat3(1.19687900512017, -0.0528968517574562, -0.0529716355144438,
+                            -0.0980208811401368, 1.15190312990417, -0.0980434501171241,
+                            -0.0990297440797205, -0.0989611768448433, 1.15107367264116);
+  const float kMinEv = -12.47393;
+  const float kMaxEv = 4.026069;
+  c = clamp(log2(max(kInset * c, vec3(1e-10))), kMinEv, kMaxEv);
+  c = agxContrast((c - kMinEv) / (kMaxEv - kMinEv));
+  // a slightly punchier look: more contrast and saturation in the midtones
+  float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
+  c = pow(max(c, vec3(0.0)), vec3(1.15));
+  c = luma + 1.15 * (c - luma);
+  return pow(max(kOutset * c, vec3(0.0)), vec3(2.2)); // linear again
+}
+
+vec3 encodeSRGB(vec3 c) {
+  return mix(c * 12.92, 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055, step(vec3(0.0031308), c));
+}
+
+void main() {
+  vec3 y = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), ivec2(gl_FragCoord.xy), 0).rgb;
+  vec3 x = y / max(1.0 - max(y.r, max(y.g, y.b)), 1e-3);
+  vec2 uv = gl_FragCoord.xy / vec2(textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), 0));
+  vec3 glow = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texBloom], kSamplers[pc.samp])), uv, 0.0).rgb / float(kBloomLevels);
+  x = mix(x, glow, pc.bloom);
+  vec3 c = encodeSRGB(clamp(agx(x), 0.0, 1.0));
+  float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
+  out_FragColor = vec4(c + dither / 255.0, 1.0);
 }
 )";
 
@@ -1489,15 +2025,24 @@ void main() {
   vec2 sunH = sunDir.xz / max(length(sunDir.xz), 1e-5);
   vec2 uv = skyViewUv(hitsGround, dir.y, dot(dirH, sunH), r);
   vec3 L = sampleLut(pc.perFrame.texSkyView, pc.perFrame.sampAtmosphere, uv);
+  // minus the light the terrain's shadows keep from being scattered (light shafts)
+  vec3 lost = textureBindless2D(pc.perFrame.texSkyShadow, pc.perFrame.sampAtmosphere, gl_FragCoord.xy * pc.perFrame.viewport.zw).rgb;
+  L = max(L - lost, vec3(0.0));
 
-  // sun disk
+  // sun disk: its radiance is the illuminance over the solid angle (angular radius 0.2666 deg), with limb darkening
   if (!hitsGround) {
-    float cosSun = dot(dir, sunDir);
-    float disk = smoothstep(0.99996, 0.99998, cosSun);
-    vec3 sunT = sampleLut(pc.perFrame.texTransmittance, pc.perFrame.sampAtmosphere, transmittanceUv(r, sunDir.y));
-    L += disk * sunT * 40.0;
+    const float kSunRadius = 0.004653;
+    float a = acos(clamp(dot(dir, sunDir), -1.0, 1.0)) / kSunRadius;
+    if (a < 1.2) {
+      float mu = sqrt(max(1.0 - a * a, 0.0));
+      float limb = 1.0 - 0.6 * (1.0 - mu);
+      float edge = 1.0 - smoothstep(1.0 - 0.15, 1.0, a);
+      vec3 sunT = sampleLut(pc.perFrame.texTransmittance, pc.perFrame.sampAtmosphere, transmittanceUv(r, sunDir.y));
+      L += sunT * edge * limb / (PI * kSunRadius * kSunRadius * 0.8);
+    }
   }
-  out_FragColor = vec4(toneMap(L), 1.0);
+  vec3 x = L * pc.perFrame.skyLight.exposure.x;
+  out_FragColor = vec4(x / (1.0 + max(x.r, max(x.g, x.b))), 1.0);
 }
 )";
 
@@ -1886,36 +2431,22 @@ void main() {
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
 
-  // hemisphere ambient: sky blue from above, warm ground bounce from below
-  float skyBlend = N.y * 0.5 + 0.5;
-  vec3 ambient = mix(vec3(0.10, 0.08, 0.05), vec3(0.18, 0.22, 0.30), skyBlend);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+  vec3 a = linearAlbedo(v_Color);
 
-  // wrapped diffuse (softer than hard Lambertian cutoff)
-  vec3 sunColor = pc.perFrame.sunColor.rgb;
+  // the blades within a pixel face all directions: wrapped diffuse reflection, and the blades lit from behind transmit
+  // light like the leaves (more of them towards the sun; the tips are thinner)
   float wrapDiffuse = max(0.0, (dot(N, L) + 0.4) / 1.4);
-  vec3 diffuse = sunColor * wrapDiffuse;
-
-  // subsurface translucency: light transmits through thin blades when backlit
-  vec3 transLightDir = L + N * 0.3;
-  float transDot = max(0.0, dot(-normalize(transLightDir), V));
-  float translucency = pow(transDot, 6.0) * 0.5;
-  translucency *= v_AO; // tips are thinner, transmit more light
-  vec3 transColor = v_Color * sunColor * translucency;
-
-  // subtle Blinn-Phong specular (blade sheen)
-  vec3 H = normalize(L + V);
-  float spec = pow(max(dot(N, H), 0.0), 32.0) * 0.12;
-
-  // wind-driven AO: bent blades darken (self-shadowing)
+  float trans = (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0)) * v_AO;
+  // bent blades shadow each other, the sky is hidden near the ground
   float windAO = 1.0 - clamp(v_BendAmount * 0.6, 0.0, 0.35);
+  float ao = sampleSSAO() * v_AO * windAO * skyVisibility(v_WorldPos);
 
-  float shd = shadow(v_ShadowCoords);
-  float ao = sampleSSAO();
-
-  vec3 color = v_Color * (ambient * ao + diffuse * shd) * v_AO * windAO
-             + transColor * shd
-             + sunColor * spec * shd;
-  out_FragColor = vec4(applyAerialPerspective(color, v_WorldPos), 1.0);
+  // the sheen of the blades, faded out once they get thinner than a pixel (it would sparkle)
+  float sheen = 0.3 * (1.0 - smoothstep(8.0, 30.0, length(pc.perFrame.cameraPos.xyz - v_WorldPos)));
+  vec3 color = (E * (a * wrapDiffuse * v_AO * windAO + a * kLeafTransmission * trans) + a * skyIrradiance(N) * ao) / PI +
+               E * specularGGX(N, V, L, 0.6, 0.04) * sheen;
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
 )";
 
@@ -2371,19 +2902,11 @@ void main() {
   return;
 #endif
 
-  float skyBlend = N.y * 0.5 + 0.5;
-  vec3 ambient = mix(vec3(0.14, 0.12, 0.08), vec3(0.26, 0.31, 0.40), skyBlend);
-
-  vec3 sunColor = pc.perFrame.sunColor.rgb;
-  float wrapDiffuse = max(0.0, (dot(N, L) + 0.2) / 1.2);
-  vec3 H = normalize(L + V);
-  float spec = pow(max(dot(N, H), 0.0), 16.0) * (0.03 + 0.25 * snowCover);
-
-  float shd = shadow(v_ShadowCoords);
-  float ao = sampleSSAO() * v_AO * mix(0.6, 1.0, h);
-
-  vec3 color = albedo * (ambient * ao + sunColor * wrapDiffuse * shd) + sunColor * spec * shd;
-  out_FragColor = vec4(applyAerialPerspective(color, v_WorldPos), 1.0);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+  float ao = sampleSSAO() * v_AO * mix(0.6, 1.0, h) * skyVisibility(v_WorldPos);
+  vec3 a = linearAlbedo(albedo);
+  vec3 color = a / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N) * ao) + E * specularGGX(N, V, L, mix(0.8, 0.5, snowCover), 0.04);
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
 )";
 
@@ -2574,7 +3097,6 @@ void main() {
   float px = max(length(fwidth(v_Local)), 1e-5); // leaf-space size of a pixel
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
-  vec3 sunColor = pc.perFrame.sunColor.rgb;
 
   if (v_Kind == 2u) {
     // fruit: shaded sphere impostor
@@ -2594,12 +3116,11 @@ void main() {
     out_Depth = vec2(gl_FragCoord.z, 0.0);
     return;
 #endif
-    vec3 H = normalize(L + V);
-    float spec = pow(max(dot(N, H), 0.0), 60.0) * 0.5;
-    float shd = shadow(v_ShadowCoords);
-    vec3 ambient = mix(vec3(0.10, 0.08, 0.05), vec3(0.18, 0.22, 0.30), N.y * 0.5 + 0.5);
-    vec3 color = albedo * (ambient * v_AO + sunColor * max(dot(N, L), 0.0) * shd) + sunColor * spec * shd;
-    out_FragColor = vec4(applyAerialPerspective(color, v_WorldPos), alpha);
+    vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+    vec3 a = linearAlbedo(albedo);
+    float ao = v_AO * skyVisibility(v_WorldPos);
+    vec3 color = a / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N) * ao) + E * specularGGX(N, V, L, 0.3, 0.04);
+    out_FragColor = vec4(outputRadiance(color, v_WorldPos), alpha);
     return;
   }
 
@@ -2648,20 +3169,17 @@ void main() {
   return;
 #endif
 
+  // thin leaves: diffuse reflection on the lit side, diffuse transmission (yellower, forward scattered) from behind
   float NdotL = dot(N, L);
-  float diffuse = max(0.0, (NdotL + 0.25) / 1.25);
-  // light transmitted through the thin blade when lit from behind
-  float trans = (pow(max(dot(-L, V), 0.0), 4.0) * 0.6 + 0.35) * max(-NdotL, 0.0);
-  vec3 transColor = albedo * vec3(1.1, 1.2, 0.55);
-  vec3 H = normalize(L + V);
-  float spec = backFace ? 0.0 : pow(max(dot(N, H), 0.0), 40.0) * 0.18 * (1.0 - 0.5 * vein);
-
-  vec3 ambient = mix(vec3(0.16, 0.15, 0.10), vec3(0.30, 0.36, 0.45), N.y * 0.5 + 0.5);
-  float shd = shadow(v_ShadowCoords);
-  float ao = sampleSSAO() * v_AO;
-
-  vec3 color = albedo * (ambient * ao + sunColor * diffuse * shd) + transColor * sunColor * trans * shd + sunColor * spec * shd;
-  out_FragColor = vec4(applyAerialPerspective(color, v_WorldPos), alpha);
+  vec3 a = linearAlbedo(albedo);
+  vec3 aT = a * kLeafTransmission;
+  float trans = (pow(max(dot(-L, V), 0.0), 4.0) * 0.35 + 0.45) * max(-NdotL, 0.0);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+  float ao = sampleSSAO() * v_AO * skyVisibility(v_WorldPos);
+  vec3 sky = skyIrradiance(N) * a + skyIrradiance(-N) * aT * 0.5;
+  float spec = backFace ? 0.0 : specularGGX(N, V, L, 0.5, 0.04) * 0.6 * (1.0 - 0.5 * vein);
+  vec3 color = (E * (a * max(NdotL, 0.0) + aT * trans) + sky * ao) / PI + E * spec;
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), alpha);
 }
 )";
 
@@ -2910,15 +3428,15 @@ void main() {
   float translucency = clamp(depth.y / c, 0.0, 1.0);
   vec3 V = -normalize(X);
 
-  // the same lighting as the leaves (wrapped diffuse, light transmitted through the blades)
-  vec3 sunColor = pc.perFrame.sunColor.rgb;
+  // the same lighting as the leaves (the bark does not transmit)
   float NdotL = dot(N, L);
-  float diffuse = max(0.0, (NdotL + 0.25) / 1.25);
-  float trans = translucency * (pow(max(dot(-L, V), 0.0), 4.0) * 0.6 + 0.35) * max(-NdotL, 0.0);
-  vec3 ambient = mix(vec3(0.16, 0.15, 0.10), vec3(0.30, 0.36, 0.45), N.y * 0.5 + 0.5);
-  float shd = shadow(pc.perFrame.light * vec4(X + L * (0.15 * R), 1.0));
-  vec3 color = base * (ambient * ao + sunColor * diffuse * shd) + base * vec3(1.1, 1.2, 0.55) * sunColor * trans * shd;
-  out_FragColor = vec4(applyAerialPerspective(color, X + pc.perFrame.cameraPos.xyz), 1.0);
+  vec3 a = linearAlbedo(base);
+  vec3 aT = a * kLeafTransmission * translucency;
+  float trans = (pow(max(dot(-L, V), 0.0), 4.0) * 0.35 + 0.45) * max(-NdotL, 0.0);
+  vec3 E = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * shadow(pc.perFrame.light * vec4(X + L * (0.15 * R), 1.0));
+  vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT * 0.5) * skyVisibility(X + pc.perFrame.cameraPos.xyz);
+  vec3 color = (E * (a * max(NdotL, 0.0) + aT * trans) + sky * ao) / PI + E * specularGGX(N, V, L, 0.5, 0.04) * 0.3;
+  out_FragColor = vec4(outputRadiance(color, X + pc.perFrame.cameraPos.xyz), 1.0);
 #endif
 }
 )";
@@ -3151,7 +3669,6 @@ struct PerFrame {
   mat4 invViewProj;
   vec4 cameraPos;
   vec4 lightDir;
-  vec4 sunColor;
   vec4 viewport;
   float time;
   uint32_t windTex;
@@ -3179,8 +3696,15 @@ struct PerFrame {
   uint32_t sampAtmosphere;
   float exposure;
   float aerialScale;
+  uint32_t texTerrainShadow;
+  uint32_t texTerrainShadowFar;
+  uint32_t texSkyVisibility;
+  uint32_t texSkyVisibilityFar;
+  uint32_t texAerialTransmittance;
+  uint32_t texSkyShadow;
+  uint64_t skyLight;
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 4 * 16 + 26 * 4);
+static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 8);
 // the impostor bake keeps an array of them: buffer references need 16-byte alignment
 constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
 
@@ -3541,28 +4065,6 @@ struct TerrainQuadtree {
     return true;
   }
 };
-
-// optical depth based sun transmittance at the camera (CPU mirror of the transmittance LUT): tints the sunlight
-static vec3 sunTransmittanceCPU(float cameraAltitudeKm, const vec3& sunDir) {
-  const float kRb = 6360.0f, kRt = 6460.0f;
-  const vec3 ro(0.0f, kRb + std::max(cameraAltitudeKm, 0.002f), 0.0f);
-  // blocked by the planet
-  const float b = glm::dot(ro, sunDir);
-  const float cGround = glm::dot(ro, ro) - kRb * kRb;
-  if (b < 0.0f && b * b - cGround > 0.0f)
-    return vec3(0.0f);
-  const float cTop = glm::dot(ro, ro) - kRt * kRt;
-  const float tMax = -b + sqrtf(b * b - cTop);
-  const int kSteps = 64;
-  const float dt = tMax / kSteps;
-  vec3 opticalDepth(0.0f);
-  for (int i = 0; i != kSteps; i++) {
-    const float h = glm::length(ro + sunDir * ((i + 0.5f) * dt)) - kRb;
-    const float dR = expf(-h / 8.0f), dM = expf(-h / 1.2f), dO = std::max(0.0f, 1.0f - fabsf(h - 25.0f) / 15.0f);
-    opticalDepth += (vec3(5.802e-3f, 13.558e-3f, 33.1e-3f) * dR + vec3(4.40e-3f * dM) + vec3(0.650e-3f, 1.881e-3f, 0.085e-3f) * dO) * dt;
-  }
-  return glm::exp(-opticalDepth);
-}
 
 // GPU pass timing with timestamp queries; results are read back kSlots frames later
 struct GpuProfiler {
@@ -4428,7 +4930,9 @@ VULKAN_APP_MAIN {
   float season = 2.0f; // summer
   float sunElevation = 63.0f; // degrees from horizontal
   float sunAzimuth = 53.0f; // degrees around Y axis
-  float exposure = 12.0f;
+  float exposure = 6.0f;
+  bool autoExposure = true;
+  float exposureCompensation = 0.0f; // EV
   bool logTimings = false; // print the GPU pass timings every 120 frames
   bool noGrass = false;
   bool noForest = false;
@@ -4444,9 +4948,10 @@ VULKAN_APP_MAIN {
     else if (!strcmp(argv[i], "--sun") && i + 2 < argc) {
       sunElevation = (float)atof(argv[++i]);
       sunAzimuth = (float)atof(argv[++i]);
-    } else if (!strcmp(argv[i], "--exposure") && i + 1 < argc)
+    } else if (!strcmp(argv[i], "--exposure") && i + 1 < argc) {
       exposure = (float)atof(argv[++i]);
-    else if (!strcmp(argv[i], "--no-grass"))
+      autoExposure = false;
+    } else if (!strcmp(argv[i], "--no-grass"))
       noGrass = true;
     else if (!strcmp(argv[i], "--no-forest"))
       noForest = true;
@@ -4540,16 +5045,33 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> texAerial = ctx->createTexture({
       .type = lvk::TextureType_3D,
       .format = lvk::Format_RGBA_F16,
-      .dimensions = {kAerialLutSize, kAerialLutSize, kAerialLutSize},
+      .dimensions = {kAerialLutW, kAerialLutH, kAerialLutSize},
       .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
       .debugName = "Texture: aerial perspective LUT",
   });
+  lvk::Holder<lvk::TextureHandle> texAerialT = ctx->createTexture({
+      .type = lvk::TextureType_3D,
+      .format = lvk::Format_RGBA_F16,
+      .dimensions = {kAerialLutW, kAerialLutH, kAerialLutSize},
+      .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+      .debugName = "Texture: aerial perspective transmittance LUT",
+  });
+  lvk::Holder<lvk::TextureHandle> texSkyShadow = createLut(kAerialLutW, kAerialLutH, "Texture: sky shadows");
   lvk::Holder<lvk::SamplerHandle> atmosphereSampler = ctx->createSampler({
       .wrapU = lvk::SamplerWrap_Clamp,
       .wrapV = lvk::SamplerWrap_Clamp,
       .wrapW = lvk::SamplerWrap_Clamp,
       .debugName = "Sampler: atmosphere",
   });
+
+  lvk::Holder<lvk::ShaderModuleHandle> smTransmittance =
+      createShader(codeTransmittanceLutCompute, lvk::Stage_Comp, "Shader Module: transmittance LUT");
+  lvk::Holder<lvk::ShaderModuleHandle> smMultiScat =
+      createShader(codeMultiScatLutCompute, lvk::Stage_Comp, "Shader Module: multiple scattering LUT");
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineTransmittance =
+      ctx->createComputePipeline({.smComp = smTransmittance, .debugName = "Pipeline: transmittance LUT"});
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineMultiScat =
+      ctx->createComputePipeline({.smComp = smMultiScat, .debugName = "Pipeline: multiple scattering LUT"});
 
   Heightfield heightfield;
   TerrainQuadtree quadtree;
@@ -4558,18 +5080,10 @@ VULKAN_APP_MAIN {
     lvk::Holder<lvk::ShaderModuleHandle> smGen = createShader(codeTerrainGenCompute, lvk::Stage_Comp, "Shader Module: terrain generator");
     lvk::Holder<lvk::ShaderModuleHandle> smAttrib =
         createShader(codeTerrainAttribCompute, lvk::Stage_Comp, "Shader Module: terrain attributes");
-    lvk::Holder<lvk::ShaderModuleHandle> smTransmittance =
-        createShader(codeTransmittanceLutCompute, lvk::Stage_Comp, "Shader Module: transmittance LUT");
-    lvk::Holder<lvk::ShaderModuleHandle> smMultiScat =
-        createShader(codeMultiScatLutCompute, lvk::Stage_Comp, "Shader Module: multiple scattering LUT");
     lvk::Holder<lvk::ComputePipelineHandle> pipelineGen =
         ctx->createComputePipeline({.smComp = smGen, .debugName = "Pipeline: terrain gen"});
     lvk::Holder<lvk::ComputePipelineHandle> pipelineAttrib =
         ctx->createComputePipeline({.smComp = smAttrib, .debugName = "Pipeline: terrain attributes"});
-    lvk::Holder<lvk::ComputePipelineHandle> pipelineTransmittance =
-        ctx->createComputePipeline({.smComp = smTransmittance, .debugName = "Pipeline: transmittance LUT"});
-    lvk::Holder<lvk::ComputePipelineHandle> pipelineMultiScat =
-        ctx->createComputePipeline({.smComp = smMultiScat, .debugName = "Pipeline: multiple scattering LUT"});
 
     // 1. heightmaps
     const struct {
@@ -4654,24 +5168,6 @@ VULKAN_APP_MAIN {
       buffer.cmdGenerateMipmap(m.attrib);
       buffer.cmdGenerateMipmap(m.eco);
     }
-    // static atmosphere LUTs
-    {
-      const struct {
-        uint32_t texOut, width, height;
-      } pc = {texTransmittance.index(), kTransmittanceLutW, kTransmittanceLutH};
-      buffer.cmdBindComputePipeline(pipelineTransmittance);
-      buffer.cmdPushConstants(pc);
-      buffer.cmdDispatch({(kTransmittanceLutW + 15) / 16, (kTransmittanceLutH + 15) / 16, 1}, {.storageImages = {texTransmittance}});
-    }
-    {
-      const struct {
-        uint32_t texOut, size, texTransmittance, samp;
-      } pc = {texMultiScat.index(), kMultiScatLutSize, texTransmittance.index(), atmosphereSampler.index()};
-      buffer.cmdBindComputePipeline(pipelineMultiScat);
-      buffer.cmdPushConstants(pc);
-      buffer.cmdDispatch({(kMultiScatLutSize + 7) / 8, (kMultiScatLutSize + 7) / 8, 1},
-                         {.sampledImages = {texTransmittance}, .storageImages = {texMultiScat}});
-    }
     ctx->wait(ctx->submit(buffer));
     attribNear.resize((size_t)kHeightmapSize * kHeightmapSize * 4);
     ctx->download(texAttrib, {.dimensions = {kHeightmapSize, kHeightmapSize, 1}}, attribNear.data());
@@ -4687,6 +5183,7 @@ VULKAN_APP_MAIN {
           range.y);
   }
   auto groundHeight = [&heightfield](float x, float z) { return heightfield.height(x, z); };
+  const float terrainMaxHeight = quadtree.minMax[kTerrainLevels - 1][0].y + 1.0f;
 
   // Generate trees
   std::vector<TreeSegment> treeSegments;
@@ -5111,6 +5608,19 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainFrag = createShader(codeTerrainFS, lvk::Stage_Frag, "Shader Module: terrain (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyVert = createShader(codeSkyVS, lvk::Stage_Vert, "Shader Module: sky (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyFrag = createShader(codeSkyFS, lvk::Stage_Frag, "Shader Module: sky (frag)");
+  const std::string postFS = [] {
+    std::string code = codePostFS;
+    code.replace(code.find("%BLOOM_LEVELS%"), strlen("%BLOOM_LEVELS%"), std::to_string(kBloomLevels) + "u");
+    return code;
+  }();
+  lvk::Holder<lvk::ShaderModuleHandle> smPostFrag = createShader(postFS.c_str(), lvk::Stage_Frag, "Shader Module: post (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smBloomComp = createShader(codeBloomCompute, lvk::Stage_Comp, "Shader Module: bloom");
+  lvk::Holder<lvk::ShaderModuleHandle> smExposureComp = createShader(codeExposureCompute, lvk::Stage_Comp, "Shader Module: exposure");
+  lvk::Holder<lvk::ShaderModuleHandle> smSkyLightComp = createShader(codeSkyLightCompute, lvk::Stage_Comp, "Shader Module: sky light");
+  lvk::Holder<lvk::ShaderModuleHandle> smTerrainShadowComp =
+      createShader(codeTerrainLightCompute, lvk::Stage_Comp, "Shader Module: terrain shadows");
+  lvk::Holder<lvk::ShaderModuleHandle> smSkyVisibilityComp =
+      createShaderVariant("#define SKY_VISIBILITY\n", codeTerrainLightCompute, lvk::Stage_Comp, "Shader Module: sky visibility");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyViewComp = createShader(codeSkyViewLutCompute, lvk::Stage_Comp, "Shader Module: sky-view LUT");
   lvk::Holder<lvk::ShaderModuleHandle> smAerialComp =
       createShader(codeAerialLutCompute, lvk::Stage_Comp, "Shader Module: aerial perspective LUT");
@@ -5165,12 +5675,69 @@ VULKAN_APP_MAIN {
       .smComp = smAerialComp,
       .debugName = "Pipeline: aerial perspective LUT",
   });
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineSkyLight = ctx->createComputePipeline({
+      .smComp = smSkyLightComp,
+      .debugName = "Pipeline: sky light",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelinePost = ctx->createRenderPipeline({
+      .topology = lvk::Topology_Triangle,
+      .smVert = smSkyVert,
+      .smFrag = smPostFrag,
+      .color = {{.format = ctx->getSwapchainFormat()}},
+      .cullMode = lvk::CullMode_None,
+      .debugName = "Pipeline: post",
+  });
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineTerrainShadow = ctx->createComputePipeline({
+      .smComp = smTerrainShadowComp,
+      .debugName = "Pipeline: terrain shadows",
+  });
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineSkyVisibility = ctx->createComputePipeline({
+      .smComp = smSkyVisibilityComp,
+      .debugName = "Pipeline: sky visibility",
+  });
+  // the light on the landscape: the near map at 8 m, the far one at 64 m
+  constexpr uint32_t kTerrainLightSize = 2048, kTerrainLightSizeFar = 1024;
+  auto createTerrainLight = [ctx](uint32_t size, lvk::Format format, const char* debugName) {
+    return ctx->createTexture({
+        .type = lvk::TextureType_2D,
+        .format = format,
+        .dimensions = {size, size},
+        .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+        .debugName = debugName,
+    });
+  };
+  lvk::Holder<lvk::TextureHandle> texTerrainShadow = createTerrainLight(kTerrainLightSize, lvk::Format_RG_F32, "Texture: terrain shadows");
+  lvk::Holder<lvk::TextureHandle> texTerrainShadowFar =
+      createTerrainLight(kTerrainLightSizeFar, lvk::Format_RG_F32, "Texture: terrain shadows (far)");
+  lvk::Holder<lvk::TextureHandle> texSkyVisibility = createTerrainLight(kTerrainLightSize, lvk::Format_R_UN8, "Texture: sky visibility");
+  lvk::Holder<lvk::TextureHandle> texSkyVisibilityFar =
+      createTerrainLight(kTerrainLightSizeFar, lvk::Format_R_UN8, "Texture: sky visibility (far)");
+  vec3 terrainShadowSun(0.0f); // the sun direction of the terrain shadows
+  bool skyVisibilityReady = false;
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineBloom = ctx->createComputePipeline({
+      .smComp = smBloomComp,
+      .debugName = "Pipeline: bloom",
+  });
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineExposure = ctx->createComputePipeline({
+      .smComp = smExposureComp,
+      .debugName = "Pipeline: exposure",
+  });
+  // the sky light and the exposure
+  const vec4 initialSkyLight[10] = {{}, {}, {}, {}, {}, {}, {}, {}, {}, vec4(6.0f, 0.0f, 0.0f, 0.0f)};
+  lvk::Holder<lvk::BufferHandle> bufSkyLight = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = sizeof(initialSkyLight),
+      .data = initialSkyLight,
+      .debugName = "Buffer: sky light",
+  });
+  bool exposureReset = true;
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineTerrain = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smTerrainVert,
       .smFrag = smTerrainFrag,
-      .color = {{.format = ctx->getSwapchainFormat()}},
+      .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
@@ -5181,7 +5748,7 @@ VULKAN_APP_MAIN {
       .topology = lvk::Topology_Triangle,
       .smVert = smSkyVert,
       .smFrag = smSkyFrag,
-      .color = {{.format = ctx->getSwapchainFormat()}},
+      .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
@@ -5192,7 +5759,7 @@ VULKAN_APP_MAIN {
       .smTask = smGrassTask,
       .smMesh = smGrassMesh,
       .smFrag = smGrassFrag,
-      .color = {{.format = ctx->getSwapchainFormat()}},
+      .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
@@ -5241,7 +5808,7 @@ VULKAN_APP_MAIN {
       .topology = lvk::Topology_Triangle,
       .smVert = smStemVert,
       .smFrag = smStemFrag,
-      .color = {{.format = ctx->getSwapchainFormat()}},
+      .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_Back,
       .samplesCount = kMSAASamples,
@@ -5252,7 +5819,7 @@ VULKAN_APP_MAIN {
       .topology = lvk::Topology_TriangleStrip,
       .smVert = smLeafVert,
       .smFrag = smLeafFrag,
-      .color = {{.format = ctx->getSwapchainFormat()}},
+      .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
@@ -5322,7 +5889,7 @@ VULKAN_APP_MAIN {
       .topology = lvk::Topology_TriangleStrip,
       .smVert = smImpostorVert,
       .smFrag = smImpostorFrag,
-      .color = {{.format = ctx->getSwapchainFormat()}},
+      .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
@@ -5400,6 +5967,8 @@ VULKAN_APP_MAIN {
   uint32_t grassCounterSlot = 0;
   uint64_t grassFrame = 0;
   float aerialScale = 1.0f;
+  float haze = 3.0f; // aerosols relative to a clear atmosphere
+  float lutHaze = -1.0f; // of the transmittance and multiple scattering LUTs
   float cameraSpeed = 10.0f; // m/s, Shift = x10
   bool cameraClampToGround = true;
   bool profileGpu = true;
@@ -5520,6 +6089,9 @@ VULKAN_APP_MAIN {
 
   // MSAA textures (recreated on resize)
   lvk::Holder<lvk::TextureHandle> msaaColor;
+  lvk::Holder<lvk::TextureHandle> hdrColor; // the resolved main pass
+  lvk::Holder<lvk::TextureHandle> bloomDown[kBloomLevels], bloomUp[kBloomLevels];
+  float bloomStrength = 0.04f;
   lvk::Holder<lvk::TextureHandle> msaaDepth;
   // SSAO textures (recreated on resize)
   lvk::Holder<lvk::TextureHandle> ssaoDepthPrepass;
@@ -5717,9 +6289,33 @@ VULKAN_APP_MAIN {
     if (msaaWidth != width || msaaHeight != height) {
       msaaWidth = width;
       msaaHeight = height;
+      hdrColor = ctx->createTexture({
+          .type = lvk::TextureType_2D,
+          .format = kHDRFormat,
+          .dimensions = {width, height},
+          .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
+          .debugName = "Texture: HDR color",
+      });
+      for (uint32_t i = 0; i != kBloomLevels; i++) {
+        const lvk::Dimensions dim = {std::max(width >> (i + 1), 1u), std::max(height >> (i + 1), 1u)};
+        bloomDown[i] = ctx->createTexture({
+            .type = lvk::TextureType_2D,
+            .format = lvk::Format_RGBA_F16,
+            .dimensions = dim,
+            .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+            .debugName = "Texture: bloom (down)",
+        });
+        bloomUp[i] = ctx->createTexture({
+            .type = lvk::TextureType_2D,
+            .format = lvk::Format_RGBA_F16,
+            .dimensions = dim,
+            .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+            .debugName = "Texture: bloom (up)",
+        });
+      }
       msaaColor = ctx->createTexture({
           .type = lvk::TextureType_2D,
-          .format = ctx->getSwapchainFormat(),
+          .format = kHDRFormat,
           .dimensions = {width, height},
           .numSamples = kMSAASamples,
           .usage = lvk::TextureUsageBits_Attachment,
@@ -5799,8 +6395,6 @@ VULKAN_APP_MAIN {
         cosf(elevRad) * sinf(aziRad),
         sinf(elevRad),
         cosf(elevRad) * cosf(aziRad)));
-    const vec3 sunColor = vec3(1.4f, 1.3f, 1.1f) * sunTransmittanceCPU(cameraPos.y * 0.001f, lightDir) /
-                          sunTransmittanceCPU(cameraPos.y * 0.001f, vec3(0.0f, 1.0f, 0.0f));
 
     // Shadow box around the camera, shifted forward; its center snaps to shadow map texels in absolute light space,
     // so the shadows do not swim while the camera moves. The light frustum is deep enough for distant mountains.
@@ -5835,7 +6429,6 @@ VULKAN_APP_MAIN {
         .invViewProj = glm::inverse(viewProjRel),
         .cameraPos = vec4(cameraPos, float(height)),
         .lightDir = vec4(lightDir, -depthBiasMeters / (2.0f * kShadowDepth)),
-        .sunColor = vec4(sunColor, 1.0f),
         .viewport = vec4(float(width), float(height), 1.0f / float(width), 1.0f / float(height)),
         .time = currentTime,
         .windTex = windTexture.index(),
@@ -5863,6 +6456,13 @@ VULKAN_APP_MAIN {
         .sampAtmosphere = atmosphereSampler.index(),
         .exposure = exposure,
         .aerialScale = aerialScale,
+        .texTerrainShadow = texTerrainShadow.index(),
+        .texTerrainShadowFar = texTerrainShadowFar.index(),
+        .texSkyVisibility = texSkyVisibility.index(),
+        .texSkyVisibilityFar = texSkyVisibilityFar.index(),
+        .texAerialTransmittance = texAerialT.index(),
+        .texSkyShadow = texSkyShadow.index(),
+        .skyLight = ctx->gpuAddress(bufSkyLight),
     };
 
     PerFrame perFrameShadow = perFrame;
@@ -6088,37 +6688,130 @@ VULKAN_APP_MAIN {
     }
     markPass("Forest");
 
-    // 3. Atmosphere: sky-view and aerial perspective LUTs (Hillaire 2020)
+    // 3a. Light on the landscape: the sky visibility once, the terrain shadows whenever the sun moves
+    if (!skyVisibilityReady || terrainShadowSun != lightDir) {
+      const vec2 sunH = glm::length(vec2(lightDir.x, lightDir.z)) > 1e-4f ? glm::normalize(vec2(lightDir.x, lightDir.z)) : vec2(1.0f, 0.0f);
+      const float tanElevation = lightDir.y / std::max(glm::length(vec2(lightDir.x, lightDir.z)), 1e-4f);
+      struct {
+        vec4 sun;
+        uint32_t texHeight, texHeightFar, samp, texOut, size;
+        float extent;
+      } pc = {
+          .sun = vec4(sunH, tanElevation, terrainMaxHeight),
+          .texHeight = texHeight.index(),
+          .texHeightFar = texHeightFar.index(),
+          .samp = terrainSampler.index(),
+      };
+      lvk::TextureHandle heights[] = {texHeight, texHeightFar};
+      auto dispatch = [&](lvk::TextureHandle out, uint32_t size, float extent) {
+        pc.texOut = out.index();
+        pc.size = size;
+        pc.extent = extent;
+        buffer.cmdPushConstants(pc);
+        buffer.cmdDispatch({(size + 15) / 16, (size + 15) / 16, 1}, {.sampledImages = heights, .storageImages = {out}});
+      };
+      if (!skyVisibilityReady) {
+        buffer.cmdBindComputePipeline(pipelineSkyVisibility);
+        dispatch(texSkyVisibility, kTerrainLightSize, kWorldHalf);
+        dispatch(texSkyVisibilityFar, kTerrainLightSizeFar, kFarHalf);
+        skyVisibilityReady = true;
+      }
+      if (terrainShadowSun != lightDir) {
+        buffer.cmdBindComputePipeline(pipelineTerrainShadow);
+        dispatch(texTerrainShadow, kTerrainLightSize, kWorldHalf);
+        dispatch(texTerrainShadowFar, kTerrainLightSizeFar, kFarHalf);
+        terrainShadowSun = lightDir;
+      }
+    }
+    markPass("Terrain light");
+
+    // 3. Atmosphere: sky-view and aerial perspective LUTs (Hillaire 2020); the transmittance and multiple scattering LUTs
+    // only when the haze changes
+    if (lutHaze != haze) {
+      lutHaze = haze;
+      const struct {
+        uint32_t texOut, width, height;
+        float haze;
+      } transmittancePC = {texTransmittance.index(), kTransmittanceLutW, kTransmittanceLutH, haze};
+      buffer.cmdBindComputePipeline(pipelineTransmittance);
+      buffer.cmdPushConstants(transmittancePC);
+      buffer.cmdDispatch({(kTransmittanceLutW + 15) / 16, (kTransmittanceLutH + 15) / 16, 1}, {.storageImages = {texTransmittance}});
+      const struct {
+        uint32_t texOut, size, texTransmittance, samp;
+        float haze;
+      } multiScatPC = {texMultiScat.index(), kMultiScatLutSize, texTransmittance.index(), atmosphereSampler.index(), haze};
+      buffer.cmdBindComputePipeline(pipelineMultiScat);
+      buffer.cmdPushConstants(multiScatPC);
+      buffer.cmdDispatch({(kMultiScatLutSize + 7) / 8, (kMultiScatLutSize + 7) / 8, 1},
+                         {.sampledImages = {texTransmittance}, .storageImages = {texMultiScat}});
+    }
     {
       const float cameraRadius = 6360.0f + std::max(cameraPos.y * 0.001f, 0.002f);
       lvk::TextureHandle luts[] = {texTransmittance, texMultiScat};
       const struct {
         vec4 sunDir;
         uint32_t texOut, width, height, texTransmittance, texMultiScat, samp;
+        float haze;
       } skyPC = {vec4(lightDir, cameraRadius),
                  texSkyView.index(),
                  kSkyViewLutW,
                  kSkyViewLutH,
                  texTransmittance.index(),
                  texMultiScat.index(),
-                 atmosphereSampler.index()};
+                 atmosphereSampler.index(),
+                 haze};
       buffer.cmdBindComputePipeline(pipelineSkyView);
       buffer.cmdPushConstants(skyPC);
       buffer.cmdDispatch({(kSkyViewLutW + 15) / 16, (kSkyViewLutH + 15) / 16, 1}, {.sampledImages = luts, .storageImages = {texSkyView}});
       const struct {
         mat4 invViewProj;
-        vec4 sunDir;
-        uint32_t texOut, size, texTransmittance, texMultiScat, samp;
-      } aerialPC = {perFrame.invViewProj,
-                    vec4(lightDir, cameraRadius),
-                    texAerial.index(),
-                    kAerialLutSize,
-                    texTransmittance.index(),
-                    texMultiScat.index(),
-                    atmosphereSampler.index()};
+        vec4 sunDir, cameraPos;
+        uint32_t texOut, texOutT, texSkyShadow, width, height, texTransmittance, texMultiScat, samp;
+        uint32_t texTerrainShadow, texTerrainShadowFar, sampTerrain;
+        float haze;
+      } aerialPC = {
+          .invViewProj = perFrame.invViewProj,
+          .sunDir = vec4(lightDir, cameraRadius),
+          .cameraPos = vec4(cameraPos, 0.0f),
+          .texOut = texAerial.index(),
+          .texOutT = texAerialT.index(),
+          .texSkyShadow = texSkyShadow.index(),
+          .width = kAerialLutW,
+          .height = kAerialLutH,
+          .texTransmittance = texTransmittance.index(),
+          .texMultiScat = texMultiScat.index(),
+          .samp = atmosphereSampler.index(),
+          .texTerrainShadow = texTerrainShadow.index(),
+          .texTerrainShadowFar = texTerrainShadowFar.index(),
+          .sampTerrain = terrainSampler.index(),
+          .haze = haze,
+      };
+      lvk::TextureHandle aerialSampled[] = {texTransmittance, texMultiScat, texTerrainShadow, texTerrainShadowFar};
       buffer.cmdBindComputePipeline(pipelineAerial);
       buffer.cmdPushConstants(aerialPC);
-      buffer.cmdDispatch({(kAerialLutSize + 7) / 8, (kAerialLutSize + 7) / 8, 1}, {.sampledImages = luts, .storageImages = {texAerial}});
+      buffer.cmdDispatch({(kAerialLutW + 7) / 8, (kAerialLutH + 7) / 8, 1},
+                         {.sampledImages = aerialSampled, .storageImages = {texAerial, texAerialT, texSkyShadow}});
+      // the landscape around reflects some light back: green, or white under snow
+      const struct {
+        vec4 sunDir, groundAlbedo;
+        uint64_t result;
+        uint32_t texSkyView, texTransmittance, samp;
+      } skyLightPC = {
+          .sunDir = vec4(lightDir, cameraRadius),
+          .groundAlbedo = vec4(glm::mix(vec3(0.05f, 0.075f, 0.035f), vec3(0.7f), snow), 0.0f),
+          .result = ctx->gpuAddress(bufSkyLight),
+          .texSkyView = texSkyView.index(),
+          .texTransmittance = texTransmittance.index(),
+          .samp = atmosphereSampler.index(),
+      };
+      lvk::TextureHandle skyLuts[] = {texSkyView, texTransmittance};
+      lvk::BufferHandle skyLightBuffers[] = {bufSkyLight};
+      buffer.cmdBindComputePipeline(pipelineSkyLight);
+      buffer.cmdPushConstants(skyLightPC);
+      buffer.cmdDispatch({1, 1, 1},
+                         {.sampledImages = skyLuts,
+                          .buffers = skyLightBuffers,
+                          .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Fragment});
     }
     markPass("Atmosphere LUTs");
 
@@ -6227,7 +6920,7 @@ VULKAN_APP_MAIN {
     // Main render pass (4x MSAA → resolve to swapchain), reversed-Z
     {
       lvk::Framebuffer framebuffer = {
-          .color = {{.texture = msaaColor, .resolveTexture = ctx->getCurrentSwapchainTexture()}},
+          .color = {{.texture = msaaColor, .resolveTexture = hdrColor}},
           .depthStencil = {msaaDepth},
       };
       lvk::TextureHandle sampled[] = {
@@ -6241,15 +6934,22 @@ VULKAN_APP_MAIN {
           texMultiScat,
           texSkyView,
           texAerial,
+          texTerrainShadow,
+          texTerrainShadowFar,
+          texSkyVisibility,
+          texSkyVisibilityFar,
+          texAerialT,
+          texSkyShadow,
       };
       std::vector<lvk::TextureHandle> mainSampled(std::begin(sampled), std::end(sampled));
+      lvk::BufferHandle mainBuffers[] = {bufSkyLight};
       mainSampled.insert(mainSampled.end(), impostorTextures.begin(), impostorTextures.end());
       buffer.cmdBeginRendering(
           lvk::RenderPass{
               .color = {{.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}},
               .depth = {.loadOp = lvk::LoadOp_Clear, .clearDepth = 0.0f}},
           framebuffer,
-          {.sampledImages = {mainSampled.data(), mainSampled.size()}});
+          {.sampledImages = {mainSampled.data(), mainSampled.size()}, .buffers = mainBuffers});
       {
         buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
         buffer.cmdBindScissorRect({0, 0, width, height});
@@ -6279,16 +6979,73 @@ VULKAN_APP_MAIN {
       buffer.cmdEndRendering();
     }
 
-    // ImGui pass (1x, draws over resolved swapchain)
+    // Auto exposure for the next frames
+    {
+      const struct {
+        uint64_t state;
+        uint32_t texHDR, samp;
+        float dt, compensation, manual;
+        uint32_t reset;
+      } exposurePC = {
+          .state = ctx->gpuAddress(bufSkyLight),
+          .texHDR = hdrColor.index(),
+          .samp = ssaoSampler.index(),
+          .dt = deltaSeconds,
+          .compensation = exposureCompensation,
+          .manual = autoExposure ? 0.0f : exposure,
+          .reset = exposureReset ? 1u : 0u,
+      };
+      exposureReset = false;
+      lvk::TextureHandle hdr[] = {hdrColor};
+      lvk::BufferHandle exposureBuffers[] = {bufSkyLight};
+      buffer.cmdBindComputePipeline(pipelineExposure);
+      buffer.cmdPushConstants(exposurePC);
+      buffer.cmdDispatch({1, 1, 1},
+                         {.sampledImages = hdr,
+                          .buffers = exposureBuffers,
+                          .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Fragment});
+    }
+
+    // Bloom: down the chain, then up again
+    {
+      auto pass = [&](lvk::TextureHandle in, lvk::TextureHandle add, lvk::TextureHandle out, uint32_t level, uint32_t mode) {
+        const uint32_t w = std::max(width >> (level + 1), 1u), h = std::max(height >> (level + 1), 1u);
+        const struct {
+          uint32_t texIn, texAdd, texOut, samp, width, height, mode;
+        } bloomPC = {in.index(), add.index(), out.index(), atmosphereSampler.index(), w, h, mode};
+        buffer.cmdPushConstants(bloomPC);
+        lvk::TextureHandle sampled[] = {in, add.valid() ? add : in};
+        buffer.cmdDispatch({(w + 7) / 8, (h + 7) / 8, 1}, {.sampledImages = sampled, .storageImages = {out}});
+      };
+      buffer.cmdBindComputePipeline(pipelineBloom);
+      for (uint32_t i = 0; i != kBloomLevels; i++)
+        pass(i ? lvk::TextureHandle(bloomDown[i - 1]) : lvk::TextureHandle(hdrColor), {}, bloomDown[i], i, i ? 1u : 0u);
+      for (uint32_t i = kBloomLevels - 1; i-- > 0;)
+        pass(i == kBloomLevels - 2 ? bloomDown[i + 1] : bloomUp[i + 1], bloomDown[i], bloomUp[i], i, 2u);
+    }
+    markPass("Bloom");
+
+    // Post (tone mapping) and the UI on top
     {
       lvk::Framebuffer framebuffer = {
           .color = {{.texture = ctx->getCurrentSwapchainTexture()}},
       };
-      buffer.cmdBeginRendering(
-          lvk::RenderPass{
-              .color = {{.loadOp = lvk::LoadOp_Load, .storeOp = lvk::StoreOp_Store}}},
-          framebuffer);
+      lvk::TextureHandle postSampled[] = {hdrColor, bloomUp[0]};
+      buffer.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = lvk::LoadOp_DontCare, .storeOp = lvk::StoreOp_Store}}},
+                               framebuffer,
+                               {.sampledImages = postSampled});
       {
+        buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
+        buffer.cmdBindScissorRect({0, 0, width, height});
+        buffer.cmdBindRenderPipeline(pipelinePost);
+        buffer.cmdBindDepthState({});
+        const struct {
+          uint32_t texHDR, samp, texBloom;
+          float bloom;
+        } postPC = {hdrColor.index(), atmosphereSampler.index(), bloomUp[0].index(), bloomStrength};
+        buffer.cmdPushConstants(postPC);
+        buffer.cmdDraw(3);
+        markPass("Post");
         app.imgui_->beginFrame(framebuffer);
         ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
         ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
@@ -6314,8 +7071,14 @@ VULKAN_APP_MAIN {
                     (uint32_t)terrainNodes.size(),
                     (uint32_t)terrainNodesShadow.size(),
                     float(terrainNodes.size() * kPatchQuads * kPatchQuads * 2) * 1e-6f);
-        ImGui::SliderFloat("Exposure", &exposure, 2.0f, 40.0f);
+        ImGui::Checkbox("Auto Exposure", &autoExposure);
+        if (autoExposure)
+          ImGui::SliderFloat("Exposure Compensation", &exposureCompensation, -3.0f, 3.0f, "%+.1f EV");
+        else
+          ImGui::SliderFloat("Exposure", &exposure, 0.5f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
         ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
+        ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
         ImGui::Separator();
         ImGui::Text("Grass");
         ImGui::Checkbox("Grass", &grassEnabled);
