@@ -19,7 +19,16 @@
 // Landscape:
 //  - 16x16 km heightfield (4 m/texel) generated in a compute shader, surrounded by a 64x64 km far heightfield (32 m/texel)
 //  - CDLOD terrain (Strugar 2009): CPU quadtree selection with min/max bounds, continuous vertex morphing between levels
-//  - procedural materials from slope, altitude, curvature and a forest mask; seasonal snow line
+//  - procedural materials from slope, altitude, curvature, wetness and canopy cover; seasonal snow line
+//
+// Ecosystem (computed once from the terrain, drives the terrain materials, grass and forest):
+//  - hydrology: multiple-flow-direction accumulation and the topographic wetness index on the CPU
+//  - climate from altitude and aspect (sunny slopes are warmer, the tree line climbs on them): lowland broadleaves,
+//    montane mixed forest, subalpine conifers, a tree line belt of scattered stunted trees, alpine meadows, rock
+//  - the forest is the default cover wherever climate and soil allow; meadows are cut out of it by land use (flat
+//    valley floors), fens on waterlogged flats and glades, with crisp ragged edges; cliffs and outcrops break it up
+//  - species: conifer share from altitude, shade and wetness; broadleaves by site (birch pioneers on edges and wet
+//    ground, oak on dry lowlands, maple on moist ones) with one species dominating each stand
 //  - physically based sky and aerial perspective (Hillaire 2020): transmittance, multiple scattering, sky-view and
 //    aerial perspective LUTs
 //  - camera-relative rendering and reversed-Z with an infinite far plane
@@ -30,11 +39,23 @@
 //  - density follows the ground area covered by a pixel (about one blade per pixel, more when seen from above);
 //    thinned out blades grow wider to keep coverage, and distant blades lean away from a camera looking down
 //  - density and height follow the terrain: slope, altitude, forest mask, snow line and seasonal snow
+//
+// Forest (GPU-driven: a compute shader scatters the trees around the camera every frame, indirect draws):
+//  - 9 tree prototypes (spruce, birch, maple, oak) with 4 wind animation variants, placed by the ecosystem out to 4 km
+//  - the geometry of the prototypes out to 150 m: leaf LOD buckets, so distant trees only fetch the leaves they keep;
+//    the last bucket skips the twigs and tessellates the branches coarser
+//  - further away octahedral impostors (12x12 views of the upper hemisphere, 3 views blended per pixel) baked from the
+//    tree shaders with the leaf LOD of the cross-fade, rebaked as the seasons change; prefiltered coverage, depth,
+//    normals, translucency and AO
+//  - no pops: geometry and impostors cross-fade through complementary MSAA sample masks, the shadow casters through
+//    leaves dropping out while the impostor shadow grows; distant impostors fade out
+//  - no flicker: soft prefiltered coverage instead of an alpha test, so distant trees stay stable under motion
 
 #include "VulkanApp.h"
 
 #include <algorithm>
 #include <cstring>
+#include <numeric>
 #include <random>
 #include <string>
 #include <thread>
@@ -71,6 +92,32 @@ constexpr float kMinStemRadius = 0.0012f;
 
 // tube tessellation per stem level: {sides, rings}; drawn as triangle lists of sides * rings * 6 vertices
 constexpr uint32_t kStemTessellation[kMaxStemLevels][2] = {{16, 4}, {10, 3}, {6, 2}, {4, 1}};
+constexpr uint32_t kStemTessellationFar[kMaxStemLevels][2] = {{8, 2}, {5, 2}, {3, 1}, {3, 1}}; // last distance bucket
+
+// forest: prototype trees instanced over the canopy cover; full geometry up close, impostors further away
+constexpr uint32_t kNumForestProtos = 9; // 3 spruces, 2 birches, 2 maples, 2 oaks
+constexpr uint32_t kAnimVariants = 4; // wind animations of every tree with different phases: neighbours do not sway in sync
+constexpr uint32_t kLodBuckets = 4; // distance buckets of the geometry trees: fewer leaves and stem levels further away
+constexpr uint32_t kTreeLists = 2; // geometry trees seen by the camera, geometry trees casting shadows
+constexpr uint32_t kTreeDrawLevels = kMaxStemLevels + 1; // stem levels + leaves
+constexpr uint32_t kMaxNearTrees = 1024; // per list, prototype and bucket
+constexpr uint32_t kNearSlots = kTreeLists * kNumForestProtos * kLodBuckets;
+constexpr uint32_t kIdentityInstance = kNearSlots * kMaxNearTrees; // the field trees
+constexpr uint32_t kBakeInstance = kIdentityInstance + 1; // the impostor bake: the rest pose (an animation slot of zeros)
+constexpr uint32_t kImpostorBase = kBakeInstance + 1;
+constexpr uint32_t kMaxImpostors = 1u << 20;
+constexpr uint32_t kShadowImpostorBase = kImpostorBase + kMaxImpostors;
+constexpr uint32_t kMaxShadowImpostors = 1u << 16;
+constexpr uint32_t kNumTreeInstances = kShadowImpostorBase + kMaxShadowImpostors;
+constexpr uint32_t kForestCounters = kNearSlots + 2; // near slots, impostors, shadow impostors
+// indirect draws: per list, draw level, prototype and bucket; then the impostors and the shadow impostors
+constexpr uint32_t kForestDraws = kNearSlots * kTreeDrawLevels;
+constexpr uint32_t kFieldDraws = kForestDraws + 2; // tree draw ranges: forest, 2 unused, field trees, impostor bakes
+constexpr uint32_t kBakeDraws = kFieldDraws + kTreeDrawLevels;
+constexpr float kForestCell = 6.0f; // one candidate tree per cell
+constexpr uint32_t kImpostorFrames = 12; // kImpostorFrames x kImpostorFrames views of the upper hemisphere
+constexpr uint32_t kImpostorFrameRes = 128;
+constexpr uint32_t kImpostorAtlasSize = kImpostorFrames * kImpostorFrameRes;
 
 // clang-format off
 
@@ -98,9 +145,11 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   float leafLodDist; // distance where leaf thinning starts
   // terrain
   uint texHeight;    // near heightmap (R32F, mipmapped)
-  uint texAttrib;    // near attributes: r = curvature, g = forest, b = rock breakup, a = tan(slope) / 4
+  uint texAttrib;    // near attributes: r = curvature, g = canopy cover, b = rock breakup, a = tan(slope) / 4
   uint texHeightFar;
   uint texAttribFar;
+  uint texEco;       // near ecology: r = wetness, g = conifer share, b = tree vigour, a = stand noise
+  uint texEcoFar;
   uint sampTerrain;
   float terrainLodBase; // CDLOD range of the finest level
   float snowLine;       // altitude of the seasonal snow line
@@ -113,6 +162,25 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   float exposure;
   float aerialScale;    // aerial perspective strength (1 = physically based)
 };
+)";
+
+// Shared GLSL: coverage masks for 4x MSAA (injected as %COVERAGE_FUNC%). A 4x4 ordered dither fills the samples one at a
+// time over all pixels, so the coverage of a pixel changes in quarter steps however the opacity varies, and the pattern
+// is fixed on the screen. A coverage range [from, to) picks a subset: complementary ranges never share a sample, so the
+// geometry of a tree and its impostor cross-fade without holes; the rotation of the samples decorrelates overlapping trees.
+const char* codeCoverageFunc = R"(
+int coverageMask(vec2 fragCoord, float from, float to, uint rotation) {
+  const float kBayer[16] = float[16](0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+  ivec2 p = ivec2(fragCoord) & 3;
+  float b = (kBayer[p.y * 4 + p.x] + 0.5) / 16.0;
+  int mask = 0;
+  for (uint s = 0u; s != 4u; s++) {
+    float v = (float(s) + b) * 0.25;
+    if (v >= from && v < to)
+      mask |= 1 << int((s + rotation) & 3u);
+  }
+  return mask;
+}
 )";
 
 // Shared GLSL: PCF shadow lookup (fragment shaders only, injected as %SHADOW_FUNC%)
@@ -254,10 +322,59 @@ struct TreeLeaf {
   float rnd; uint shape; float ao; uint kind; // kind: 0 = leaf, 1 = blossom, 2 = fruit
 };
 
+// a placed copy of a tree: the field trees use the identity instance, the forest instances prototypes
+struct TreeInstance {
+  vec4 posScale; // xyz = base position, w = scale
+  vec2 rot;      // cos, sin of the rotation around Y
+  float fade;    // geometry: opacity while cross-fading to the impostor; impostor: opacity of the geometry (the rest)
+  uint bits;     // 0..7 = prototype, 8..15 = animation variant, 16..17 = rotation of the coverage samples
+};
+
+// a range of segments (or leaves) drawn for a range of instances: instance = gl_InstanceIndex / count
+struct TreeDraw {
+  uint first;
+  uint count;
+  uint instFirst;
+  uint pad;
+};
+
+// forest prototype: bounding sphere in its local space and its impostor atlases
+struct ForestProto {
+  vec4 sphere;
+  uvec4 tex; // x = albedo + coverage, y = normal + AO, z = depth + translucency (all premultiplied by the coverage)
+};
+
 layout(std430, buffer_reference) readonly buffer Segments { TreeSegment segments[]; };
 layout(std430, buffer_reference) readonly buffer SegmentAnims { SegmentAnim anims[]; };
 layout(std430, buffer_reference) readonly buffer Trees { TreeInfo trees[]; };
 layout(std430, buffer_reference) readonly buffer Leaves { TreeLeaf leaves[]; };
+layout(std430, buffer_reference) readonly buffer TreeInstances { TreeInstance instances[]; };
+layout(std430, buffer_reference) readonly buffer TreeDraws { TreeDraw draws[]; };
+layout(std430, buffer_reference) readonly buffer ForestProtos { ForestProto protos[]; };
+
+vec3 instRotate(TreeInstance inst, vec3 v) {
+  return vec3(inst.rot.x * v.x + inst.rot.y * v.z, v.y, -inst.rot.y * v.x + inst.rot.x * v.z);
+}
+
+vec3 instInverseRotate(TreeInstance inst, vec3 v) {
+  return vec3(inst.rot.x * v.x - inst.rot.y * v.z, v.y, inst.rot.y * v.x + inst.rot.x * v.z);
+}
+
+vec3 instTransform(TreeInstance inst, vec3 p) {
+  return inst.posScale.xyz + instRotate(inst, p * inst.posScale.w);
+}
+
+uint instProto(TreeInstance inst) {
+  return inst.bits & 0xFFu;
+}
+
+uint instVariant(TreeInstance inst) {
+  return (inst.bits >> 8u) & 0xFFu;
+}
+
+uint instSampleRotation(TreeInstance inst) {
+  return (inst.bits >> 16u) & 3u;
+}
 
 vec3 quatRotate(vec4 q, vec3 v) {
   return v + 2.0 * cross(q.xyz, cross(q.xyz, v) + q.w * v);
@@ -579,17 +696,26 @@ float terrainHeight(vec2 p, float spacing) {
   return h + terrainDetail(p, spacing);
 }
 
-// r = curvature (0.5 = flat, > 0.5 = concave), g = forest, b = rock breakup
-vec4 terrainAttrib(vec2 p, float footprint) {
+vec4 terrainSample(uint texNear, uint texFar, vec2 p, float footprint) {
   float t = terrainFarBlend(p);
   vec4 a = vec4(0.0);
   if (t < 1.0)
-    a = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texAttrib], kSamplers[pc.perFrame.sampTerrain])),
+    a = textureLod(nonuniformEXT(sampler2D(kTextures2D[texNear], kSamplers[pc.perFrame.sampTerrain])),
                    p / (2.0 * kWorldHalf) + 0.5, max(log2(footprint / kNearTexel), 0.0));
   if (t > 0.0)
-    a = mix(a, textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texAttribFar], kSamplers[pc.perFrame.sampTerrain])),
+    a = mix(a, textureLod(nonuniformEXT(sampler2D(kTextures2D[texFar], kSamplers[pc.perFrame.sampTerrain])),
                           p / (2.0 * kFarHalf) + 0.5, max(log2(footprint / kFarTexel), 0.0)), t);
   return a;
+}
+
+// r = curvature (0.5 = flat, > 0.5 = concave), g = canopy cover, b = rock breakup, a = tan(slope) / 4
+vec4 terrainAttrib(vec2 p, float footprint) {
+  return terrainSample(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, p, footprint);
+}
+
+// r = wetness, g = conifer share, b = tree vigour, a = stand noise
+vec4 terrainEco(vec2 p, float footprint) {
+  return terrainSample(pc.perFrame.texEco, pc.perFrame.texEcoFar, p, footprint);
 }
 )";
 
@@ -675,9 +801,13 @@ float terrainShape(vec2 p, int octaves) {
   float ridged = ridgedMultifractal(qw * 0.42, 6);
   float eroded = erodedFbm(qw * 1.3 + vec2(2.3, 8.1), octaves);
   float mountains = 3000.0 * pow(ridged, 1.6) + 450.0 * eroded * smoothstep(0.05, 0.5, ridged);
+  // hills: stronger where no mountain range rises, plus rolling relief of a few hundred meters; both fade out towards
+  // the central meadow
   float hills = fbmValue(qw * 0.8, 5);
-  float hillAmp = mix(3.0, 60.0, smoothstep(0.15, 2.0, dist));
-  return hillAmp * hills + mask * mountains;
+  float hillAmp = mix(3.0, mix(80.0, 140.0, 1.0 - ranges), smoothstep(0.1, 1.5, dist));
+  float rolling = fbmValue(qw * 2.6 + vec2(4.1, 0.3), 4);
+  float rollAmp = 38.0 * smoothstep(0.25, 1.5, dist);
+  return hillAmp * hills + rollAmp * rolling + mask * mountains;
 }
 
 void main() {
@@ -689,11 +819,14 @@ void main() {
 }
 )";
 
-// Terrain attributes from the heightmap: curvature, forest mask and rock breakup (RGBA8)
+// Terrain attributes and ecology from the heightmap and its wetness (RGBA8 each):
+//  attributes: r = curvature, g = canopy cover, b = rock breakup, a = tan(slope) / 4
+//  ecology:    r = wetness, g = conifer share, b = tree vigour (size), a = stand noise (dominant species patches)
 const char* codeTerrainAttribCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
 layout (set = 0, binding = 2, rgba8) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -702,6 +835,9 @@ layout(push_constant) uniform constants {
   uint size;
   uint texHeight;
   uint texOut;
+  uint texWetness;
+  uint texEcoOut;
+  uint samp;
 } pc;
 
 %HASH_FUNC%
@@ -727,13 +863,60 @@ void main() {
   }
   curv = clamp(0.5 + curv * 0.15, 0.0, 1.0);
 
-  // forests grow in patches below the tree line, on moderate slopes, away from the central meadow
-  float patches = fbmValue(p * 0.0012 + vec2(4.2, 1.7), 5);
-  float forest = smoothstep(-0.1, 0.15, patches) * (1.0 - smoothstep(1500.0, 1850.0, h + 120.0 * patches)) *
-                 (1.0 - smoothstep(0.7, 1.0, slope)) * smoothstep(150.0, 450.0, length(p));
-
   float breakup = fbmValue(p * 0.02, 4) * 0.5 + 0.5;
-  imageStore(kTextures2DInOut[pc.texOut], xy, vec4(curv, forest, breakup, clamp(slope * 0.25, 0.0, 1.0)));
+  float curvature = curv * 2.0 - 1.0;
+  float wet = textureLod(sampler2D(kTextures2D[pc.texWetness], kSamplers[pc.samp]), (vec2(xy) + 0.5) / float(pc.size), 0.0).r;
+
+  // slope over ~32 m for land use: flat valley floors versus hillsides
+  int r = max(1, int(32.0 / pc.texel + 0.5));
+  vec2 gradL = vec2(H(xy + ivec2(r, 0)) - H(xy - ivec2(r, 0)), H(xy + ivec2(0, r)) - H(xy - ivec2(0, r))) / (2.0 * float(r) * pc.texel);
+  float slopeL = length(gradL);
+  int r2 = 2 * r;
+  vec2 gradXL = vec2(H(xy + ivec2(r2, 0)) - H(xy - ivec2(r2, 0)), H(xy + ivec2(0, r2)) - H(xy - ivec2(0, r2))) / (2.0 * float(r2) * pc.texel);
+
+  // ragged natural boundaries: the large-scale masks look up a domain-warped position
+  vec2 q = p + 150.0 * vec2(fbmValue(p * 0.004 + vec2(1.3, 7.1), 3), fbmValue(p * 0.004 + vec2(8.2, 3.4), 3));
+
+  // aspect: slopes facing the sun are warmer and drier, shaded slopes cooler and moister
+  float warmth = dot(-grad / max(slope, 1e-4), vec2(0.8, 0.6)) * smoothstep(0.05, 0.4, slope);
+  // temperature as an altitude: the tree line climbs on sunny slopes
+  float hEff = h - 180.0 * warmth + 120.0 * fbmValue(q * 0.003 + vec2(5.2, 0.4), 3);
+
+  // altitudinal zones: lowland broadleaves -> montane mixed forest -> subalpine conifers -> tree line -> alpine meadows
+  float climate = 1.0 - smoothstep(1550.0, 1950.0, hEff);
+  // soil: forests hold on to slopes up to ~40 degrees (the terrain shades the ground under them as forest floor, not
+  // rock); cliffs and outcrops break them up, and the soil is thinner on convex ridges
+  float slope1 = 1.0 - inversesqrt(1.0 + slope * slope);
+  float outcrop = smoothstep(0.16, 0.36, slope1 + 0.12 * (breakup - 0.5) - 0.25 * curvature);
+  float cliff = smoothstep(1.0, 1.5, 0.5 * (slopeL + length(gradXL)) + 0.4 * (breakup - 0.5));
+  float soil = (1.0 - cliff) * (1.0 - 0.5 * outcrop) * (1.0 - 0.3 * smoothstep(0.2, 0.8, -curvature));
+  // waterlogged flats: fens and wet meadows instead of forest
+  float fen = smoothstep(0.8, 0.95, wet) * (1.0 - smoothstep(0.03, 0.08, slopeL));
+  // land use: about half of the flat, low valley floors are kept open as hay meadows and pastures; the central meadow
+  float pasture = (1.0 - smoothstep(0.05, 0.14, slopeL)) * (1.0 - smoothstep(700.0, 1000.0, h)) *
+                  smoothstep(-0.1, 0.1, fbmValue(q * 0.0006 + vec2(2.7, 5.5), 3));
+  pasture = max(pasture, 1.0 - smoothstep(350.0, 750.0, length(q)));
+  // disturbance: glades of a few hundred meters (windthrow, old burns) and small gaps where old trees fell
+  float glade = smoothstep(0.30, 0.45, fbmValue(q * 0.0022 + vec2(6.1, 0.7), 4));
+  glade = max(glade, 0.85 * smoothstep(0.35, 0.5, fbmValue(q * 0.011 + vec2(3.3, 9.9), 3)));
+  // climate and soil thin the forest out gradually (the tree line is a wide belt of scattered, stunted trees); land use
+  // and disturbance cut it with crisp, ragged edges a few tens of meters wide
+  float open = (1.0 - fen) * (1.0 - pasture) * (1.0 - glade);
+  open = smoothstep(0.42, 0.58, open + 0.12 * fbmValue(p * 0.03 + vec2(2.2, 6.6), 3));
+  float canopy = smoothstep(0.05, 0.75, climate * soil) * open;
+
+  // tree size: stunted towards the tree line, on dry ridges and thin soil
+  float vigour = mix(1.0, 0.45, smoothstep(1250.0, 1950.0, hEff)) * mix(0.75, 1.0, soil) * mix(0.85, 1.1, wet);
+
+  // conifer share: rises with altitude and on shaded slopes; broadleaves line the streams; mixed stands vary
+  float conifer = 0.15 + 0.8 * smoothstep(250.0, 900.0, hEff) - 0.3 * warmth - 0.45 * smoothstep(0.6, 0.9, wet) +
+                  0.5 * fbmValue(q * 0.0015 + vec2(4.4, 2.2), 3);
+  conifer = mix(clamp(conifer, 0.0, 1.0), 0.85, smoothstep(1450.0, 1850.0, hEff));
+  // species patches of about a hundred meters: one species dominates a stand
+  float stand = clamp(fbmValue(q * 0.008 + vec2(7.7, 1.9), 3) * 0.8 + 0.5, 0.0, 1.0);
+
+  imageStore(kTextures2DInOut[pc.texOut], xy, vec4(curv, canopy, breakup, clamp(slope * 0.25, 0.0, 1.0)));
+  imageStore(kTextures2DInOut[pc.texEcoOut], xy, vec4(wet, conifer, clamp(vigour, 0.0, 1.0), stand));
 }
 )";
 
@@ -841,8 +1024,10 @@ void main() {
   vec3 N = normalize(vec3(hL - hR, 2.0 * e, hD - hU));
 
   vec4 attr = terrainAttrib(xz, footprint);
+  vec4 eco = terrainEco(xz, footprint);
   float curvature = attr.r * 2.0 - 1.0;
   float forest = attr.g;
+  float wet = eco.r;
   float breakup = attr.b - 0.5;
   float h = v_WorldPos.y;
   float slope = 1.0 - N.y;
@@ -860,10 +1045,13 @@ void main() {
   float nMid = noised(xz * 0.07).x * (1.0 - smoothstep(4.0, 12.0, footprint));
   vec3 meadow = mix(vec3(0.11, 0.22, 0.04), vec3(0.22, 0.30, 0.08), clamp(0.5 + 0.4 * n0 + 0.25 * nMid + 0.15 * n1, 0.0, 1.0));
   meadow = mix(meadow, vec3(0.26, 0.27, 0.10), 0.35 * smoothstep(0.3, 0.8, nMid * n0 + 0.3 * breakup)); // drier patches
+  // lush in the wet hollows and along the streams, parched on dry sunny ground
+  meadow = mix(meadow, vec3(0.08, 0.19, 0.05), 0.55 * smoothstep(0.55, 0.9, wet));
+  meadow = mix(meadow, vec3(0.27, 0.27, 0.11), 0.4 * (1.0 - smoothstep(0.05, 0.35, wet)));
   meadow = mix(meadow, vec3(0.30, 0.26, 0.13), dry * 0.7);
-  // forest canopy seen from afar: crown-sized speckles fading into the average canopy color
+  // under the trees: litter and shade
   float crowns = noised(xz * 0.22).x * (1.0 - smoothstep(1.0, 4.0, footprint));
-  vec3 forestFloor = mix(vec3(0.07, 0.125, 0.04), vec3(0.10, 0.16, 0.055), 0.5 + 0.3 * n0 + 0.3 * crowns);
+  vec3 forestFloor = mix(vec3(0.07, 0.10, 0.04), vec3(0.11, 0.12, 0.06), 0.5 + 0.3 * n0 + 0.3 * crowns);
   vec3 alpine = mix(vec3(0.24, 0.25, 0.15), vec3(0.34, 0.31, 0.25), 0.5 + 0.5 * n0);
   float strata = noised(vec2(h * 0.05 + 3.0 * n0, xz.x * 0.002)).x * (1.0 - smoothstep(0.5, 2.0, footprint));
   vec3 rock = mix(vec3(0.30, 0.29, 0.27), vec3(0.48, 0.45, 0.41), 0.5 + 0.12 * strata + 0.25 * n1 + 0.15 * n2 + 0.3 * breakup);
@@ -872,7 +1060,7 @@ void main() {
   albedo = mix(albedo, alpine, smoothstep(1450.0, 1900.0, h + 150.0 * n0 + 300.0 * breakup));
   albedo = mix(albedo, forestFloor, forest);
   // rock on steep slopes and exposed ridges, vegetation holds on in the gullies
-  float rockAmount = smoothstep(0.18, 0.42, slope + 0.12 * breakup + 0.04 * n1 - 0.25 * curvature);
+  float rockAmount = smoothstep(0.18, 0.42, slope + 0.12 * breakup + 0.04 * n1 - 0.25 * curvature) * (1.0 - 0.85 * forest);
   rockAmount = max(rockAmount, smoothstep(2100.0, 2500.0, h + 200.0 * breakup) * smoothstep(0.03, 0.15, slope));
   albedo = mix(albedo, rock, rockAmount);
   N = normalize(N + 0.45 * rockAmount * rockBump(v_WorldPos, N, footprint));
@@ -1360,6 +1548,8 @@ vec2 grassCover(vec2 p, float h) {
   float breakup = a.b - 0.5;
   float tanSlope = a.a * 4.0;
   float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  float wet = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texEco], kSamplers[pc.perFrame.sampTerrain])),
+                         p / (2.0 * kWorldHalf) + 0.5, 0.0).r;
   // no grass on rock (same rule as the terrain material, slightly earlier), above the alpine zone and the snow line
   float cover = 1.0 - smoothstep(0.12, 0.34, slope + 0.12 * breakup - 0.25 * curvature);
   float alpine = smoothstep(1450.0, 1900.0, h + 300.0 * breakup);
@@ -1369,7 +1559,8 @@ vec2 grassCover(vec2 p, float h) {
   cover *= clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
   cover *= 1.0 - terrainFarBlend(p);
   cover *= 1.0 - 0.5 * pc.perFrame.snow; // seasonal snow buries the short grass
-  float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x);
+  // sparse and short under a dense canopy, tall and lush where it is wet, shorter on dry ground
+  float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x) * mix(0.8, 1.25, wet);
   heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
   return vec2(cover, heightScale);
 }
@@ -1915,6 +2106,7 @@ layout(push_constant) uniform constants {
   uint numSegments;
   uint pass;
   float treeWind;
+  uint numVariants;
 } pc;
 
 vec4 quatAxisAngle(vec3 axis, float angle) {
@@ -1925,8 +2117,9 @@ vec4 quatMul(vec4 a, vec4 b) {
   return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
 }
 
-vec4 segmentBend(TreeSegment s) {
-  vec2 w = sampleWind(pc.perFrame, s.p0.xz) * pc.treeWind;
+// variants: the same tree at another place in the wind field and another time
+vec4 segmentBend(TreeSegment s, uint variant) {
+  vec2 w = sampleWind(pc.perFrame, s.p0.xz + vec2(37.0, 61.0) * float(variant)) * pc.treeWind;
   float windMag = length(w);
   vec3 dir = normalize(s.p1 - s.p0);
   vec3 windDir = windMag > 1e-4 ? vec3(w.x, 0.0, w.y) / windMag : vec3(1.0, 0.0, 0.0);
@@ -1936,7 +2129,7 @@ vec4 segmentBend(TreeSegment s) {
   axis = sinAngle > 1e-3 ? axis / sinAngle : normalize(cross(dir, abs(dir.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
   vec3 sideAxis = cross(dir, axis);
   float freq = 1.1 / sqrt(max(s.stemLength, 0.05));
-  float phase = s.seed * 97.0;
+  float phase = s.seed * 97.0 + 3.7 * float(variant);
   float t = pc.perFrame.time;
   float n1 = noise1(t * freq + phase);
   float n2 = noise1(t * freq * 1.37 + phase + 17.0);
@@ -1949,13 +2142,15 @@ vec4 segmentBend(TreeSegment s) {
 }
 
 void main() {
-  uint i = gl_GlobalInvocationID.x;
-  if (i >= pc.numSegments) return;
+  uint i = gl_GlobalInvocationID.x % pc.numSegments;
+  uint variant = gl_GlobalInvocationID.x / pc.numSegments;
+  if (variant >= pc.numVariants) return;
+  uint base = variant * pc.numSegments;
 
   TreeSegment s = pc.segs.segments[i];
 
   if (pc.pass == 0u) {
-    pc.anims.anims[i].bend = segmentBend(s);
+    pc.anims.anims[base + i].bend = segmentBend(s, variant);
     return;
   }
 
@@ -1966,15 +2161,15 @@ void main() {
   uint k = s.parent;
   for (int guard = 0; guard < 128 && k != 0xFFFFFFFFu; guard++) {
     TreeSegment ps = pc.segs.segments[k];
-    vec4 b = pc.anims.anims[k].bend;
+    vec4 b = pc.anims.anims[base + k].bend;
     vec4 r = quatAxisAngle(b.xyz, b.w * attach);
     q = quatMul(r, q);
     t = quatRotate(r, t - ps.p0) + ps.p0;
     attach = ps.attachT;
     k = ps.parent;
   }
-  pc.anims.anims[i].rot = q;
-  pc.anims.anims[i].trans = vec4(t, 0.0);
+  pc.anims.anims[base + i].rot = q;
+  pc.anims.anims[base + i].trans = vec4(t, 0.0);
 }
 )";
 
@@ -1989,6 +2184,7 @@ layout (location=5) out float v_AO;
 layout (location=6) out float v_HeightAboveBase;
 layout (location=7) flat out uint v_Species;
 layout (location=8) flat out float v_StemRadius;
+layout (location=9) flat out vec2 v_Fade; // x = opacity, y = rotation of the coverage samples
 
 %PER_FRAME%
 %TREE_COMMON%
@@ -2000,14 +2196,26 @@ layout(push_constant) uniform constants {
   Trees trees;
   uint sides;
   uint rings;
+  TreeInstances inst;
+  TreeDraws draws; // indexed by gl_DrawID
+  uint animStride; // segments per animation variant
 } pc;
 
 void main() {
-  TreeSegment s = pc.segs.segments[gl_InstanceIndex];
+  TreeDraw d = pc.draws.draws[gl_DrawID];
+  uint segIndex = d.first + uint(gl_InstanceIndex) % d.count;
+  TreeInstance inst = pc.inst.instances[d.instFirst + uint(gl_InstanceIndex) / d.count];
+  TreeSegment s = pc.segs.segments[segIndex];
+  float scale = inst.posScale.w;
 
+  // a shadow caster cross-fading into its impostor (negative fade): segments drop out one by one
+  if (inst.fade < 0.0 && fract(float(segIndex) * 0.6180339 + 0.31) >= -inst.fade) {
+    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+    return;
+  }
   // cull segments thinner than a fraction of a pixel (also in the shadow map)
-  vec4 clipMid = pc.perFrame.proj * pc.perFrame.view * vec4(0.5 * (s.p0 + s.p1) - pc.perFrame.cameraPos.xyz, 1.0);
-  float pixelRadius = max(s.r0, s.r1) * pc.perFrame.proj[1][1] * 0.5 * pc.perFrame.cameraPos.w / max(clipMid.w, 1e-3);
+  vec4 clipMid = pc.perFrame.proj * pc.perFrame.view * vec4(instTransform(inst, 0.5 * (s.p0 + s.p1)) - pc.perFrame.cameraPos.xyz, 1.0);
+  float pixelRadius = max(s.r0, s.r1) * scale * pc.perFrame.proj[1][1] * 0.5 * pc.perFrame.cameraPos.w / max(clipMid.w, 1e-3);
   if (pixelRadius < 0.2) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -2041,11 +2249,11 @@ void main() {
   vec3 radial = cos(theta) * N + sin(theta) * B;
   vec3 restPos = P + radial * r;
 
-  SegmentAnim a = pc.anims.anims[gl_InstanceIndex];
-  vec3 pos = animatePoint(a, s.p0, u, restPos);
+  SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + segIndex];
+  vec3 pos = instTransform(inst, animatePoint(a, s.p0, u, restPos));
 
-  v_Normal = animateVector(a, u, radial);
-  v_Tangent = animateVector(a, u, T);
+  v_Normal = instRotate(inst, animateVector(a, u, radial));
+  v_Tangent = instRotate(inst, animateVector(a, u, T));
   v_WorldPos = pos;
   v_ShadowCoords = pc.perFrame.light * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
   v_BarkUV = vec2(float(side) / float(pc.sides), arc);
@@ -2053,6 +2261,7 @@ void main() {
   v_HeightAboveBase = restPos.y - tree.base.y;
   v_Species = uint(tree.base.w + 0.5);
   v_StemRadius = s.stemRadius;
+  v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
   gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
 )";
@@ -2068,7 +2277,12 @@ layout (location=5) in float v_AO;
 layout (location=6) in float v_HeightAboveBase;
 layout (location=7) flat in uint v_Species;
 layout (location=8) flat in float v_StemRadius;
+layout (location=9) flat in vec2 v_Fade;
 layout (location=0) out vec4 out_FragColor;
+#ifdef IMPOSTOR_BAKE
+layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
+layout (location=2) out vec2 out_Depth;  // x = depth in the view, y = translucency
+#endif
 
 %PER_FRAME%
 
@@ -2079,6 +2293,7 @@ layout(push_constant) uniform constants {
 %SHADOW_FUNC%
 %AERIAL_FUNC%
 %NOISE_FUNC%
+%COVERAGE_FUNC%
 
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple
 float barkHeight(vec2 p, float period, uint species) {
@@ -2097,6 +2312,10 @@ float barkHeight(vec2 p, float period, uint species) {
 }
 
 void main() {
+#ifndef IMPOSTOR_BAKE
+  // cross-fading to the impostor: the samples not covered by it
+  gl_SampleMask[0] = v_Fade.x < 1.0 ? coverageMask(gl_FragCoord.xy, 0.0, v_Fade.x, uint(v_Fade.y)) : -1;
+#endif
   vec3 N = normalize(v_Normal);
   vec3 T = normalize(v_Tangent);
   vec3 B = cross(T, N);
@@ -2145,6 +2364,13 @@ void main() {
   float snowCover = pc.perFrame.snow * smoothstep(0.1, 0.5, normalize(v_Normal).y + 0.2 * (h - 0.5));
   albedo = mix(albedo, vec3(0.88, 0.90, 0.95), snowCover);
 
+#ifdef IMPOSTOR_BAKE
+  out_FragColor = vec4(albedo, 1.0);
+  out_Normal = vec4(N * 0.5 + 0.5, v_AO * mix(0.6, 1.0, h));
+  out_Depth = vec2(gl_FragCoord.z, 0.0);
+  return;
+#endif
+
   float skyBlend = N.y * 0.5 + 0.5;
   vec3 ambient = mix(vec3(0.14, 0.12, 0.08), vec3(0.26, 0.31, 0.40), skyBlend);
 
@@ -2171,6 +2397,7 @@ layout (location=4) out vec4 v_ShadowCoords;
 layout (location=5) flat out uint v_Shape;
 layout (location=6) flat out uint v_Kind;
 layout (location=7) out float v_AO;
+layout (location=8) flat out vec2 v_Fade; // x = opacity, y = rotation of the coverage samples
 
 %PER_FRAME%
 %WIND_FUNC%
@@ -2184,6 +2411,9 @@ layout(push_constant) uniform constants {
   Trees trees;
   Leaves leaves;
   LeafShapes shapes;
+  TreeInstances inst;
+  TreeDraws draws; // indexed by gl_DrawID
+  uint animStride; // segments per animation variant
 } pc;
 
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple
@@ -2210,7 +2440,9 @@ vec3 seasonalLeafColor(int species, float S, float cv) {
 }
 
 void main() {
-  TreeLeaf leaf = pc.leaves.leaves[gl_InstanceIndex];
+  TreeDraw d = pc.draws.draws[gl_DrawID];
+  TreeLeaf leaf = pc.leaves.leaves[d.first + uint(gl_InstanceIndex) % d.count];
+  TreeInstance inst = pc.inst.instances[d.instFirst + uint(gl_InstanceIndex) / d.count];
   TreeSegment seg = pc.segs.segments[leaf.segment];
   TreeInfo tree = pc.trees.trees[seg.tree];
   int species = int(tree.base.w + 0.5);
@@ -2231,12 +2463,17 @@ void main() {
   }
 
   // continuous LOD: thin out distant leaves and scale up the remaining ones
-  float dist = length(leaf.pos - pc.perFrame.cameraPos.xyz);
+  float dist = length(instTransform(inst, leaf.pos) - pc.perFrame.cameraPos.xyz);
   float keep = clamp(pc.perFrame.leafLodDist / max(dist, 1e-3), 0.0, 1.0);
   keep = max(keep * keep, 0.12);
+  if (pc.perFrame.leafLodDist < 0.0)
+    keep = -pc.perFrame.leafLodDist; // impostor bake: the leaf LOD of the geometry trees where they cross-fade
   float lodRnd = fract(leaf.rnd * 7.31 + 0.13);
   float fade = clamp((keep - lodRnd) / (0.2 * keep), 0.0, 1.0);
   float scale = grow * fade * (leaf.kind == 0u ? inversesqrt(keep) : 1.0);
+  // a shadow caster cross-fading into its impostor (negative fade): leaves drop out one by one
+  if (inst.fade < 0.0 && fract(leaf.rnd * 91.7 + 0.37) >= -inst.fade)
+    scale = 0.0;
   if (scale < 0.01) {
     gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     return;
@@ -2247,8 +2484,8 @@ void main() {
   vec2 corner = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1);
   vec2 local = mix(sh.bbox.xy, sh.bbox.zw, corner);
 
-  SegmentAnim a = pc.anims.anims[leaf.segment];
-  vec2 wind = sampleWind(pc.perFrame, leaf.pos.xz);
+  SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + leaf.segment];
+  vec2 wind = sampleWind(pc.perFrame, instTransform(inst, leaf.pos).xz);
   float t = pc.perFrame.time;
   mat4 view = pc.perFrame.view;
 
@@ -2256,11 +2493,11 @@ void main() {
   vec3 normal;
   if (leaf.kind == 2u) {
     // fruit: sphere impostor hanging below the twig
-    vec3 center = animatePoint(a, seg.p0, leaf.segT, leaf.pos);
+    vec3 center = instTransform(inst, animatePoint(a, seg.p0, leaf.segT, leaf.pos));
     center.xz += wind * 0.01 * sin(t * 2.0 + leaf.rnd * 30.0);
     vec3 camRight = vec3(view[0][0], view[1][0], view[2][0]);
     vec3 camUp = vec3(view[0][1], view[1][1], view[2][1]);
-    pos = center + (camRight * local.x + camUp * local.y) * size;
+    pos = center + (camRight * local.x + camUp * local.y) * size * inst.posScale.w;
     normal = vec3(view[0][2], view[1][2], view[2][2]);
   } else {
     // leaf flutter: rotate the blade around its petiole
@@ -2270,8 +2507,8 @@ void main() {
     vec3 dir = axisAngleRotate(side, flutter, leaf.dir);
     vec3 n = axisAngleRotate(side, flutter, leaf.normal);
     vec3 restPos = leaf.pos + (side * local.x + dir * local.y) * size;
-    pos = animatePoint(a, seg.p0, leaf.segT, restPos);
-    normal = animateVector(a, leaf.segT, n);
+    pos = instTransform(inst, animatePoint(a, seg.p0, leaf.segT, restPos));
+    normal = instRotate(inst, animateVector(a, leaf.segT, n));
   }
 
   float cv = fract(leaf.rnd * 13.17);
@@ -2290,6 +2527,7 @@ void main() {
   v_Shape = leaf.shape;
   v_Kind = leaf.kind;
   v_AO = leaf.ao;
+  v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
   gl_Position = pc.perFrame.proj * view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
 )";
@@ -2304,7 +2542,12 @@ layout (location=4) in vec4 v_ShadowCoords;
 layout (location=5) flat in uint v_Shape;
 layout (location=6) flat in uint v_Kind;
 layout (location=7) in float v_AO;
+layout (location=8) flat in vec2 v_Fade;
 layout (location=0) out vec4 out_FragColor;
+#ifdef IMPOSTOR_BAKE
+layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
+layout (location=2) out vec2 out_Depth;  // x = depth in the view, y = translucency
+#endif
 
 %PER_FRAME%
 %LEAF_SHAPE%
@@ -2321,8 +2564,13 @@ layout(push_constant) uniform constants {
 %SHADOW_FUNC%
 %AERIAL_FUNC%
 %NOISE_FUNC%
+%COVERAGE_FUNC%
 
 void main() {
+#ifndef IMPOSTOR_BAKE
+  // cross-fading to the impostor: the samples not covered by it (alpha-to-coverage takes its part of these)
+  gl_SampleMask[0] = v_Fade.x < 1.0 ? coverageMask(gl_FragCoord.xy, 0.0, v_Fade.x, uint(v_Fade.y)) : -1;
+#endif
   float px = max(length(fwidth(v_Local)), 1e-5); // leaf-space size of a pixel
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
@@ -2340,6 +2588,12 @@ void main() {
     vec3 N = normalize(camRight * v_Local.x + camUp * v_Local.y + camBack * sqrt(max(1.0 - r * r, 0.0)));
     float streaks = pnoise(vec2(atan(v_Local.x, 1.0) * 6.0, v_Local.y * 2.0), 1e4);
     vec3 albedo = v_Color * (0.85 + 0.3 * streaks);
+#ifdef IMPOSTOR_BAKE
+    out_FragColor = vec4(albedo, alpha);
+    out_Normal = vec4(N * 0.5 + 0.5, v_AO);
+    out_Depth = vec2(gl_FragCoord.z, 0.0);
+    return;
+#endif
     vec3 H = normalize(L + V);
     float spec = pow(max(dot(N, H), 0.0), 60.0) * 0.5;
     float shd = shadow(v_ShadowCoords);
@@ -2387,6 +2641,13 @@ void main() {
   // evergreen needles collect snow on top
   if (needles) albedo = mix(albedo, vec3(0.86, 0.89, 0.94), pc.perFrame.snow * smoothstep(0.1, 0.6, N.y));
 
+#ifdef IMPOSTOR_BAKE
+  out_FragColor = vec4(albedo, alpha);
+  out_Normal = vec4(N * 0.5 + 0.5, v_AO);
+  out_Depth = vec2(gl_FragCoord.z, 1.0);
+  return;
+#endif
+
   float NdotL = dot(N, L);
   float diffuse = max(0.0, (NdotL + 0.25) / 1.25);
   // light transmitted through the thin blade when lit from behind
@@ -2427,11 +2688,441 @@ void main() {
     return;
   }
   LeafShape sh = pc.shapes.shapes[v_Shape];
+#ifdef SHADOW_MAP
+  // the shadow map: a few texels per leaf, an ellipse of about the same area is enough (needles as a solid shoot)
+  vec2 c = 0.5 * (sh.bbox.xy + sh.bbox.zw);
+  vec2 r = 0.5 * (sh.bbox.zw - sh.bbox.xy) * (sh.lobe.w > 0.5 ? 0.75 : 0.8);
+  if (dot((v_Local - c) / r, (v_Local - c) / r) > 1.0)
+    discard;
+  return;
+#endif
   vec2 q;
   float lobeScale;
   float sd = leafSD(sh, v_Local, q, lobeScale);
   if (sh.lobe.w > 0.5) sd = min(sd, -strandSD(sh, q) * lobeScale);
   if (sd < 0.0) discard;
+}
+)";
+
+// Shared GLSL: hemi-octahedral impostor views (injected as %IMPOSTOR_FUNC%); mirrored by the C++ baking code
+const char* codeImpostorFunc = R"(
+#ifndef IMPOSTOR_FUNC_GLSL
+#define IMPOSTOR_FUNC_GLSL
+// maps the upper hemisphere to [0..1]^2: the center is the view from above, the border the views from the horizon
+vec2 hemiOctEncode(vec3 d) {
+  vec2 p = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
+  return vec2(p.x + p.y, p.x - p.y) * 0.5 + 0.5;
+}
+
+vec3 hemiOctDecode(vec2 uv) {
+  vec2 e = uv * 2.0 - 1.0;
+  vec2 p = vec2(e.x + e.y, e.x - e.y) * 0.5;
+  return normalize(vec3(p.x, 1.0 - abs(p.x) - abs(p.y), p.y));
+}
+
+// image plane of a view looking along -d
+void frameBasis(vec3 d, out vec3 right, out vec3 up) {
+  right = abs(d.y) > 0.999 ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), d));
+  up = cross(d, right);
+}
+#endif
+)";
+
+// Impostor vertex shader: one card per tree in front of its bounding sphere, facing the camera (the sun in the shadow
+// pass). The three baked views around the view direction are blended (a triangle of the view grid, so the weights change
+// continuously with the view); every view is looked up where the view ray through the card crosses its image plane.
+const char* codeImpostorVS = R"(
+layout (location=0) out vec4 v_UV01;
+layout (location=1) out vec2 v_UV2;
+layout (location=2) out vec3 v_Pos;           // camera-relative position on the card
+layout (location=3) flat out vec3 v_Weights;
+layout (location=4) flat out uvec4 v_Frames;  // xyz = views, w = rotation of the coverage samples
+layout (location=5) flat out uvec4 v_Tex;     // atlases
+layout (location=6) flat out vec4 v_Inst;     // xy = rotation, z = opacity of the geometry (cross-fade), w = opacity
+layout (location=7) flat out float v_Radius;  // scaled bounding sphere radius
+
+%PER_FRAME%
+%TREE_COMMON%
+%IMPOSTOR_FUNC%
+%CONSTS%
+
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  TreeInstances inst;
+  ForestProtos protos;
+  uint samp;
+  uint shadowPass; // the cards face the sun, orthographic
+} pc;
+
+void main() {
+  TreeInstance inst = pc.inst.instances[gl_InstanceIndex];
+  ForestProto proto = pc.protos.protos[instProto(inst)];
+  float scale = inst.posScale.w;
+  float R = proto.sphere.w * scale;
+  vec3 center = instTransform(inst, proto.sphere.xyz) - pc.perFrame.cameraPos.xyz;
+  vec3 L = normalize(pc.perFrame.lightDir.xyz);
+
+  // everything in the rotated frame of the tree (metric scale), relative to the center of the sphere
+  vec3 eye = instInverseRotate(inst, -center); // the camera
+  vec3 toViewer = pc.shadowPass != 0u ? instInverseRotate(inst, L) : normalize(eye);
+  vec3 cr, cu;
+  frameBasis(toViewer, cr, cu);
+  vec2 corner = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1) * 2.0 - 1.0;
+  vec3 card = (cr * corner.x + cu * corner.y + toViewer) * R;
+  vec3 ray = pc.shadowPass != 0u ? -toViewer : normalize(card - eye);
+
+  // the three views around the view direction, restricted to the upper hemisphere
+  vec3 v = normalize(vec3(toViewer.x, max(toViewer.y, 0.0), toViewer.z) + vec3(0.0, 1e-4, 0.0));
+  vec2 g = hemiOctEncode(v) * float(kImpostorFrames - 1u);
+  vec2 cell = min(floor(g), vec2(float(kImpostorFrames - 2u)));
+  vec2 f = g - cell;
+  vec2 frames[3];
+  if (f.x + f.y < 1.0) {
+    frames = vec2[3](cell, cell + vec2(1.0, 0.0), cell + vec2(0.0, 1.0));
+    v_Weights = vec3(1.0 - f.x - f.y, f.x, f.y);
+  } else {
+    frames = vec2[3](cell + vec2(1.0), cell + vec2(0.0, 1.0), cell + vec2(1.0, 0.0));
+    v_Weights = vec3(f.x + f.y - 1.0, 1.0 - f.x, 1.0 - f.y);
+  }
+  if (pc.shadowPass != 0u) {
+    // the shadow map: only the view closest to the sun (the sun does not move with the camera: no switching)
+    uint k = v_Weights.x >= max(v_Weights.y, v_Weights.z) ? 0u : (v_Weights.y >= v_Weights.z ? 1u : 2u);
+    frames[0] = frames[k];
+    v_Weights = vec3(1.0, 0.0, 0.0);
+  }
+  vec2 uv[3];
+  for (int k = 0; k != 3; k++) {
+    vec3 d = hemiOctDecode(frames[k] / float(kImpostorFrames - 1u));
+    vec3 fr, fu;
+    frameBasis(d, fr, fu);
+    // where the view ray through this corner crosses the image plane of the view (through the center)
+    vec3 x = card - ray * (dot(card, d) / min(dot(ray, d), -1e-3));
+    uv[k] = vec2(dot(x, fr), -dot(x, fu)) / (2.0 * R) + 0.5;
+  }
+  v_UV01 = vec4(uv[0], uv[1]);
+  v_UV2 = uv[2];
+  uint n = kImpostorFrames;
+  v_Frames = uvec4(uint(frames[0].x) + uint(frames[0].y) * n, uint(frames[1].x) + uint(frames[1].y) * n,
+                   uint(frames[2].x) + uint(frames[2].y) * n, instSampleRotation(inst));
+  v_Tex = proto.tex;
+  v_Inst = vec4(inst.rot, inst.fade, float(inst.bits >> 24u) / 255.0);
+  v_Radius = R;
+  v_Pos = center + instRotate(inst, card);
+  gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(v_Pos, 1.0);
+}
+)";
+
+// Impostor fragment shader: blends the premultiplied views, writes the depth of the baked surface and the coverage as a
+// sample mask (the prefiltered opacity of the mips: no alpha test, so distant crowns do not flicker); lit like the leaves.
+// SHADOW_PASS: an alpha test into the shadow map, with the depth of the surface seen from the sun.
+const char* codeImpostorFS = R"(
+layout (location=0) in vec4 v_UV01;
+layout (location=1) in vec2 v_UV2;
+layout (location=2) in vec3 v_Pos;
+layout (location=3) flat in vec3 v_Weights;
+layout (location=4) flat in uvec4 v_Frames;
+layout (location=5) flat in uvec4 v_Tex;
+layout (location=6) flat in vec4 v_Inst;
+layout (location=7) flat in float v_Radius;
+#ifdef SHADOW_PASS
+layout (depth_greater) out float gl_FragDepth; // the card is in front of the tree (closer to the sun)
+#else
+layout (depth_less) out float gl_FragDepth;    // reversed-Z: the card is in front of the tree
+layout (location=0) out vec4 out_FragColor;
+#endif
+
+%PER_FRAME%
+
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  uvec2 inst;
+  uvec2 protos;
+  uint samp;
+  uint shadowPass;
+} pc;
+
+%CONSTS%
+#ifndef SHADOW_PASS
+%SHADOW_FUNC%
+%AERIAL_FUNC%
+%COVERAGE_FUNC%
+#endif
+
+void main() {
+  vec2 uv[3] = vec2[3](v_UV01.xy, v_UV01.zw, v_UV2);
+  float border = 0.5 / float(kImpostorFrameRes);
+  vec4 albedo = vec4(0.0);
+  vec4 normal = vec4(0.0);
+  vec2 depth = vec2(0.0);
+  vec2 t0 = vec2(0.0);
+#ifdef SHADOW_PASS
+  {
+    // one view (see the vertex shader): coverage and depth
+    uint f = v_Frames.x;
+    vec2 t = (vec2(f % kImpostorFrames, f / kImpostorFrames) + clamp(uv[0], border, 1.0 - border)) / float(kImpostorFrames);
+    albedo.a = texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t).a;
+    depth = texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.z], kSamplers[pc.samp])), t).xy;
+  }
+#else
+  for (int k = 0; k != 3; k++) {
+    uint f = v_Frames[k];
+    vec2 t = (vec2(f % kImpostorFrames, f / kImpostorFrames) + clamp(uv[k], border, 1.0 - border)) / float(kImpostorFrames);
+    if (k == 0) t0 = t;
+    float w = v_Weights[k] * (all(greaterThanEqual(uv[k], vec2(0.0))) && all(lessThanEqual(uv[k], vec2(1.0))) ? 1.0 : 0.0);
+    albedo += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t);
+    normal += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.y], kSamplers[pc.samp])), t);
+    depth += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.z], kSamplers[pc.samp])), t).xy;
+  }
+#endif
+  float coverage = albedo.a;
+#ifndef SHADOW_PASS
+  // magnified (close to the geometry range): sharp edges; minified: the prefiltered coverage
+  float lod = textureQueryLod(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t0).y;
+  float sharp = clamp((coverage - 0.5) / max(fwidth(coverage), 1e-4) + 0.5, 0.0, 1.0);
+  float alpha = mix(coverage, sharp, clamp(-lod, 0.0, 1.0));
+#endif
+
+  // the surface: depth along the view ray, measured from the image plane through the center of the sphere
+  float c = max(coverage, 1.0 / 255.0);
+  float R = v_Radius;
+  vec3 L = normalize(pc.perFrame.lightDir.xyz);
+  vec3 ray = pc.shadowPass != 0u ? -L : normalize(v_Pos);
+  vec3 X = v_Pos + ray * (R - (0.5 - depth.x / c) * 2.0 * R);
+  vec4 clip = pc.perFrame.proj * pc.perFrame.view * vec4(X, 1.0);
+
+#ifdef SHADOW_PASS
+  // cross-fading with the geometry (v_Inst.z = its share): the shadow grows from the densest parts of the crown
+  if (coverage < 0.5 + 0.5 * v_Inst.z)
+    discard;
+  gl_FragDepth = clip.z / clip.w;
+#else
+  float geometry = v_Inst.z;
+  int mask = coverageMask(gl_FragCoord.xy, geometry, geometry + (1.0 - geometry) * alpha * v_Inst.w, v_Frames.w);
+  if (mask == 0)
+    discard;
+  gl_SampleMask[0] = mask;
+  gl_FragDepth = clip.z / clip.w;
+
+  vec3 base = clamp(albedo.rgb / c, 0.0, 1.0);
+  vec3 n = normal.xyz / c * 2.0 - 1.0;
+  vec3 N = normalize(vec3(v_Inst.x * n.x + v_Inst.y * n.z, n.y, -v_Inst.y * n.x + v_Inst.x * n.z) + vec3(0.0, 1e-4, 0.0));
+  float ao = clamp(normal.w / c, 0.0, 1.0);
+  float translucency = clamp(depth.y / c, 0.0, 1.0);
+  vec3 V = -normalize(X);
+
+  // the same lighting as the leaves (wrapped diffuse, light transmitted through the blades)
+  vec3 sunColor = pc.perFrame.sunColor.rgb;
+  float NdotL = dot(N, L);
+  float diffuse = max(0.0, (NdotL + 0.25) / 1.25);
+  float trans = translucency * (pow(max(dot(-L, V), 0.0), 4.0) * 0.6 + 0.35) * max(-NdotL, 0.0);
+  vec3 ambient = mix(vec3(0.16, 0.15, 0.10), vec3(0.30, 0.36, 0.45), N.y * 0.5 + 0.5);
+  float shd = shadow(pc.perFrame.light * vec4(X + L * (0.15 * R), 1.0));
+  vec3 color = base * (ambient * ao + sunColor * diffuse * shd) + base * vec3(1.1, 1.2, 0.55) * sunColor * trans * shd;
+  out_FragColor = vec4(applyAerialPerspective(color, X + pc.perFrame.cameraPos.xyz), 1.0);
+#endif
+}
+)";
+
+// Forest scattering: one candidate tree per cell of a jittered grid around the camera, kept by the canopy cover (plus young
+// trees along the forest edges and a few solitary trees in the meadows); species and size from the ecology. Every tree is
+// sorted into the lists it is drawn from: geometry (per prototype and distance bucket) or impostors, and the shadow casters.
+// Nothing switches abruptly: the geometry cross-fades into the impostors, and the impostors fade out at the far end.
+const char* codeForestCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+
+%PER_FRAME%
+%TREE_COMMON%
+
+layout(std430, buffer_reference) writeonly buffer TreeInstancesRW { TreeInstance instances[]; };
+layout(std430, buffer_reference) buffer ForestCounters { uint count[]; };
+
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  TreeInstancesRW inst;
+  ForestCounters counters;
+  ForestProtos protos;
+  ivec2 cellOrigin;
+  uint gridSize;
+  float density;
+  vec4 bucketEdges;   // xyz = where the distance buckets of the geometry trees start
+  float nearRange;    // the geometry trees end here
+  float fadeBand;     // cross-fade between the geometry and the impostors before nearRange
+  float farRange;     // the impostors end here, fading out over the last quarter
+  float shadowSwitch; // shadow casters: geometry closer than this, impostors further away
+} pc;
+
+%CONSTS%
+%HASH_FUNC%
+%TERRAIN_FUNC%
+
+vec2 rand2(uvec2 h) {
+  return vec2(h >> 8u) * (1.0 / 16777216.0);
+}
+
+// sphere against the side and near planes of a camera-relative clip matrix
+bool sphereVisible(mat4 m, vec3 c, float r) {
+  vec4 r0 = vec4(m[0][0], m[1][0], m[2][0], m[3][0]);
+  vec4 r1 = vec4(m[0][1], m[1][1], m[2][1], m[3][1]);
+  vec4 r2 = vec4(m[0][2], m[1][2], m[2][2], m[3][2]);
+  vec4 r3 = vec4(m[0][3], m[1][3], m[2][3], m[3][3]);
+  vec4 planes[5] = vec4[5](r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2);
+  for (int i = 0; i != 5; i++)
+    if (dot(planes[i].xyz, c) + planes[i].w < -r * length(planes[i].xyz))
+      return false;
+  return true;
+}
+
+// d: distance to the nearest point of the bounding sphere, where the leaf LOD keeps the most leaves
+void pushGeometry(uint list, uint proto, float d, TreeInstance inst) {
+  uint bucket = uint(d >= pc.bucketEdges.x) + uint(d >= pc.bucketEdges.y) + uint(d >= pc.bucketEdges.z);
+  uint slot = (list * kNumForestProtos + proto) * kLodBuckets + bucket;
+  uint i = atomicAdd(pc.counters.count[slot], 1u);
+  if (i < kMaxNearTrees)
+    pc.inst.instances[slot * kMaxNearTrees + i] = inst;
+}
+
+void main() {
+  ivec2 id = ivec2(gl_GlobalInvocationID.xy);
+  if (id.x >= int(pc.gridSize) || id.y >= int(pc.gridSize))
+    return;
+  ivec2 cell = pc.cellOrigin + id;
+  uvec2 h0 = pcg2d(uvec2(cell) * uvec2(1597334677u, 3812015801u) + uvec2(0x9e3779b9u, 0x7f4a7c15u));
+  uvec2 h1 = pcg2d(h0 ^ uvec2(0x85ebca6bu, 0xc2b2ae35u));
+  uvec2 h2 = pcg2d(h1 ^ uvec2(0x27d4eb2fu, 0x165667b1u));
+  vec2 r0 = rand2(h0);
+  vec2 r1 = rand2(h1);
+  vec2 r2 = rand2(h2);
+
+  vec2 p = (vec2(cell) + 0.1 + 0.8 * r0) * kForestCell;
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  float dHoriz = distance(p, cam.xz);
+  if (dHoriz > pc.farRange || max(abs(p.x), abs(p.y)) > kFarHalf - 1024.0)
+    return;
+  float canopy = terrainAttrib(p, kForestCell).g;
+  // trees follow the canopy cover; along the edges a mantle of young trees; a few big solitary broadleaves stand in the
+  // meadows where trees would grow (about 20 per square kilometer)
+  float edge = 4.0 * canopy * (1.0 - canopy);
+  vec4 eco = terrainEco(p, kForestCell);
+  float pTree = canopy * pc.density;
+  float pYoung = 0.45 * edge;
+  float pSolitary = 0.0008 * smoothstep(0.6, 0.85, eco.b) * (1.0 - canopy);
+  if (r1.x >= pTree + pYoung + pSolitary)
+    return;
+  bool young = r1.x >= pTree && r1.x < pTree + pYoung;
+  bool solitary = r1.x >= pTree + pYoung;
+
+  float wet = eco.r;
+  float h = terrainHeight(p, 1.0);
+  uint proto;
+  if (r2.y < eco.g * (young ? 0.6 : (solitary ? 0.25 : 1.0))) {
+    proto = min(uint(r2.x * 3.0), 2u); // spruces
+  } else {
+    // broadleaves: birch is the pioneer (edges, young stands, wet ground, high up), oak likes the dry lowlands, maple
+    // the moist ones; one species dominates each stand
+    vec3 w = vec3(0.3 + 1.2 * edge + (young ? 1.0 : 0.0) + 0.8 * smoothstep(0.6, 0.9, wet) + smoothstep(900.0, 1500.0, h),
+                  (0.4 + wet) * (1.0 - smoothstep(900.0, 1300.0, h)),
+                  (1.2 - wet) * (1.0 - smoothstep(600.0, 1100.0, h)));
+    uint dominant = min(uint(eco.a * 3.0), 2u);
+    w[dominant] *= 4.0;
+    float pick = fract(r2.x * 7.31) * (w.x + w.y + w.z);
+    uint species = pick < w.x ? 0u : (pick < w.x + w.y ? 1u : 2u);
+    proto = 3u + 2u * species + (fract(r2.x * 17.9) < 0.5 ? 0u : 1u);
+  }
+  // size: vigour of the site, smaller trees towards the edges; young trees are a fraction of it
+  float rnd = fract(r1.y * 13.7 + r0.x * 3.1);
+  float scale = eco.b * (young ? 0.3 + 0.2 * rnd : (0.8 + 0.4 * rnd) * mix(0.75, 1.0, smoothstep(0.3, 0.9, canopy)));
+  if (solitary)
+    scale = eco.b * (1.05 + 0.25 * rnd); // open-grown trees spread wide
+  scale = max(scale, 0.2);
+  float angle = fract(r1.y * 3.71 + r0.y * 5.3) * 6.2831853;
+  uint variant = (h2.x >> 4u) % kAnimVariants;
+  uint rotation = (h2.y >> 7u) & 3u;
+  float opacity = 1.0 - smoothstep(0.75 * pc.farRange, pc.farRange, dHoriz);
+
+  TreeInstance inst;
+  inst.posScale = vec4(p.x, h - 0.3 * scale, p.y, scale);
+  inst.rot = vec2(cos(angle), sin(angle));
+  inst.fade = 1.0;
+  inst.bits = proto | (variant << 8u) | (rotation << 16u) | (uint(opacity * 255.0 + 0.5) << 24u);
+
+  ForestProto fp = pc.protos.protos[proto];
+  vec3 center = instTransform(inst, fp.sphere.xyz) - cam;
+  float R = fp.sphere.w * scale;
+  float d = length(center);
+
+  // shadow casters inside the shadow box: the geometry up close, the impostors further away
+  vec4 sh = pc.perFrame.light * vec4(center, 1.0);
+  float rs = R * length(vec3(pc.perFrame.light[0][0], pc.perFrame.light[1][0], pc.perFrame.light[2][0]));
+  // (cross-fading in a band: the geometry drops leaves and segments, the impostor grows from its densest parts)
+  if (sh.x > -rs && sh.x < 1.0 + rs && sh.y > -rs && sh.y < 1.0 + rs) {
+    float geometry = 1.0 - smoothstep(pc.shadowSwitch - 0.5 * pc.fadeBand, pc.shadowSwitch + 0.5 * pc.fadeBand, d);
+    if (geometry > 0.0) {
+      inst.fade = -geometry;
+      pushGeometry(1u, proto, d - R, inst);
+    }
+    if (geometry < 1.0) {
+      inst.fade = geometry;
+      uint i = atomicAdd(pc.counters.count[kNearSlots + 1u], 1u);
+      if (i < kMaxShadowImpostors)
+        pc.inst.instances[kShadowImpostorBase + i] = inst;
+    }
+  }
+
+  if (!sphereVisible(pc.perFrame.proj * pc.perFrame.view, center, R))
+    return;
+  // geometry up close, cross-fading into the impostor
+  inst.fade = 1.0 - smoothstep(pc.nearRange - pc.fadeBand, pc.nearRange, d);
+  if (inst.fade > 0.0)
+    pushGeometry(0u, proto, d - R, inst);
+  if (inst.fade < 1.0 && opacity > 0.0) {
+    uint i = atomicAdd(pc.counters.count[kNearSlots], 1u);
+    if (i < kMaxImpostors)
+      pc.inst.instances[kImpostorBase + i] = inst;
+  }
+}
+)";
+
+// Builds the indirect draws of the forest from the counters
+const char* codeForestIndirectCompute = R"(
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+%TREE_COMMON%
+
+layout(std430, buffer_reference) readonly buffer ForestCounters { uint count[]; };
+layout(std430, buffer_reference) writeonly buffer IndirectDraws { uvec4 cmds[]; };
+
+layout(push_constant) uniform constants {
+  ForestCounters counters;
+  TreeDraws draws;
+  IndirectDraws cmds;
+  uvec4 vertsPerLevel;    // stem levels
+  uvec4 vertsPerLevelFar; // stem levels in the last distance bucket
+  uint vertsPerLeaf;
+} pc;
+
+%CONSTS%
+
+void main() {
+  uint i = gl_GlobalInvocationID.x;
+  if (i < kForestDraws) {
+    // i = ((list * kTreeDrawLevels + level) * kLodBuckets + bucket) * kNumForestProtos + proto
+    uint proto = i % kNumForestProtos;
+    uint bucket = (i / kNumForestProtos) % kLodBuckets;
+    uint level = (i / (kNumForestProtos * kLodBuckets)) % kTreeDrawLevels;
+    uint list = i / (kNumForestProtos * kLodBuckets * kTreeDrawLevels);
+    uint slot = (list * kNumForestProtos + proto) * kLodBuckets + bucket;
+    uint n = min(pc.counters.count[slot], kMaxNearTrees);
+    uint verts = level < kMaxStemLevels ? (bucket + 1u < kLodBuckets ? pc.vertsPerLevel[level] : pc.vertsPerLevelFar[level])
+                                        : pc.vertsPerLeaf;
+    pc.cmds.cmds[i] = uvec4(verts, n * pc.draws.draws[i].count, 0u, 0u);
+  } else if (i == kForestDraws) {
+    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots], kMaxImpostors), 0u, kImpostorBase);
+  } else if (i == kForestDraws + 1u) {
+    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 1u], kMaxShadowImpostors), 0u, kShadowImpostorBase);
+  }
 }
 )";
 
@@ -2476,6 +3167,8 @@ struct PerFrame {
   uint32_t texAttrib;
   uint32_t texHeightFar;
   uint32_t texAttribFar;
+  uint32_t texEco;
+  uint32_t texEcoFar;
   uint32_t sampTerrain;
   float terrainLodBase;
   float snowLine;
@@ -2487,11 +3180,42 @@ struct PerFrame {
   float exposure;
   float aerialScale;
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 4 * 16 + 24 * 4);
+static_assert(sizeof(PerFrame) == 4 * 64 + 4 * 16 + 26 * 4);
+// the impostor bake keeps an array of them: buffer references need 16-byte alignment
+constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
+
+static std::string makeForestConstants() {
+  char buf[1024];
+  snprintf(buf,
+           sizeof(buf),
+           "const uint kNumForestProtos = %uu;\nconst uint kAnimVariants = %uu;\nconst uint kLodBuckets = %uu;\n"
+           "const uint kTreeLists = %uu;\nconst uint kTreeDrawLevels = %uu;\nconst uint kMaxStemLevels = %uu;\n"
+           "const uint kMaxNearTrees = %uu;\nconst uint kNearSlots = %uu;\nconst uint kImpostorBase = %uu;\n"
+           "const uint kMaxImpostors = %uu;\nconst uint kShadowImpostorBase = %uu;\nconst uint kMaxShadowImpostors = %uu;\n"
+           "const uint kForestDraws = %uu;\nconst float kForestCell = %.1f;\nconst uint kImpostorFrames = %uu;\n"
+           "const uint kImpostorFrameRes = %uu;\n",
+           kNumForestProtos,
+           kAnimVariants,
+           kLodBuckets,
+           kTreeLists,
+           kTreeDrawLevels,
+           kMaxStemLevels,
+           kMaxNearTrees,
+           kNearSlots,
+           kImpostorBase,
+           kMaxImpostors,
+           kShadowImpostorBase,
+           kMaxShadowImpostors,
+           kForestDraws,
+           kForestCell,
+           kImpostorFrames,
+           kImpostorFrameRes);
+  return buf;
+}
 
 // GLSL constants shared by the terrain and atmosphere shaders (injected as %CONSTS%)
 static std::string makeShaderConstants() {
-  char buf[1024];
+  char buf[2048];
   snprintf(buf,
            sizeof(buf),
            "#ifndef CONSTS_GLSL\n#define CONSTS_GLSL\n"
@@ -2499,7 +3223,7 @@ static std::string makeShaderConstants() {
            "const uint kHeightmapSize = %uu;\nconst uint kFarHeightmapSize = %uu;\n"
            "const float kNearTexel = %.4f;\nconst float kFarTexel = %.4f;\nconst float kTerrainBlendWidth = %.1f;\n"
            "const int kPatchQuads = %u;\nconst float kLeafNodeSize = %.1f;\n"
-           "const float kAerialMaxKm = %.1f;\nconst uint kAerialLutSize = %uu;\n#endif\n",
+           "const float kAerialMaxKm = %.1f;\nconst uint kAerialLutSize = %uu;\n%s#endif\n",
            kWorldHalf,
            kFarHalf,
            kHeightmapSize,
@@ -2510,7 +3234,8 @@ static std::string makeShaderConstants() {
            kPatchQuads,
            kLeafNodeSize,
            kAerialMaxKm,
-           kAerialLutSize);
+           kAerialLutSize,
+           makeForestConstants().c_str());
   return buf;
 }
 
@@ -2557,6 +3282,82 @@ static float terrainDetailCPU(float x, float z, float spacing) {
 }
 
 // CPU copies of the generated heightmaps (mip 0), used for placement, camera collision and quadtree bounds
+// Topographic wetness index ln(a / tan(slope)) (Beven & Kirkby 1979) from multiple-flow-direction accumulation
+// (Quinn et al. 1991) on a downsampled heightmap, normalized to [0..1]: streams, hollows and valley floors are wet,
+// ridges and steep slopes dry
+static std::vector<uint8_t> computeWetness(const std::vector<float>& heights, uint32_t size, float texel, uint32_t outSize) {
+  const uint32_t f = size / outSize;
+  const float cell = texel * float(f);
+  const uint32_t n = outSize * outSize;
+  std::vector<float> h(n, 0.0f);
+  for (uint32_t z = 0; z != size; z++)
+    for (uint32_t x = 0; x != size; x++)
+      h[(z / f) * outSize + x / f] += heights[(size_t)z * size + x] / float(f * f);
+
+  // water flows from the highest cell down, split between the lower neighbors by slope and contour length
+  std::vector<uint32_t> order(n);
+  std::iota(order.begin(), order.end(), 0u);
+  std::sort(order.begin(), order.end(), [&h](uint32_t a, uint32_t b) { return h[a] > h[b]; });
+  const int kDX[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+  const int kDZ[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+  const float kDist[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.4142f, 1.4142f, 1.4142f, 1.4142f};
+  const float kContour[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.354f, 0.354f, 0.354f, 0.354f};
+  std::vector<float> acc(n, 1.0f);
+  for (const uint32_t i : order) {
+    const int x = int(i % outSize), z = int(i / outSize);
+    float w[8] = {};
+    float sum = 0.0f;
+    for (int k = 0; k != 8; k++) {
+      const int nx = x + kDX[k], nz = z + kDZ[k];
+      if (nx < 0 || nz < 0 || nx >= (int)outSize || nz >= (int)outSize)
+        continue;
+      const float drop = h[i] - h[nz * outSize + nx];
+      if (drop > 0.0f) {
+        w[k] = powf(drop / (kDist[k] * cell), 1.1f) * kContour[k];
+        sum += w[k];
+      }
+    }
+    if (sum <= 0.0f)
+      continue; // a pit or a flat: the water stays
+    for (int k = 0; k != 8; k++)
+      if (w[k] > 0.0f)
+        acc[(z + kDZ[k]) * outSize + x + kDX[k]] += acc[i] * w[k] / sum;
+  }
+
+  auto H = [&](int x, int z) { return h[std::clamp(z, 0, (int)outSize - 1) * outSize + std::clamp(x, 0, (int)outSize - 1)]; };
+  std::vector<float> twi(n);
+  for (int z = 0; z != (int)outSize; z++)
+    for (int x = 0; x != (int)outSize; x++) {
+      const float gx = (H(x + 1, z) - H(x - 1, z)) / (2.0f * cell);
+      const float gz = (H(x, z + 1) - H(x, z - 1)) / (2.0f * cell);
+      twi[z * outSize + x] = logf(acc[z * outSize + x] * cell / std::max(sqrtf(gx * gx + gz * gz), 0.05f));
+    }
+  // normalize by percentiles, then soften the flow lines a little
+  std::vector<float> sorted = twi;
+  std::nth_element(sorted.begin(), sorted.begin() + n / 20, sorted.end());
+  const float lo = sorted[n / 20];
+  std::nth_element(sorted.begin(), sorted.begin() + n - n / 100, sorted.end());
+  const float hi = sorted[n - n / 100];
+  for (float& t : twi)
+    t = std::clamp((t - lo) / (hi - lo), 0.0f, 1.0f);
+  for (int pass = 0; pass != 2; pass++) {
+    std::vector<float> tmp(n);
+    for (int z = 0; z != (int)outSize; z++)
+      for (int x = 0; x != (int)outSize; x++) {
+        float sum = 0.0f;
+        for (int dz = -1; dz <= 1; dz++)
+          for (int dx = -1; dx <= 1; dx++)
+            sum += twi[std::clamp(z + dz, 0, (int)outSize - 1) * outSize + std::clamp(x + dx, 0, (int)outSize - 1)];
+        tmp[z * outSize + x] = sum / 9.0f;
+      }
+    twi.swap(tmp);
+  }
+  std::vector<uint8_t> out(n);
+  for (uint32_t i = 0; i != n; i++)
+    out[i] = uint8_t(twi[i] * 255.0f + 0.5f);
+  return out;
+}
+
 struct Heightfield {
   std::vector<float> nearH; // kHeightmapSize^2, covers [-kWorldHalf..kWorldHalf]
   std::vector<float> farH; // kFarHeightmapSize^2, covers [-kFarHalf..kFarHalf]
@@ -2872,6 +3673,39 @@ struct TreeLeaf {
   uint32_t kind;
 };
 static_assert(sizeof(TreeLeaf) == 64);
+
+// mirror the forest structs of codeTreeCommon
+struct TreeInstance {
+  vec4 posScale;
+  vec2 rot;
+  float fade;
+  uint32_t bits;
+};
+static_assert(sizeof(TreeInstance) == 32);
+
+struct TreeDraw {
+  uint32_t first;
+  uint32_t count;
+  uint32_t instFirst;
+  uint32_t pad;
+};
+
+struct ForestProto {
+  vec4 sphere;
+  glm::uvec4 tex;
+};
+
+// CPU mirror of codeImpostorFunc
+static vec3 hemiOctDecode(vec2 uv) {
+  const vec2 e = uv * 2.0f - 1.0f;
+  const vec2 p = vec2(e.x + e.y, e.x - e.y) * 0.5f;
+  return glm::normalize(vec3(p.x, 1.0f - fabsf(p.x) - fabsf(p.y), p.y));
+}
+
+static void frameBasis(const vec3& d, vec3& right, vec3& up) {
+  right = fabsf(d.y) > 0.999f ? vec3(1.0f, 0.0f, 0.0f) : glm::normalize(glm::cross(vec3(0.0f, 1.0f, 0.0f), d));
+  up = glm::cross(d, right);
+}
 
 struct LeafShape {
   vec2 v[10];
@@ -3588,18 +4422,24 @@ VULKAN_APP_MAIN {
 
   lvk::IContext* ctx = app.ctx_.get();
 
-  // command line: --camera-preset <n> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
+  // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
   int initialPreset = 0;
+  vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
   float sunElevation = 63.0f; // degrees from horizontal
   float sunAzimuth = 53.0f; // degrees around Y axis
   float exposure = 12.0f;
   bool logTimings = false; // print the GPU pass timings every 120 frames
   bool noGrass = false;
+  bool noForest = false;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--camera-preset") && i + 1 < argc)
       initialPreset = atoi(argv[++i]);
-    else if (!strcmp(argv[i], "--season") && i + 1 < argc)
+    else if (!strcmp(argv[i], "--camera-offset") && i + 3 < argc) {
+      cameraOffset.x = (float)atof(argv[++i]);
+      cameraOffset.y = (float)atof(argv[++i]);
+      cameraOffset.z = (float)atof(argv[++i]);
+    } else if (!strcmp(argv[i], "--season") && i + 1 < argc)
       season = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--sun") && i + 2 < argc) {
       sunElevation = (float)atof(argv[++i]);
@@ -3608,6 +4448,8 @@ VULKAN_APP_MAIN {
       exposure = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--no-grass"))
       noGrass = true;
+    else if (!strcmp(argv[i], "--no-forest"))
+      noForest = true;
     else if (!strcmp(argv[i], "--profile"))
       logTimings = true;
   }
@@ -3628,6 +4470,8 @@ VULKAN_APP_MAIN {
         {"%AERIAL_FUNC%", codeAerialFunc},
         {"%GRASS_FUNC%", codeGrassFunc},
         {"%GRASS_PC%", codeGrassPC},
+        {"%COVERAGE_FUNC%", codeCoverageFunc},
+        {"%IMPOSTOR_FUNC%", codeImpostorFunc},
         {"%CONSTS%", shaderConstants.c_str()},
     };
     std::string s(src);
@@ -3647,6 +4491,11 @@ VULKAN_APP_MAIN {
     const std::string code = buildShader(src);
     return ctx->createShaderModule({code.c_str(), stage, debugName});
   };
+  // the same shader with preprocessor definitions in front of it
+  auto createShaderVariant = [&](const char* defines, const char* src, lvk::ShaderStage stage, const char* debugName) {
+    const std::string code = std::string(defines) + buildShader(src);
+    return ctx->createShaderModule({code.c_str(), stage, debugName});
+  };
 
   // Terrain: generate the heightmaps and attributes on the GPU, then read the heights back for the CPU
   auto createTerrainTexture = [ctx](uint32_t size, lvk::Format format, const char* debugName) {
@@ -3664,6 +4513,10 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> texAttrib = createTerrainTexture(kHeightmapSize, lvk::Format_RGBA_UN8, "Texture: terrain attributes");
   lvk::Holder<lvk::TextureHandle> texAttribFar =
       createTerrainTexture(kFarHeightmapSize, lvk::Format_RGBA_UN8, "Texture: terrain attributes (far)");
+  lvk::Holder<lvk::TextureHandle> texEco = createTerrainTexture(kHeightmapSize, lvk::Format_RGBA_UN8, "Texture: terrain ecology");
+  lvk::Holder<lvk::TextureHandle> texEcoFar =
+      createTerrainTexture(kFarHeightmapSize, lvk::Format_RGBA_UN8, "Texture: terrain ecology (far)");
+  std::vector<uint8_t> attribNear; // CPU copy of the near attributes (canopy cover for the camera presets)
   lvk::Holder<lvk::SamplerHandle> terrainSampler = ctx->createSampler({
       .mipMap = lvk::SamplerMip_Linear,
       .wrapU = lvk::SamplerWrap_Clamp,
@@ -3718,39 +4571,88 @@ VULKAN_APP_MAIN {
     lvk::Holder<lvk::ComputePipelineHandle> pipelineMultiScat =
         ctx->createComputePipeline({.smComp = smMultiScat, .debugName = "Pipeline: multiple scattering LUT"});
 
-    lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+    // 1. heightmaps
     const struct {
-      lvk::TextureHandle height, attrib;
+      lvk::TextureHandle height, attrib, eco;
       uint32_t size;
       float half;
       int32_t octaves;
     } maps[] = {
-        {texHeight, texAttrib, kHeightmapSize, kWorldHalf, 7},
-        {texHeightFar, texAttribFar, kFarHeightmapSize, kFarHalf, 4},
+        {texHeight, texAttrib, texEco, kHeightmapSize, kWorldHalf, 7},
+        {texHeightFar, texAttribFar, texEcoFar, kFarHeightmapSize, kFarHalf, 4},
     };
-    for (const auto& m : maps) {
-      const struct {
-        vec2 origin;
-        float texel;
-        uint32_t size;
-        uint32_t texOut;
-        int32_t octaves;
-      } genPC = {vec2(-m.half), 2.0f * m.half / m.size, m.size, m.height.index(), m.octaves};
-      buffer.cmdBindComputePipeline(pipelineGen);
-      buffer.cmdPushConstants(genPC);
-      buffer.cmdDispatch({(m.size + 15) / 16, (m.size + 15) / 16, 1}, {.storageImages = {m.height}});
+    {
+      lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+      for (const auto& m : maps) {
+        const struct {
+          vec2 origin;
+          float texel;
+          uint32_t size;
+          uint32_t texOut;
+          int32_t octaves;
+        } genPC = {vec2(-m.half), 2.0f * m.half / m.size, m.size, m.height.index(), m.octaves};
+        buffer.cmdBindComputePipeline(pipelineGen);
+        buffer.cmdPushConstants(genPC);
+        buffer.cmdDispatch({(m.size + 15) / 16, (m.size + 15) / 16, 1}, {.storageImages = {m.height}});
+      }
+      ctx->wait(ctx->submit(buffer));
+    }
+    heightfield.nearH.resize((size_t)kHeightmapSize * kHeightmapSize);
+    heightfield.farH.resize((size_t)kFarHeightmapSize * kFarHeightmapSize);
+    ctx->download(texHeight, {.dimensions = {kHeightmapSize, kHeightmapSize, 1}}, heightfield.nearH.data());
+    ctx->download(texHeightFar, {.dimensions = {kFarHeightmapSize, kFarHeightmapSize, 1}}, heightfield.farH.data());
+
+    // 2. hydrology on the CPU: where the water gathers (both maps in parallel)
+    constexpr uint32_t kWetnessSize = 1024;
+    std::vector<uint8_t> wetNear, wetFar;
+    {
+      std::thread farThread(
+          [&] { wetFar = computeWetness(heightfield.farH, kFarHeightmapSize, 2.0f * kFarHalf / kFarHeightmapSize, kWetnessSize); });
+      wetNear = computeWetness(heightfield.nearH, kHeightmapSize, 2.0f * kWorldHalf / kHeightmapSize, kWetnessSize);
+      farThread.join();
+    }
+    const double tWet = glfwGetTime();
+    lvk::Holder<lvk::TextureHandle> texWetness[2];
+    for (uint32_t i = 0; i != 2; i++) {
+      texWetness[i] = ctx->createTexture({
+          .type = lvk::TextureType_2D,
+          .format = lvk::Format_R_UN8,
+          .dimensions = {kWetnessSize, kWetnessSize},
+          .usage = lvk::TextureUsageBits_Sampled,
+          .data = i == 0 ? wetNear.data() : wetFar.data(),
+          .debugName = "Texture: wetness",
+      });
+    }
+
+    // 3. attributes and ecology, mipmaps and the static atmosphere LUTs
+    lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+    for (uint32_t i = 0; i != 2; i++) {
+      const auto& m = maps[i];
       const struct {
         vec2 origin;
         float texel;
         uint32_t size;
         uint32_t texHeight;
         uint32_t texOut;
-      } attribPC = {vec2(-m.half), 2.0f * m.half / m.size, m.size, m.height.index(), m.attrib.index()};
+        uint32_t texWetness;
+        uint32_t texEcoOut;
+        uint32_t samp;
+      } attribPC = {vec2(-m.half),
+                    2.0f * m.half / m.size,
+                    m.size,
+                    m.height.index(),
+                    m.attrib.index(),
+                    texWetness[i].index(),
+                    m.eco.index(),
+                    terrainSampler.index()};
+      lvk::TextureHandle sampledImages[] = {m.height, texWetness[i]};
+      lvk::TextureHandle storageImages[] = {m.attrib, m.eco};
       buffer.cmdBindComputePipeline(pipelineAttrib);
       buffer.cmdPushConstants(attribPC);
-      buffer.cmdDispatch({(m.size + 15) / 16, (m.size + 15) / 16, 1}, {.sampledImages = {m.height}, .storageImages = {m.attrib}});
+      buffer.cmdDispatch({(m.size + 15) / 16, (m.size + 15) / 16, 1}, {.sampledImages = sampledImages, .storageImages = storageImages});
       buffer.cmdGenerateMipmap(m.height);
       buffer.cmdGenerateMipmap(m.attrib);
+      buffer.cmdGenerateMipmap(m.eco);
     }
     // static atmosphere LUTs
     {
@@ -3771,11 +4673,10 @@ VULKAN_APP_MAIN {
                          {.sampledImages = {texTransmittance}, .storageImages = {texMultiScat}});
     }
     ctx->wait(ctx->submit(buffer));
+    attribNear.resize((size_t)kHeightmapSize * kHeightmapSize * 4);
+    ctx->download(texAttrib, {.dimensions = {kHeightmapSize, kHeightmapSize, 1}}, attribNear.data());
+    LLOGL("Terrain: heightmaps and wetness in %.0f ms\n", (tWet - t0) * 1000.0);
 
-    heightfield.nearH.resize((size_t)kHeightmapSize * kHeightmapSize);
-    heightfield.farH.resize((size_t)kFarHeightmapSize * kFarHeightmapSize);
-    ctx->download(texHeight, {.dimensions = {kHeightmapSize, kHeightmapSize, 1}}, heightfield.nearH.data());
-    ctx->download(texHeightFar, {.dimensions = {kFarHeightmapSize, kFarHeightmapSize, 1}}, heightfield.farH.data());
     const double t1 = glfwGetTime();
     quadtree.build(heightfield);
     const vec2 range = quadtree.minMax[kTerrainLevels - 1][0];
@@ -3794,6 +4695,15 @@ VULKAN_APP_MAIN {
   uint32_t levelOffset[kMaxStemLevels] = {};
   uint32_t levelCount[kMaxStemLevels] = {};
   uint32_t speciesCount[Species_Count] = {};
+  uint32_t fieldSegCount[kMaxStemLevels] = {};
+  uint32_t fieldLeafCount = 0;
+  uint32_t protoSegFirst[kNumForestProtos][kMaxStemLevels] = {};
+  uint32_t protoSegCount[kNumForestProtos][kMaxStemLevels] = {};
+  uint32_t protoLeafFirst[kNumForestProtos] = {};
+  uint32_t protoLeafCount[kNumForestProtos] = {};
+  uint32_t protoLeafBucket[kNumForestProtos][kLodBuckets] = {}; // leaves drawn per distance bucket (sorted by LOD order)
+  float protoLevelRadius[kMaxStemLevels] = {}; // thickest stem of every level over all prototypes
+  vec4 protoSphere[kNumForestProtos] = {};
   {
     std::mt19937 treeRng(123);
     std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
@@ -3852,6 +4762,80 @@ VULKAN_APP_MAIN {
       });
     }
 
+    for (uint32_t l = 0; l != kMaxStemLevels; l++)
+      fieldSegCount[l] = (uint32_t)segmentsByLevel[l].size();
+    fieldLeafCount = (uint32_t)treeLeaves.size();
+
+    // forest prototypes: forest-sized trees grown in their local space (base at the origin)
+    const SpeciesId protoSpecies[kNumForestProtos] = {Species_Spruce,
+                                                      Species_Spruce,
+                                                      Species_Spruce,
+                                                      Species_Birch,
+                                                      Species_Birch,
+                                                      Species_Maple,
+                                                      Species_Maple,
+                                                      Species_Oak,
+                                                      Species_Oak};
+    for (uint32_t p = 0; p != kNumForestProtos; p++) {
+      Species sp = species[protoSpecies[p]];
+      sp.scale *= 2.4f;
+      sp.scaleV *= 2.0f;
+      sp.leafScale *= 1.9f;
+
+      size_t segStart[kMaxStemLevels];
+      for (uint32_t l = 0; l != kMaxStemLevels; l++)
+        segStart[l] = segmentsByLevel[l].size();
+      const size_t leafStart = treeLeaves.size();
+
+      TreeBuilder builder(sp, (uint32_t)treeInfos.size(), treeRng, segmentsByLevel, treeLeaves);
+      const float height = builder.build(vec3(0.0f));
+      computeCanopyAO(segmentsByLevel, segStart, treeLeaves, leafStart);
+      treeInfos.push_back({
+          .base = vec4(0.0f, 0.0f, 0.0f, float(protoSpecies[p])),
+          .params = vec4((dist01(treeRng) - 0.5f) * 0.25f, sp.evergreen ? 1.0f : 0.0f, float(sp.lobes), sp.lobeDepth),
+          .extra = vec4(height, 0.0f, 0.0f, 0.0f),
+      });
+
+      // leaves in the order the leaf LOD thins them out (see codeLeafVS): a distance bucket draws a prefix
+      auto lodOrder = [](const TreeLeaf& l) { return glm::fract(l.rnd * 7.31f + 0.13f); };
+      std::sort(treeLeaves.begin() + leafStart, treeLeaves.end(), [&](const TreeLeaf& a, const TreeLeaf& b) {
+        return lodOrder(a) < lodOrder(b);
+      });
+      for (uint32_t b = 0; b != kLodBuckets; b++) {
+        // bucket b starts where the leaf LOD keeps 2^-b of the leaves (see the bucket edges)
+        const float maxKeep = 1.0f / float(1u << b);
+        protoLeafBucket[p][b] = uint32_t(
+            std::count_if(treeLeaves.begin() + leafStart, treeLeaves.end(), [&](const TreeLeaf& l) { return lodOrder(l) < maxKeep; }));
+      }
+
+      // bounding sphere of the stems and leaves
+      vec3 mn(FLT_MAX), mx(-FLT_MAX);
+      for (uint32_t l = 0; l != kMaxStemLevels; l++) {
+        for (size_t i = segStart[l]; i != segmentsByLevel[l].size(); i++) {
+          const TreeSegment& seg = segmentsByLevel[l][i];
+          mn = glm::min(mn, glm::min(seg.p0 - seg.r0, seg.p1 - seg.r1));
+          mx = glm::max(mx, glm::max(seg.p0 + seg.r0, seg.p1 + seg.r1));
+          protoLevelRadius[l] = std::max(protoLevelRadius[l], std::max(seg.r0, seg.r1));
+        }
+        protoSegFirst[p][l] = (uint32_t)segStart[l];
+        protoSegCount[p][l] = uint32_t(segmentsByLevel[l].size() - segStart[l]);
+      }
+      for (size_t i = leafStart; i != treeLeaves.size(); i++) {
+        mn = glm::min(mn, treeLeaves[i].pos - treeLeaves[i].size);
+        mx = glm::max(mx, treeLeaves[i].pos + treeLeaves[i].size);
+      }
+      const vec3 center = 0.5f * (mn + mx);
+      float radius = 0.0f;
+      for (uint32_t l = 0; l != kMaxStemLevels; l++)
+        for (size_t i = segStart[l]; i != segmentsByLevel[l].size(); i++)
+          radius = std::max(radius, glm::length(segmentsByLevel[l][i].p1 - center) + segmentsByLevel[l][i].r1);
+      for (size_t i = leafStart; i != treeLeaves.size(); i++)
+        radius = std::max(radius, glm::length(treeLeaves[i].pos - center) + treeLeaves[i].size * 1.2f);
+      protoSphere[p] = vec4(center, radius);
+      protoLeafFirst[p] = (uint32_t)leafStart;
+      protoLeafCount[p] = uint32_t(treeLeaves.size() - leafStart);
+    }
+
     // concatenate stem levels (one draw call per level) and remap the encoded segment references
     for (uint32_t l = 0; l != kMaxStemLevels; l++) {
       levelOffset[l] = (uint32_t)treeSegments.size();
@@ -3865,6 +4849,9 @@ VULKAN_APP_MAIN {
       s.parent = remap(s.parent);
     for (TreeLeaf& l : treeLeaves)
       l.segment = remap(l.segment);
+    for (uint32_t p = 0; p != kNumForestProtos; p++)
+      for (uint32_t l = 0; l != kMaxStemLevels; l++)
+        protoSegFirst[p][l] += levelOffset[l];
   }
   const uint32_t totalSegments = (uint32_t)treeSegments.size();
   const uint32_t totalLeaves = (uint32_t)treeLeaves.size();
@@ -3883,7 +4870,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::BufferHandle> bufSegmentAnims = ctx->createBuffer({
       .usage = lvk::BufferUsageBits_Storage,
       .storage = lvk::StorageType_Device,
-      .size = treeSegments.size() * sizeof(SegmentAnim),
+      .size = treeSegments.size() * sizeof(SegmentAnim) * (kAnimVariants + 1),
       .debugName = "Buffer: tree segment animation",
   });
 
@@ -3909,6 +4896,137 @@ VULKAN_APP_MAIN {
       .size = leafShapes.size() * sizeof(LeafShape),
       .data = leafShapes.data(),
       .debugName = "Buffer: leaf shapes",
+  });
+
+  // Forest: tree instances, draw ranges, per-frame counters and indirect draws, prototypes and their impostor atlases
+  std::vector<TreeInstance> initialInstances(kNumTreeInstances);
+  initialInstances[kIdentityInstance] = {
+      .posScale = vec4(0.0f, 0.0f, 0.0f, 1.0f), .rot = vec2(1.0f, 0.0f), .fade = 1.0f, .bits = 255u << 24};
+  initialInstances[kBakeInstance] = initialInstances[kIdentityInstance];
+  initialInstances[kBakeInstance].bits |= kAnimVariants << 8; // the zero animation slot
+  lvk::Holder<lvk::BufferHandle> bufTreeInstances = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = initialInstances.size() * sizeof(TreeInstance),
+      .data = initialInstances.data(),
+      .debugName = "Buffer: tree instances",
+  });
+  initialInstances = {};
+  std::vector<TreeDraw> treeDraws(kBakeDraws + kNumForestProtos * kTreeDrawLevels);
+  for (uint32_t level = 0; level != kTreeDrawLevels; level++) {
+    const bool leaves = level == kMaxStemLevels;
+    for (uint32_t p = 0; p != kNumForestProtos; p++) {
+      for (uint32_t list = 0; list != kTreeLists; list++) {
+        for (uint32_t b = 0; b != kLodBuckets; b++) {
+          const uint32_t slot = (list * kNumForestProtos + p) * kLodBuckets + b;
+          // the twigs are much thinner than a texel of the shadow map and than a pixel in the last distance bucket
+          const bool skip = level == kMaxStemLevels - 1 && (list == 1 || b == kLodBuckets - 1);
+          treeDraws[((list * kTreeDrawLevels + level) * kLodBuckets + b) * kNumForestProtos + p] = {
+              .first = leaves ? protoLeafFirst[p] : protoSegFirst[p][level],
+              .count = leaves ? protoLeafBucket[p][b] : (skip ? 0u : protoSegCount[p][level]),
+              .instFirst = slot * kMaxNearTrees,
+          };
+        }
+      }
+      treeDraws[kBakeDraws + p * kTreeDrawLevels + level] = {
+          .first = leaves ? protoLeafFirst[p] : protoSegFirst[p][level],
+          .count = leaves ? protoLeafCount[p] : protoSegCount[p][level],
+          .instFirst = kBakeInstance,
+      };
+    }
+    treeDraws[kFieldDraws + level] = {
+        .first = leaves ? 0u : levelOffset[level],
+        .count = leaves ? fieldLeafCount : fieldSegCount[level],
+        .instFirst = kIdentityInstance,
+    };
+  }
+  lvk::Holder<lvk::BufferHandle> bufTreeDraws = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = treeDraws.size() * sizeof(TreeDraw),
+      .data = treeDraws.data(),
+      .debugName = "Buffer: tree draws",
+  });
+  uint32_t forestStats[kForestCounters] = {}; // read back from a previous frame
+  lvk::Holder<lvk::BufferHandle> bufForestCounters = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_HostVisible,
+      .size = sizeof(forestStats),
+      .data = forestStats,
+      .debugName = "Buffer: forest counters",
+  });
+  lvk::Holder<lvk::BufferHandle> bufTreeIndirect = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage | lvk::BufferUsageBits_Indirect,
+      .storage = lvk::StorageType_Device,
+      .size = sizeof(uint32_t) * 4 * (kForestDraws + 2),
+      .debugName = "Buffer: forest indirect draws",
+  });
+  lvk::Holder<lvk::BufferHandle> bufBakePerFrame = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = kBakeViewStride * kImpostorFrames * kImpostorFrames,
+      .debugName = "Buffer: impostor bake views",
+  });
+  static_assert(kBakeViewStride * kImpostorFrames * kImpostorFrames <= 65536); // cmdUpdateBuffer()
+
+  // impostor atlases: albedo + coverage, normal + AO, depth + translucency (premultiplied by the coverage, so the mips
+  // average them correctly); baked row by row through 4x MSAA scratch targets
+  const lvk::Format kAtlasFormats[3] = {lvk::Format_RGBA_UN8, lvk::Format_RGBA_UN8, lvk::Format_RG_UN8};
+  lvk::Holder<lvk::TextureHandle> impostorAtlas[kNumForestProtos][3];
+  ForestProto forestProtos[kNumForestProtos] = {};
+  for (uint32_t p = 0; p != kNumForestProtos; p++) {
+    for (uint32_t i = 0; i != 3; i++)
+      impostorAtlas[p][i] = ctx->createTexture({
+          .type = lvk::TextureType_2D,
+          .format = kAtlasFormats[i],
+          .dimensions = {kImpostorAtlasSize, kImpostorAtlasSize},
+          .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
+          .numMipLevels = lvk::calcNumMipLevels(kImpostorAtlasSize, kImpostorAtlasSize),
+          .debugName = "Texture: impostor atlas",
+      });
+    forestProtos[p] = {
+        .sphere = protoSphere[p],
+        .tex = {impostorAtlas[p][0].index(), impostorAtlas[p][1].index(), impostorAtlas[p][2].index(), 0},
+    };
+  }
+  lvk::Holder<lvk::TextureHandle> bakeMSAA[3], bakeResolve[3];
+  for (uint32_t i = 0; i != 3; i++) {
+    bakeMSAA[i] = ctx->createTexture({
+        .type = lvk::TextureType_2D,
+        .format = kAtlasFormats[i],
+        .dimensions = {kImpostorAtlasSize, kImpostorFrameRes},
+        .numSamples = kMSAASamples,
+        .usage = lvk::TextureUsageBits_Attachment,
+        .debugName = "Texture: impostor bake (MSAA)",
+    });
+    bakeResolve[i] = ctx->createTexture({
+        .type = lvk::TextureType_2D,
+        .format = kAtlasFormats[i],
+        .dimensions = {kImpostorAtlasSize, kImpostorFrameRes},
+        .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
+        .debugName = "Texture: impostor bake (row)",
+    });
+  }
+  lvk::Holder<lvk::TextureHandle> bakeDepth = ctx->createTexture({
+      .type = lvk::TextureType_2D,
+      .format = lvk::Format_Z_F32,
+      .dimensions = {kImpostorAtlasSize, kImpostorFrameRes},
+      .numSamples = kMSAASamples,
+      .usage = lvk::TextureUsageBits_Attachment,
+      .debugName = "Texture: impostor bake depth (MSAA)",
+  });
+  lvk::Holder<lvk::BufferHandle> bufForestProtos = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = sizeof(forestProtos),
+      .data = forestProtos,
+      .debugName = "Buffer: forest prototypes",
+  });
+  lvk::Holder<lvk::SamplerHandle> impostorSampler = ctx->createSampler({
+      .mipMap = lvk::SamplerMip_Linear,
+      .wrapU = lvk::SamplerWrap_Clamp,
+      .wrapV = lvk::SamplerWrap_Clamp,
+      .debugName = "Sampler: impostor",
   });
 
   lvk::Holder<lvk::BufferHandle> bufPerFrame = ctx->createBuffer({
@@ -4012,7 +5130,20 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smLeafVert = createShader(codeLeafVS, lvk::Stage_Vert, "Shader Module: leaf (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafFrag = createShader(codeLeafFS, lvk::Stage_Frag, "Shader Module: leaf (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafShadowFrag =
-      createShader(codeLeafShadowFS, lvk::Stage_Frag, "Shader Module: leaf shadow (frag)");
+      createShaderVariant("#define SHADOW_MAP\n", codeLeafShadowFS, lvk::Stage_Frag, "Shader Module: leaf shadow (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smLeafDepthFrag =
+      createShader(codeLeafShadowFS, lvk::Stage_Frag, "Shader Module: leaf depth (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smStemBakeFrag =
+      createShaderVariant("#define IMPOSTOR_BAKE\n", codeStemFS, lvk::Stage_Frag, "Shader Module: stem impostor bake (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smLeafBakeFrag =
+      createShaderVariant("#define IMPOSTOR_BAKE\n", codeLeafFS, lvk::Stage_Frag, "Shader Module: leaf impostor bake (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smImpostorVert = createShader(codeImpostorVS, lvk::Stage_Vert, "Shader Module: impostor (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smImpostorFrag = createShader(codeImpostorFS, lvk::Stage_Frag, "Shader Module: impostor (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smImpostorShadowFrag =
+      createShaderVariant("#define SHADOW_PASS\n", codeImpostorFS, lvk::Stage_Frag, "Shader Module: impostor shadow (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smForestComp = createShader(codeForestCompute, lvk::Stage_Comp, "Shader Module: forest");
+  lvk::Holder<lvk::ShaderModuleHandle> smForestIndirectComp =
+      createShader(codeForestIndirectCompute, lvk::Stage_Comp, "Shader Module: forest indirect draws");
 
   // Pipelines
   lvk::Holder<lvk::ComputePipelineHandle> pipelineWind = ctx->createComputePipeline({
@@ -4159,10 +5290,59 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthLeaf = ctx->createRenderPipeline({
       .topology = lvk::Topology_TriangleStrip,
       .smVert = smLeafVert,
-      .smFrag = smLeafShadowFrag,
+      .smFrag = smLeafDepthFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: depth prepass leaf",
+  });
+
+  // Forest pipelines: impostor bake (MSAA, three targets), impostors, shadow impostors, scattering and indirect draws
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineBakeStem = ctx->createRenderPipeline({
+      .topology = lvk::Topology_Triangle,
+      .smVert = smStemVert,
+      .smFrag = smStemBakeFrag,
+      .color = {{.format = kAtlasFormats[0]}, {.format = kAtlasFormats[1]}, {.format = kAtlasFormats[2]}},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_Back,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: impostor bake stem",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineBakeLeaf = ctx->createRenderPipeline({
+      .topology = lvk::Topology_TriangleStrip,
+      .smVert = smLeafVert,
+      .smFrag = smLeafBakeFrag,
+      .color = {{.format = kAtlasFormats[0]}, {.format = kAtlasFormats[1]}, {.format = kAtlasFormats[2]}},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .alphaToCoverage = true,
+      .debugName = "Pipeline: impostor bake leaf",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineImpostor = ctx->createRenderPipeline({
+      .topology = lvk::Topology_TriangleStrip,
+      .smVert = smImpostorVert,
+      .smFrag = smImpostorFrag,
+      .color = {{.format = ctx->getSwapchainFormat()}},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: impostor",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowImpostor = ctx->createRenderPipeline({
+      .topology = lvk::Topology_TriangleStrip,
+      .smVert = smImpostorVert,
+      .smFrag = smImpostorShadowFrag,
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .debugName = "Pipeline: shadow impostor",
+  });
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineForest = ctx->createComputePipeline({
+      .smComp = smForestComp,
+      .debugName = "Pipeline: forest",
+  });
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineForestIndirect = ctx->createComputePipeline({
+      .smComp = smForestIndirectComp,
+      .debugName = "Pipeline: forest indirect draws",
   });
 
   // SSAO compute pipelines
@@ -4198,6 +5378,15 @@ VULKAN_APP_MAIN {
   float seasonSpeed = 0.1f; // seasons per second
   float leafLodDist = 22.0f;
   float terrainLodBase = 160.0f; // CDLOD range of the finest level (1 m vertex spacing)
+  // forest
+  bool forestEnabled = !noForest;
+  float forestDensity = 0.85f; // trees per cell of full canopy cover
+  float forestNearRange = 150.0f; // geometry trees end here
+  float forestFadeBand = 24.0f; // cross-fade between the geometry and the impostors
+  float forestFarRange = 4000.0f; // impostors end here
+  float impostorSeason[kNumForestProtos]; // season of the last bake
+  float bakeLeafKeep = 0.0f; // leaf LOD of the last bake
+  std::fill(impostorSeason, impostorSeason + kNumForestProtos, -100.0f);
   // grass
   bool grassEnabled = !noGrass;
   float grassDensity = 400.0f; // blades per square meter
@@ -4285,14 +5474,49 @@ VULKAN_APP_MAIN {
     // looking down at the meadows from a low flight
     presets.push_back(
         {"Overview", vec3(300.0f, groundHeight(300.0f, 600.0f) + 40.0f, 600.0f), vec3(100.0f, groundHeight(100.0f, 400.0f), 400.0f)});
+    // inside the forest nearest to the meadows: dense canopy all around, gentle ground, looking away from the valley
+    {
+      const float texel = 2.0f * kWorldHalf / kHeightmapSize;
+      auto attribAt = [&](float x, float z, int channel) {
+        const int ix = std::clamp(int((x + kWorldHalf) / texel), 0, (int)kHeightmapSize - 1);
+        const int iz = std::clamp(int((z + kWorldHalf) / texel), 0, (int)kHeightmapSize - 1);
+        return attribNear[((size_t)iz * kHeightmapSize + ix) * 4 + channel] / 255.0f;
+      };
+      vec2 best(0.0f, -500.0f);
+      float bestDist = FLT_MAX;
+      for (float z = -3000.0f; z <= 3000.0f; z += 32.0f)
+        for (float x = -3000.0f; x <= 3000.0f; x += 32.0f) {
+          const float d = sqrtf(x * x + z * z);
+          if (d >= bestDist || attribAt(x, z, 1) < 0.95f || attribAt(x, z, 3) * 4.0f > 0.3f)
+            continue;
+          bool dense = true;
+          for (int k = 0; k != 12 && dense; k++) {
+            const float a = float(k) * 0.5236f;
+            dense = attribAt(x + 100.0f * cosf(a), z + 100.0f * sinf(a), 1) > 0.9f;
+          }
+          if (dense) {
+            best = vec2(x, z);
+            bestDist = d;
+          }
+        }
+      const vec2 dir = glm::length(best) > 1.0f ? glm::normalize(best) : vec2(0.0f, -1.0f);
+      const vec2 target = best + dir * 50.0f;
+      presets.push_back({"Forest",
+                         vec3(best.x, groundHeight(best.x, best.y) + 1.7f, best.y),
+                         vec3(target.x, groundHeight(target.x, target.y) + 6.0f, target.y)});
+      // above the same forest: the geometry trees below blend into the impostors towards the mountains
+      const vec2 far = best + dir * 400.0f;
+      presets.push_back(
+          {"Canopy", vec3(best.x, groundHeight(best.x, best.y) + 32.0f, best.y), vec3(far.x, groundHeight(far.x, far.y) + 10.0f, far.y)});
+    }
   }
-  auto applyPreset = [&](int index) {
+  auto applyPreset = [&](int index, vec3 offset = vec3(0.0f)) {
     const CameraPreset& p = presets[std::clamp(index, 0, (int)presets.size() - 1)];
-    app.positioner_.lookAt(p.pos, p.target, vec3(0.0f, 1.0f, 0.0f));
-    app.cfg_.initialCameraPos = p.pos;
-    app.cfg_.initialCameraTarget = p.target;
+    app.positioner_.lookAt(p.pos + offset, p.target + offset, vec3(0.0f, 1.0f, 0.0f));
+    app.cfg_.initialCameraPos = p.pos + offset;
+    app.cfg_.initialCameraTarget = p.target + offset;
   };
-  applyPreset(initialPreset);
+  applyPreset(initialPreset, cameraOffset);
 
   // MSAA textures (recreated on resize)
   lvk::Holder<lvk::TextureHandle> msaaColor;
@@ -4303,54 +5527,185 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> ssaoBlurred;
   uint32_t msaaWidth = 0, msaaHeight = 0;
 
-  // Draws all stems (one instanced draw per stem level) and leaves with the given per-frame buffer
-  auto drawTrees = [&](lvk::ICommandBuffer& buffer,
-                       lvk::BufferHandle perFrameBuffer,
-                       lvk::RenderPipelineHandle stemPipeline,
-                       lvk::RenderPipelineHandle leafPipeline) {
-    buffer.cmdBindRenderPipeline(stemPipeline);
-    for (uint32_t l = 0; l != kMaxStemLevels; l++) {
-      if (!levelCount[l])
-        continue;
-      const struct {
-        uint64_t perFrame;
-        uint64_t segs;
-        uint64_t anims;
-        uint64_t trees;
-        uint32_t sides;
-        uint32_t rings;
-      } pc = {
-          .perFrame = ctx->gpuAddress(perFrameBuffer),
-          .segs = ctx->gpuAddress(bufTreeSegments),
-          .anims = ctx->gpuAddress(bufSegmentAnims),
-          .trees = ctx->gpuAddress(bufTreeInfos),
-          .sides = kStemTessellation[l][0],
-          .rings = kStemTessellation[l][1],
-      };
-      buffer.cmdPushConstants(pc);
-      buffer.cmdDraw(pc.sides * pc.rings * 6, levelCount[l], 0, levelOffset[l]);
-    }
-
-    buffer.cmdBindRenderPipeline(leafPipeline);
-    const struct {
-      uint64_t perFrame;
-      uint64_t segs;
-      uint64_t anims;
-      uint64_t trees;
-      uint64_t leaves;
-      uint64_t shapes;
-    } pc = {
-        .perFrame = ctx->gpuAddress(perFrameBuffer),
+  // mirror the push constants of codeStemVS and codeLeafVS
+  struct StemPushConstants {
+    uint64_t perFrame, segs, anims, trees;
+    uint32_t sides, rings;
+    uint64_t inst, draws;
+    uint32_t animStride;
+  };
+  struct LeafPushConstants {
+    uint64_t perFrame, segs, anims, trees, leaves, shapes, inst, draws;
+    uint32_t animStride;
+  };
+  auto pushStem = [&](lvk::ICommandBuffer& buffer, uint64_t perFrame, uint32_t level, uint32_t draw, bool far = false) {
+    const StemPushConstants pc = {
+        .perFrame = perFrame,
+        .segs = ctx->gpuAddress(bufTreeSegments),
+        .anims = ctx->gpuAddress(bufSegmentAnims),
+        .trees = ctx->gpuAddress(bufTreeInfos),
+        .sides = far ? kStemTessellationFar[level][0] : kStemTessellation[level][0],
+        .rings = far ? kStemTessellationFar[level][1] : kStemTessellation[level][1],
+        .inst = ctx->gpuAddress(bufTreeInstances),
+        .draws = ctx->gpuAddress(bufTreeDraws) + draw * sizeof(TreeDraw),
+        .animStride = totalSegments,
+    };
+    buffer.cmdPushConstants(pc);
+  };
+  auto pushLeaf = [&](lvk::ICommandBuffer& buffer, uint64_t perFrame, uint32_t draw) {
+    const LeafPushConstants pc = {
+        .perFrame = perFrame,
         .segs = ctx->gpuAddress(bufTreeSegments),
         .anims = ctx->gpuAddress(bufSegmentAnims),
         .trees = ctx->gpuAddress(bufTreeInfos),
         .leaves = ctx->gpuAddress(bufLeaves),
         .shapes = ctx->gpuAddress(bufLeafShapes),
+        .inst = ctx->gpuAddress(bufTreeInstances),
+        .draws = ctx->gpuAddress(bufTreeDraws) + draw * sizeof(TreeDraw),
+        .animStride = totalSegments,
     };
     buffer.cmdPushConstants(pc);
-    buffer.cmdDraw(kLeafVerts, totalLeaves);
+  };
+  auto stemVerts = [](uint32_t level, bool far = false) {
+    return far ? kStemTessellationFar[level][0] * kStemTessellationFar[level][1] * 6
+               : kStemTessellation[level][0] * kStemTessellation[level][1] * 6;
   };
 
+  // Draws the field trees and a list of geometry forest trees (0 = camera, 1 = shadow casters): per stem level and for the
+  // leaves, one draw for the field trees and one indirect multi-draw per prototype and distance bucket
+  auto drawTrees = [&](lvk::ICommandBuffer& buffer,
+                       lvk::BufferHandle perFrameBuffer,
+                       lvk::RenderPipelineHandle stemPipeline,
+                       lvk::RenderPipelineHandle leafPipeline,
+                       uint32_t list) {
+    const uint64_t perFrame = ctx->gpuAddress(perFrameBuffer);
+    const uint32_t kDrawsPerLevel = kNumForestProtos * kLodBuckets;
+    buffer.cmdBindRenderPipeline(stemPipeline);
+    for (uint32_t l = 0; l != kMaxStemLevels; l++) {
+      if (fieldSegCount[l]) {
+        pushStem(buffer, perFrame, l, kFieldDraws + l);
+        buffer.cmdDraw(stemVerts(l), fieldSegCount[l]);
+      }
+      if (forestEnabled) {
+        // the last distance bucket with a coarser tessellation
+        const uint32_t draw = (list * kTreeDrawLevels + l) * kDrawsPerLevel;
+        const uint32_t drawFar = draw + (kLodBuckets - 1) * kNumForestProtos;
+        pushStem(buffer, perFrame, l, draw);
+        buffer.cmdDrawIndirect(bufTreeIndirect, draw * sizeof(uint32_t) * 4, drawFar - draw, sizeof(uint32_t) * 4);
+        pushStem(buffer, perFrame, l, drawFar, true);
+        buffer.cmdDrawIndirect(bufTreeIndirect, drawFar * sizeof(uint32_t) * 4, kNumForestProtos, sizeof(uint32_t) * 4);
+      }
+    }
+    buffer.cmdBindRenderPipeline(leafPipeline);
+    if (fieldLeafCount) {
+      pushLeaf(buffer, perFrame, kFieldDraws + kMaxStemLevels);
+      buffer.cmdDraw(kLeafVerts, fieldLeafCount);
+    }
+    if (forestEnabled) {
+      const uint32_t draw = (list * kTreeDrawLevels + kMaxStemLevels) * kDrawsPerLevel;
+      pushLeaf(buffer, perFrame, draw);
+      buffer.cmdDrawIndirect(bufTreeIndirect, draw * sizeof(uint32_t) * 4, kDrawsPerLevel, sizeof(uint32_t) * 4);
+    }
+  };
+
+  auto drawImpostors =
+      [&](lvk::ICommandBuffer& buffer, lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, bool shadowPass) {
+        if (!forestEnabled)
+          return;
+        buffer.cmdBindRenderPipeline(pipeline);
+        const struct {
+          uint64_t perFrame;
+          uint64_t inst;
+          uint64_t protos;
+          uint32_t samp;
+          uint32_t shadowPass;
+        } pc = {
+            .perFrame = ctx->gpuAddress(perFrameBuffer),
+            .inst = ctx->gpuAddress(bufTreeInstances),
+            .protos = ctx->gpuAddress(bufForestProtos),
+            .samp = impostorSampler.index(),
+            .shadowPass = shadowPass ? 1u : 0u,
+        };
+        buffer.cmdPushConstants(pc);
+        buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + (shadowPass ? 1 : 0)) * sizeof(uint32_t) * 4, 1, sizeof(uint32_t) * 4);
+      };
+
+  // Bakes the impostor of a prototype: kImpostorFrames^2 orthographic views of the upper hemisphere in the rest pose,
+  // rendered with the material code of the stem and leaf shaders, one row of views at a time through 4x MSAA targets
+  // (resolved: premultiplied by the coverage); then the mip chains
+  auto bakeImpostor = [&](lvk::ICommandBuffer& buffer, const PerFrame& current, uint32_t p) {
+    const vec3 center = vec3(protoSphere[p]);
+    const float R = protoSphere[p].w;
+    std::vector<uint8_t> views(kBakeViewStride * kImpostorFrames * kImpostorFrames);
+    for (uint32_t j = 0; j != kImpostorFrames; j++) {
+      for (uint32_t i = 0; i != kImpostorFrames; i++) {
+        const vec3 d = hemiOctDecode(vec2(float(i), float(j)) / float(kImpostorFrames - 1));
+        vec3 right, up;
+        frameBasis(d, right, up);
+        mat4 proj(1.0f);
+        proj[0][0] = 1.0f / R;
+        proj[1][1] = 1.0f / R;
+        proj[2][2] = -1.0f / (2.0f * R); // the sphere spans the view depths R..3R -> [0..1]
+        proj[3][2] = -0.5f;
+        PerFrame& v = *reinterpret_cast<PerFrame*>(views.data() + (j * kImpostorFrames + i) * kBakeViewStride);
+        v = current;
+        v.proj = proj;
+        v.view = mat4(glm::transpose(mat3(right, up, d)));
+        v.light = mat4(1.0f);
+        v.cameraPos = vec4(center + d * (2.0f * R), float(kImpostorFrameRes));
+        v.leafLodDist = -bakeLeafKeep;
+      }
+    }
+    buffer.cmdUpdateBuffer(bufBakePerFrame, 0, views.size(), views.data());
+    for (uint32_t i = 0; i != 3; i++)
+      buffer.cmdClearColorImage(impostorAtlas[p][i], {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}});
+    lvk::TextureHandle sampled[] = {windTexture};
+    lvk::BufferHandle buffers[] = {bufSegmentAnims, bufBakePerFrame};
+    for (uint32_t row = 0; row != kImpostorFrames; row++) {
+      lvk::RenderPass renderPass = {.depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearDepth = 1.0f}};
+      lvk::Framebuffer framebuffer = {.depthStencil = {bakeDepth}};
+      for (uint32_t i = 0; i != 3; i++) {
+        renderPass.color[i] = {
+            .loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearColor = {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}}};
+        framebuffer.color[i] = {.texture = bakeMSAA[i], .resolveTexture = bakeResolve[i]};
+      }
+      buffer.cmdBeginRendering(renderPass, framebuffer, {.sampledImages = sampled, .buffers = buffers});
+      buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
+      for (uint32_t pass = 0; pass != 2; pass++) {
+        buffer.cmdBindRenderPipeline(pass == 0 ? pipelineBakeStem : pipelineBakeLeaf);
+        for (uint32_t col = 0; col != kImpostorFrames; col++) {
+          const uint32_t x = col * kImpostorFrameRes;
+          buffer.cmdBindViewport({float(x), 0.0f, float(kImpostorFrameRes), float(kImpostorFrameRes), 0.0f, 1.0f});
+          buffer.cmdBindScissorRect({x, 0, kImpostorFrameRes, kImpostorFrameRes});
+          const uint64_t perFrame = ctx->gpuAddress(bufBakePerFrame) + (row * kImpostorFrames + col) * kBakeViewStride;
+          if (pass == 0) {
+            for (uint32_t l = 0; l != kMaxStemLevels; l++) {
+              if (!protoSegCount[p][l])
+                continue;
+              pushStem(buffer, perFrame, l, kBakeDraws + p * kTreeDrawLevels + l);
+              buffer.cmdDraw(stemVerts(l), protoSegCount[p][l]);
+            }
+          } else if (protoLeafCount[p]) {
+            pushLeaf(buffer, perFrame, kBakeDraws + p * kTreeDrawLevels + kMaxStemLevels);
+            buffer.cmdDraw(kLeafVerts, protoLeafCount[p]);
+          }
+        }
+      }
+      buffer.cmdEndRendering();
+      for (uint32_t i = 0; i != 3; i++)
+        buffer.cmdCopyImage(
+            bakeResolve[i], impostorAtlas[p][i], {kImpostorAtlasSize, kImpostorFrameRes, 1}, {}, {0, int32_t(row * kImpostorFrameRes), 0});
+    }
+    for (uint32_t i = 0; i != 3; i++)
+      buffer.cmdGenerateMipmap(impostorAtlas[p][i]);
+  };
+  std::vector<lvk::TextureHandle> impostorTextures;
+  for (uint32_t p = 0; p != kNumForestProtos; p++)
+    for (uint32_t i = 0; i != 3; i++)
+      impostorTextures.push_back(impostorAtlas[p][i]);
+  bool animRestCleared = false;
+
+  float simulatedTime = 0.0f;
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
     LVK_PROFILER_FUNCTION();
 
@@ -4406,7 +5761,9 @@ VULKAN_APP_MAIN {
     }
 
     const float fov = float(45.0f * (M_PI / 180.0f));
-    const float currentTime = (float)glfwGetTime();
+    // screenshots run with a fixed time step: the same frame number shows the same wind, whatever the frame rate
+    simulatedTime += deltaSeconds;
+    const float currentTime = app.cfg_.screenshotFrameNumber ? simulatedTime : (float)glfwGetTime();
 
     if (animateSeasons)
       season = fmodf(season + deltaSeconds * seasonSpeed, 4.0f);
@@ -4494,6 +5851,8 @@ VULKAN_APP_MAIN {
         .texAttrib = texAttrib.index(),
         .texHeightFar = texHeightFar.index(),
         .texAttribFar = texAttribFar.index(),
+        .texEco = texEco.index(),
+        .texEcoFar = texEcoFar.index(),
         .sampTerrain = terrainSampler.index(),
         .terrainLodBase = terrainLodBase,
         .snowLine = glm::mix(2350.0f, 900.0f, snow),
@@ -4600,7 +5959,12 @@ VULKAN_APP_MAIN {
     }
     markPass("Wind");
 
-    // 2. Compute pass: hierarchical tree animation (pass 0: per-segment bends, pass 1: accumulate the ancestors)
+    // 2. Compute pass: hierarchical tree animation (pass 0: per-segment bends, pass 1: accumulate the ancestors), for all
+    // animation variants; the slot after them stays zero (the rest pose)
+    if (!animRestCleared) {
+      buffer.cmdFillBuffer(bufSegmentAnims, sizeof(SegmentAnim) * totalSegments * kAnimVariants, sizeof(SegmentAnim) * totalSegments, 0);
+      animRestCleared = true;
+    }
     {
       buffer.cmdBindComputePipeline(pipelineTreeAnim);
       for (uint32_t pass = 0; pass != 2; pass++) {
@@ -4611,6 +5975,7 @@ VULKAN_APP_MAIN {
           uint32_t numSegments;
           uint32_t pass;
           float treeWind;
+          uint32_t numVariants;
         } pc = {
             .perFrame = ctx->gpuAddress(bufPerFrame),
             .segs = ctx->gpuAddress(bufTreeSegments),
@@ -4618,13 +5983,110 @@ VULKAN_APP_MAIN {
             .numSegments = totalSegments,
             .pass = pass,
             .treeWind = treeWind,
+            .numVariants = kAnimVariants,
         };
         buffer.cmdPushConstants(pc);
-        buffer.cmdDispatch({(totalSegments + 63) / 64, 1, 1},
+        buffer.cmdDispatch({(totalSegments * kAnimVariants + 63) / 64, 1, 1},
                            {.sampledImages = {lvk::TextureHandle(windTexture)}, .buffers = {lvk::BufferHandle(bufSegmentAnims)}});
       }
     }
     markPass("Tree animation");
+
+    // 2b. Forest: the impostors follow the seasons (all prototypes at start-up, then the most outdated one per frame);
+    // the trees are scattered over the canopy cover and sorted into geometry trees, impostors and shadow casters
+    if (forestEnabled) {
+      auto seasonDistance = [](float a, float b) {
+        const float d = fabsf(a - b);
+        return std::min(d, 4.0f - d);
+      };
+      // the impostors show the trees as the geometry draws them at the cross-fade
+      const float crossFade = std::max(forestNearRange - 0.5f * forestFadeBand, 1.0f);
+      const float keep = std::max(std::min(leafLodDist / crossFade, 1.0f) * std::min(leafLodDist / crossFade, 1.0f), 0.12f);
+      if (fabsf(keep - bakeLeafKeep) > 1e-3f) {
+        bakeLeafKeep = keep;
+        for (float& s : impostorSeason)
+          s = -100.0f;
+      }
+      uint32_t stale = 0;
+      for (uint32_t p = 0; p != kNumForestProtos; p++) {
+        if (impostorSeason[p] < -50.0f) {
+          bakeImpostor(buffer, perFrame, p);
+          impostorSeason[p] = season;
+        }
+        if (seasonDistance(season, impostorSeason[p]) > seasonDistance(season, impostorSeason[stale]))
+          stale = p;
+      }
+      if (seasonDistance(season, impostorSeason[stale]) > 0.02f) {
+        bakeImpostor(buffer, perFrame, stale);
+        impostorSeason[stale] = season;
+      }
+
+      // statistics from a previous frame
+      memcpy(forestStats, ctx->getMappedPtr(bufForestCounters), sizeof(forestStats));
+      {
+        bool overflow = forestStats[kNearSlots] > kMaxImpostors || forestStats[kNearSlots + 1] > kMaxShadowImpostors;
+        for (uint32_t i = 0; i != kNearSlots; i++)
+          overflow |= forestStats[i] > kMaxNearTrees;
+        static bool warned = false;
+        if (overflow && !warned)
+          LLOGW("Forest: a tree list is full, trees are dropped\n");
+        warned |= overflow;
+      }
+      buffer.cmdFillBuffer(bufForestCounters, 0, sizeof(forestStats), 0);
+      const uint32_t gridSize = 2 * uint32_t(ceilf(forestFarRange / kForestCell)) + 1;
+      const float L = leafLodDist;
+      const struct {
+        uint64_t perFrame, inst, counters, protos;
+        glm::ivec2 cellOrigin;
+        uint32_t gridSize;
+        float density;
+        vec4 bucketEdges;
+        float nearRange, fadeBand, farRange, shadowSwitch;
+      } forestPC = {
+          .perFrame = ctx->gpuAddress(bufPerFrame),
+          .inst = ctx->gpuAddress(bufTreeInstances),
+          .counters = ctx->gpuAddress(bufForestCounters),
+          .protos = ctx->gpuAddress(bufForestProtos),
+          .cellOrigin = glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kForestCell)) - glm::ivec2(gridSize / 2),
+          .gridSize = gridSize,
+          .density = forestDensity,
+          .bucketEdges = vec4(L * 1.41421356f, 2.0f * L, 2.82842712f * L, 0.0f), // where the leaf LOD keeps 1/2, 1/4, 1/8
+          .nearRange = forestNearRange,
+          .fadeBand = forestFadeBand,
+          .farRange = forestFarRange,
+          .shadowSwitch = std::min(forestNearRange, shadowDistance) - 0.5f * forestFadeBand,
+      };
+      buffer.cmdBindComputePipeline(pipelineForest);
+      buffer.cmdPushConstants(forestPC);
+      // the instances and draws of the previous frame may still be read by its draws
+      lvk::BufferHandle forestBuffers[] = {bufForestCounters, bufTreeInstances, bufPerFrame};
+      buffer.cmdDispatch({(gridSize + 15) / 16, (gridSize + 15) / 16, 1},
+                         {.sampledImages = terrainTextures,
+                          .buffers = forestBuffers,
+                          .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer |
+                                              lvk::PipelineStageBits_Vertex | lvk::PipelineStageBits_DrawIndirect});
+      const struct {
+        uint64_t counters, draws, cmds;
+        uint32_t pad[2];
+        glm::uvec4 vertsPerLevel;
+        glm::uvec4 vertsPerLevelFar;
+        uint32_t vertsPerLeaf;
+      } indirectPC = {
+          .counters = ctx->gpuAddress(bufForestCounters),
+          .draws = ctx->gpuAddress(bufTreeDraws),
+          .cmds = ctx->gpuAddress(bufTreeIndirect),
+          .vertsPerLevel = glm::uvec4(stemVerts(0), stemVerts(1), stemVerts(2), stemVerts(3)),
+          .vertsPerLevelFar = glm::uvec4(stemVerts(0, true), stemVerts(1, true), stemVerts(2, true), stemVerts(3, true)),
+          .vertsPerLeaf = kLeafVerts,
+      };
+      buffer.cmdBindComputePipeline(pipelineForestIndirect);
+      buffer.cmdPushConstants(indirectPC);
+      lvk::BufferHandle indirectBuffers[] = {bufForestCounters, bufTreeIndirect};
+      buffer.cmdDispatch(
+          {(kForestDraws + 2 + 63) / 64, 1, 1},
+          {.buffers = indirectBuffers, .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_DrawIndirect});
+    }
+    markPass("Forest");
 
     // 3. Atmosphere: sky-view and aerial perspective LUTs (Hillaire 2020)
     {
@@ -4665,17 +6127,21 @@ VULKAN_APP_MAIN {
       lvk::Framebuffer shadowFramebuffer = {
           .depthStencil = {shadowMap},
       };
+      std::vector<lvk::TextureHandle> shadowSampled(std::begin(terrainTextures), std::end(terrainTextures));
+      shadowSampled.insert(shadowSampled.end(), impostorTextures.begin(), impostorTextures.end());
+      lvk::BufferHandle treeBuffers[] = {bufSegmentAnims, bufTreeInstances, bufTreeIndirect};
       buffer.cmdBeginRendering(
           lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
           shadowFramebuffer,
-          {.sampledImages = terrainTextures, .buffers = {lvk::BufferHandle(bufSegmentAnims)}});
+          {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
       {
         buffer.cmdBindViewport({0.0f, 0.0f, (float)kShadowMapSize, (float)kShadowMapSize, 0.0f, +1.0f});
         buffer.cmdBindScissorRect({0, 0, kShadowMapSize, kShadowMapSize});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTerrain(pipelineShadowTerrain, bufPerFrameShadow, bufTerrainNodesShadow, (uint32_t)terrainNodesShadow.size());
         drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, std::min(grassRange, grassShadowRange));
-        drawTrees(buffer, bufPerFrameShadow, pipelineShadowStem, pipelineShadowLeaf);
+        drawTrees(buffer, bufPerFrameShadow, pipelineShadowStem, pipelineShadowLeaf, 1);
+        drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadow, true);
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ shadowMap }, {});
@@ -4697,7 +6163,7 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
         drawTerrain(pipelineDepthTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
         drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange);
-        drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf);
+        drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf, 0);
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ ssaoDepthPrepass }, {});
@@ -4776,12 +6242,14 @@ VULKAN_APP_MAIN {
           texSkyView,
           texAerial,
       };
+      std::vector<lvk::TextureHandle> mainSampled(std::begin(sampled), std::end(sampled));
+      mainSampled.insert(mainSampled.end(), impostorTextures.begin(), impostorTextures.end());
       buffer.cmdBeginRendering(
           lvk::RenderPass{
               .color = {{.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}},
               .depth = {.loadOp = lvk::LoadOp_Clear, .clearDepth = 0.0f}},
           framebuffer,
-          {.sampledImages = sampled});
+          {.sampledImages = {mainSampled.data(), mainSampled.size()}});
       {
         buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
         buffer.cmdBindScissorRect({0, 0, width, height});
@@ -4791,8 +6259,10 @@ VULKAN_APP_MAIN {
         markPass("Terrain");
         drawGrass(pipelineGrass, bufPerFrame, 0, grassRange);
         markPass("Grass");
-        drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf);
+        drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf, 0);
         markPass("Trees");
+        drawImpostors(buffer, pipelineImpostor, bufPerFrame, false);
+        markPass("Impostors");
 
         // sky: a fullscreen triangle at depth 0, visible only where nothing else was drawn
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_GreaterEqual, .isDepthWriteEnabled = false});
@@ -4883,6 +6353,23 @@ VULKAN_APP_MAIN {
                     speciesCount[Species_Apple]);
         ImGui::Text("%u stem segments, %u leaves", totalSegments, totalLeaves);
         ImGui::Separator();
+        ImGui::Text("Forest");
+        ImGui::Checkbox("Forest", &forestEnabled);
+        ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
+        ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 400.0f, "%.0f m");
+        ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
+        ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
+        {
+          uint32_t near[kTreeLists] = {};
+          for (uint32_t i = 0; i != kNearSlots; i++)
+            near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
+          ImGui::Text("Geometry trees %u (shadow %u), impostors %u (shadow %u)",
+                      near[0],
+                      near[1],
+                      forestStats[kNearSlots],
+                      forestStats[kNearSlots + 1]);
+        }
+        ImGui::Separator();
         ImGui::Text("Sun / Shadow");
         ImGui::SliderFloat("Sun Elevation", &sunElevation, -5.0f, 89.0f, "%.0f deg");
         ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
@@ -4928,14 +6415,23 @@ VULKAN_APP_MAIN {
           line += buf;
           total += profiler.ms[i];
         }
-        LLOGL("GPU ms: %stotal %.2f; terrain patches %u (shadow %u); grass blades %.2fM (depth %.2fM, shadow %.2fM)\n",
-              line.c_str(),
-              total,
-              (uint32_t)terrainNodes.size(),
-              (uint32_t)terrainNodesShadow.size(),
-              grassBlades[0] * 1e-6f,
-              grassBlades[1] * 1e-6f,
-              grassBlades[2] * 1e-6f);
+        uint32_t near[kTreeLists] = {};
+        for (uint32_t i = 0; i != kNearSlots; i++)
+          near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
+        LLOGL(
+            "GPU ms: %stotal %.2f; terrain patches %u (shadow %u); grass blades %.2fM (depth %.2fM, shadow %.2fM); "
+            "forest: geometry %u (shadow %u), impostors %u (shadow %u)\n",
+            line.c_str(),
+            total,
+            (uint32_t)terrainNodes.size(),
+            (uint32_t)terrainNodesShadow.size(),
+            grassBlades[0] * 1e-6f,
+            grassBlades[1] * 1e-6f,
+            grassBlades[2] * 1e-6f,
+            near[0],
+            near[1],
+            forestStats[kNearSlots],
+            forestStats[kNearSlots + 1]);
       }
     }
 
