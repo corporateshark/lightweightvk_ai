@@ -6349,8 +6349,8 @@ VULKAN_APP_MAIN {
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
-  float sunElevation = 30.0f; // degrees from horizontal
-  float sunAzimuth = 53.0f; // degrees around Y axis
+  float sunElevation = 15.0f; // degrees from horizontal
+  float sunAzimuth = 125.0f; // degrees around Y axis
   float exposure = 6.0f;
   bool autoExposure = true;
   float exposureCompensation = 0.0f; // EV
@@ -7583,7 +7583,7 @@ VULKAN_APP_MAIN {
   };
   std::vector<CameraPreset> presets;
   {
-    presets.push_back({"Meadow", vec3(0.0f, groundHeight(0.0f, 11.0f) + 2.2f, 11.0f), vec3(0.0f, groundHeight(0.0f, 0.0f) + 2.0f, 0.0f)});
+    presets.push_back({"Meadow", vec3(0.0f, groundHeight(0.0f, 11.0f) + 5.9f, 11.0f), vec3(0.0f, groundHeight(0.0f, 0.0f) + 5.7f, 0.0f)});
     const float h0 = groundHeight(0.0f, 300.0f);
     presets.push_back({"Valley", vec3(0.0f, h0 + 60.0f, 300.0f), vec3(0.0f, h0 + 150.0f, -3000.0f)});
     // the highest summit within 7 km, looking back at the central valley
