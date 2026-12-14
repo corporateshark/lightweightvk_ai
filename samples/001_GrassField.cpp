@@ -126,7 +126,8 @@ constexpr uint32_t kStemTessellation[kMaxStemLevels][2] = {{16, 4}, {10, 3}, {6,
 constexpr uint32_t kStemTessellationFar[kMaxStemLevels][2] = {{8, 2}, {5, 2}, {3, 1}, {3, 1}}; // last distance bucket
 
 // forest: prototype trees instanced over the canopy cover; full geometry up close, impostors further away
-constexpr uint32_t kNumForestProtos = 11; // 3 spruces, 2 birches, 2 maples, 2 oaks; an open-grown oak and maple
+constexpr uint32_t kNumForestProtos = 15; // 3 spruces, 2 birches, 2 maples, 2 oaks; 6 open-grown giants
+constexpr uint32_t kNumGiants = 6;
 constexpr uint32_t kAnimVariants = 4; // wind animations of every tree with different phases: neighbours do not sway in sync
 constexpr uint32_t kLodBuckets = 4; // distance buckets of the geometry trees: fewer leaves and stem levels further away
 constexpr uint32_t kTreeLists = 2; // geometry trees seen by the camera, geometry trees casting shadows
@@ -4885,7 +4886,7 @@ void main() {
   float wet = eco.r;
   uint proto;
   if (solitary && r2.y >= 0.1 * eco.g) {
-    proto = fract(r2.x * 7.31) < 0.65 ? kNumForestProtos - 2u : kNumForestProtos - 1u; // an open-grown oak or maple
+    proto = kNumForestProtos - kNumGiants + min(uint(fract(r2.x * 7.31) * float(kNumGiants)), kNumGiants - 1u); // a giant
   } else if (r2.y < eco.g * (young ? 0.6 : (solitary ? 1.0 : (bush ? 0.15 + 0.6 * smoothstep(1300.0, 1800.0, h) : 1.0)))) {
     proto = min(uint(r2.x * 3.0), 2u); // spruces
   } else {
@@ -5099,7 +5100,8 @@ static std::string makeForestConstants() {
   char buf[1024];
   snprintf(buf,
            sizeof(buf),
-           "const uint kNumForestProtos = %uu;\nconst uint kAnimVariants = %uu;\nconst uint kLodBuckets = %uu;\n"
+           "const uint kNumForestProtos = %uu;\nconst uint kNumGiants = %uu;\n"
+           "const uint kAnimVariants = %uu;\nconst uint kLodBuckets = %uu;\n"
            "const uint kTreeLists = %uu;\nconst uint kTreeDrawLevels = %uu;\nconst uint kMaxStemLevels = %uu;\n"
            "const uint kMaxNearTrees = %uu;\nconst uint kNearSlots = %uu;\nconst uint kImpostorBase = %uu;\n"
            "const uint kMaxImpostors = %uu;\nconst uint kShadowImpostorBase = %uu;\nconst uint kMaxShadowImpostors = %uu;\n"
@@ -5107,6 +5109,7 @@ static std::string makeForestConstants() {
            "const uint kForestDraws = %uu;\nconst float kForestCell = %.1f;\nconst uint kImpostorFrames = %uu;\n"
            "const uint kImpostorFrameRes = %uu;\n",
            kNumForestProtos,
+           kNumGiants,
            kAnimVariants,
            kLodBuckets,
            kTreeLists,
@@ -5649,6 +5652,15 @@ struct Species {
   bool evergreen;
   float blossoms, fruits; // probabilities per leaf / per blossom
   StemLevelParams lv[kMaxStemLevels];
+  // the character of an individual (the open-grown giants): what its history did to it. The prevailing wind and the
+  // light come from -x
+  float lean = 0.0f; // degrees: the trunk leans downwind (+x)
+  float windward = 0.0f; // radians over a stem: the limbs bend downwind
+  float sided = 0.0f; // 0..1: the share of the limbs the windward side lost (a crown pushed to one side)
+  float deadLimbs = 0.0f; // the share of the upper limbs that died back: bare in every season (a stag-headed oak)
+  float brokenLimbs = 0.0f; // the share of the limbs broken off: stubs
+  float forkHeight = 0.0f; // > 0: where the trunk forks (fraction of its height), instead of at the crown base
+  float forkAngle = 0.0f; // > 0: degrees between the leaders of the fork
 };
 
 enum SpeciesId { Species_Oak, Species_Maple, Species_Birch, Species_Spruce, Species_Apple, Species_Count };
@@ -5941,7 +5953,8 @@ class TreeBuilder {
 
   float build(const vec3& base) {
     const float height = std::max(sp_.scale + rndS() * sp_.scaleV, 1.0f);
-    const vec3 dir = glm::normalize(vec3(rndS() * 0.04f, 1.0f, rndS() * 0.04f));
+    const float lean = glm::radians(sp_.lean);
+    const vec3 dir = glm::normalize(vec3(rndS() * 0.04f + sinf(lean), cosf(lean), rndS() * 0.04f));
     growStem({
         .level = 0,
         .pos = base,
@@ -5967,6 +5980,7 @@ class TreeBuilder {
     float density = 1.0f; // children density (reduced for clones)
     vec3 cloneTarget = vec3(0.0f);
     float cloneCorrection = 0.0f; // radians per sub-segment that bend a clone back
+    bool dead = false; // a dead limb: no leaves
   };
 
   float rnd01() { return dist01_(rng_); }
@@ -6001,7 +6015,7 @@ class TreeBuilder {
     const StemLevelParams& L = sp_.lv[st.level];
     const int res = L.curveRes;
     const float segLen = st.length / float(res);
-    const int baseSplitSub = std::max(1, (int)lroundf(sp_.baseSize * res));
+    const int baseSplitSub = std::max(1, (int)lroundf((sp_.forkHeight > 0.0f ? sp_.forkHeight : sp_.baseSize) * res));
 
     // 1. trajectory: bend each sub-segment (curve, curve back, random), upward attraction, clone correction
     std::vector<vec3> nodes = {st.pos};
@@ -6024,6 +6038,8 @@ class TreeBuilder {
       }
       if (st.cloneCorrection > 0.0f)
         dir = rotateTowards(dir, st.cloneTarget, st.cloneCorrection);
+      if (st.level >= 1 && sp_.windward > 0.0f)
+        dir = rotateTowards(dir, glm::normalize(vec3(1.0f, 0.2f, 0.0f)), sp_.windward / res);
       right = orthonormalize(right, dir);
       nodes.push_back(nodes.back() + dir * segLen);
       dirs.push_back(dir);
@@ -6119,6 +6135,8 @@ class TreeBuilder {
         const float rHere = radiusAt(st, z);
 
         if (lastLevel) {
+          if (st.dead)
+            continue;
           const float angle = nextRotation(sp_.leafRotate, 15.0f, rotAcc, counter);
           const vec3 radial = rotateAround(frame, pd, angle);
           const float down = glm::radians(sp_.leafDownAngle + rndS() * 10.0f);
@@ -6144,6 +6162,20 @@ class TreeBuilder {
 
         const float angle = nextRotation(C.rotate, C.rotateV, rotAcc, counter);
         const vec3 radial = rotateAround(frame, pd, angle);
+        bool dead = st.dead, broken = false;
+        if (st.level == 0) {
+          // the history of a limb: lost on the windward side, broken off, or died back high in the crown
+          const vec2 h(radial.x, radial.z);
+          const float downwind = glm::length(h) > 1e-4f ? h.x / glm::length(h) : 0.0f;
+          if (rnd01() < sp_.sided * 0.5f * (1.0f - downwind))
+            continue;
+          broken = rnd01() < sp_.brokenLimbs;
+          dead = rnd01() < sp_.deadLimbs * glm::smoothstep(0.35f, 0.8f, z);
+          if (broken)
+            childLength *= 0.2f + 0.2f * rnd01();
+          else if (dead)
+            childLength *= 1.15f; // the dead tops stand above the living crown
+        }
         // Weber-Penn: a negative variation makes the down angle depend on the position along the trunk
         const float downDeg = (st.level == 0 && C.downAngleV < 0.0f)
                                   ? C.downAngle + C.downAngleV * (1.0f - 2.0f * shapeRatio(0, ratioPos))
@@ -6162,13 +6194,15 @@ class TreeBuilder {
             .parent = segIds[k],
             .attachT = t,
             .lengthNorm = glm::clamp(childLength / maxLength, 0.0f, 1.2f),
+            .density = broken ? 0.0f : (dead ? 0.35f : 1.0f),
+            .dead = dead,
         });
       }
     }
 
     if (numClones == 0) {
       // terminal leaf at the tip of the twig
-      if (lastLevel)
+      if (lastLevel && !st.dead)
         addLeaf(nodes.back(), dirs.back(), frames.back(), segIds.back(), 1.0f);
       return;
     }
@@ -6176,7 +6210,8 @@ class TreeBuilder {
     // 5. clones: split the stem, rotate the clones apart and bend them back over the remaining sub-segments
     const int nextSub = st.firstSub + numSubs;
     const int remaining = res - nextSub;
-    const float splitAngle = glm::radians(st.level == 0 ? 25.0f + rndS() * 5.0f : L.splitAngle + rndS() * 8.0f);
+    const float splitAngle = glm::radians(st.level == 0 ? (sp_.forkAngle > 0.0f ? 0.5f * sp_.forkAngle : 25.0f) + rndS() * 5.0f
+                                                         : L.splitAngle + rndS() * 8.0f);
     const float spin = rnd01() * 6.2831853f;
     const int numStems = numClones + 1;
     const vec3 endDir = dirs.back();
@@ -6796,18 +6831,24 @@ VULKAN_APP_MAIN {
                                                       Species_Maple,
                                                       Species_Oak,
                                                       Species_Oak,
+                                                      // the giants (see below)
                                                       Species_Oak,
+                                                      Species_Oak,
+                                                      Species_Oak,
+                                                      Species_Oak,
+                                                      Species_Maple,
                                                       Species_Maple};
     for (uint32_t p = 0; p != kNumForestProtos; p++) {
       Species sp = species[protoSpecies[p]];
       sp.scale *= 2.4f;
       sp.scaleV *= 2.0f;
       sp.leafScale *= 1.9f;
-      if (p >= kNumForestProtos - 2) {
+      if (p >= kNumForestProtos - kNumGiants) {
         // the giants of the meadows: grown in the open, with no neighbors to compete with for the light, a tree spends
         // its growth on width instead of height; a short, thick bole forking low into heavy limbs that spread almost
         // horizontally, a broad dome of a crown reaching down to the grass. Twice the forest trees' height: the crown holds
-        // several times their foliage (more twigs, more and slightly larger leaves) to stay as dense
+        // several times their foliage (more twigs, many more, smaller leaves: a dense leaf mass) to stay as dense. Each one has its
+        // own history (in the manner of growth simulators such as TreeGen Studio: the site and the years shape the tree)
         sp.scale *= 1.9f;
         sp.scaleV = 0.0f;
         sp.baseSize = 0.2f;
@@ -6815,15 +6856,64 @@ VULKAN_APP_MAIN {
         sp.ratio *= 1.7f;
         sp.flare = 1.2f;
         sp.baseSplits = 3;
-        sp.attractionUp = 0.15f;
-        sp.lv[1].length = 0.8f;
-        sp.lv[1].downAngle = 72.0f;
-        sp.lv[1].curve = -15.0f; // the limbs sweep out, then up
-        sp.lv[1].branches = sp.lv[1].branches * 8 / 5;
-        sp.lv[2].branches += 3;
-        sp.lv[3].branches += 3;
-        sp.leavesPerStem *= 2;
-        sp.leafScale *= 1.3f;
+        sp.attractionUp = 0.5f; // the twigs turn up: the outer surface of leaves
+        sp.lv[1].length = 0.62f;
+        sp.lv[1].downAngle = 62.0f;
+        sp.lv[1].downAngleV = 18.0f;
+        sp.lv[1].curve = -10.0f; // the limbs sweep out, then up
+        sp.lv[1].curveBack = 30.0f;
+        sp.lv[1].branches *= 2;
+        sp.lv[2].branches += 5;
+        sp.lv[2].length = 0.6f;
+        sp.lv[3].branches += 4;
+        sp.leavesPerStem *= 4;
+        sp.leafScale *= 0.65f; // (the forest trees' leaves are oversized to fill their sparser crowns)
+        switch (p - (kNumForestProtos - kNumGiants)) {
+        case 0: // the patriarch: a squat, ancient oak, wider than it is tall, its limbs heavy enough to sag to the grass
+          sp.scale *= 0.8f;
+          sp.baseSize = 0.16f;
+          sp.ratio *= 1.35f;
+          sp.lv[1].length = 1.05f;
+          sp.lv[1].downAngle = 82.0f;
+          sp.lv[1].curve = -35.0f;
+          sp.lv[1].curveBack = 45.0f;
+          sp.brokenLimbs = 0.08f;
+          break;
+        case 1: // the twins: a trunk that forked young into two leaders, a crown like two domes grown together
+          sp.baseSplits = 1;
+          sp.forkHeight = 0.15f;
+          sp.forkAngle = 64.0f;
+          sp.baseSize = 0.42f;
+          sp.lv[1].downAngle = 60.0f;
+          break;
+        case 2: // stag-headed: centuries old, its crown dying back from the top; bare, bleached limbs above the leaves
+          sp.scale *= 1.1f;
+          sp.deadLimbs = 0.8f;
+          sp.brokenLimbs = 0.15f;
+          sp.lv[1].segSplits = 0.2f;
+          break;
+        case 3: // the windswept: leaning away from the prevailing wind, its crown streaming downwind
+          sp.lean = 13.0f;
+          sp.windward = 1.3f;
+          sp.sided = 0.85f;
+          sp.lv[1].downAngle = 65.0f;
+          break;
+        case 4: // the tall maple: a high, vase-shaped crown on three leaders
+          sp.scale *= 1.15f;
+          sp.shape = 6; // inverse conical
+          sp.forkHeight = 0.28f;
+          sp.forkAngle = 30.0f;
+          sp.baseSize = 0.35f;
+          sp.lv[1].downAngle = 50.0f;
+          sp.lv[1].length = 0.65f;
+          break;
+        case 5: // the leaning maple: reaching out from where a forest edge once shaded it, one-sided, a broken limb
+          sp.lean = 14.0f;
+          sp.sided = 0.9f;
+          sp.windward = 0.25f;
+          sp.brokenLimbs = 0.1f;
+          break;
+        }
       }
 
       size_t segStart[kMaxStemLevels];
@@ -7788,6 +7878,16 @@ VULKAN_APP_MAIN {
     const vec2 prairie(150.0f, 400.0f);
     const vec2 prairieDir = glm::normalize(vec2(-250.0f, -400.0f) - prairie);
 
+    // sunset: on the summit, pushing in towards the valley, the sun on the far mountains
+    {
+      const vec2 toValley = -toPeak;
+      const vec2 a = peak + toPeak * 25.0f, b = peak + toValley * 30.0f;
+      shot({.name = "Sunset", .duration = 12.0f, .fov = {44.0f, 40.0f}, .sunElevation = 2.0f,
+            .sunAzimuth = azimuthOf(rotate(toValley, 18.0f)), .season = {2.0f, 2.0f},
+            .clouds = {0.4f, 0.4f}, .haze = 6.0f, .wind = 0.4f, .ev = 0.2f, .clearance = 3.0f},
+           line(above(a, 5.0f), above(b, 4.0f)),
+           line(at(peak + toValley * 3000.0f, 0.55f * summit.y), at(peak + toValley * 3000.0f, 0.45f * summit.y)));
+    }
     // dawn: rising over the valley towards the sun, the haze glowing in its light
     shot({.name = "Dawn", .duration = 10.0f, .fov = {50.0f, 46.0f}, .sunElevation = 2.5f, .sunAzimuth = 192.0f,
           .season = {2.0f, 2.0f}, .clouds = {0.3f, 0.3f}, .haze = 9.0f, .wind = 0.3f, .ev = 0.3f, .clearance = 20.0f},
@@ -7826,16 +7926,6 @@ VULKAN_APP_MAIN {
           .season = {2.0f, 3.9f}, .clouds = {0.4f, 0.65f}, .haze = 3.0f, .wind = 0.7f, .ev = 0.0f, .clearance = 5.0f},
          line(above({330.0f, 640.0f}, 14.0f), above({420.0f, 760.0f}, 110.0f)),
          line(above({100.0f, 400.0f}, 4.0f), above({80.0f, 380.0f}, 0.0f)));
-    // sunset: on the summit, pushing in towards the valley, the sun on the far mountains
-    {
-      const vec2 toValley = -toPeak;
-      const vec2 a = peak + toPeak * 25.0f, b = peak + toValley * 30.0f;
-      shot({.name = "Sunset", .duration = 12.0f, .fov = {44.0f, 40.0f}, .sunElevation = 2.0f,
-            .sunAzimuth = azimuthOf(rotate(toValley, 18.0f)), .season = {2.0f, 2.0f},
-            .clouds = {0.4f, 0.4f}, .haze = 6.0f, .wind = 0.4f, .ev = 0.2f, .clearance = 3.0f},
-           line(above(a, 5.0f), above(b, 4.0f)),
-           line(at(peak + toValley * 3000.0f, 0.55f * summit.y), at(peak + toValley * 3000.0f, 0.45f * summit.y)));
-    }
   }
   float flybyLength = 0.0f;
   for (const FlybyShot& s : flybyShots)
@@ -8028,6 +8118,13 @@ VULKAN_APP_MAIN {
       buffer.cmdClearColorImage(impostorAtlas[p][i], {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}});
     lvk::TextureHandle sampled[] = {windTexture};
     lvk::BufferHandle buffers[] = {bufSegmentAnims, bufBakePerFrame};
+    // the leaves are sorted in the order the leaf LOD thins them out: only the prefix the bake keeps is drawn
+    const auto leavesBegin = treeLeaves.begin() + protoLeafFirst[p];
+    const uint32_t bakeLeaves = uint32_t(std::lower_bound(leavesBegin, leavesBegin + protoLeafCount[p], bakeLeafKeep,
+                                                          [](const TreeLeaf& l, float keep) {
+                                                            return glm::fract(l.rnd * 7.31f + 0.13f) < keep;
+                                                          }) -
+                                         leavesBegin);
     for (uint32_t row = 0; row != kImpostorFrames; row++) {
       lvk::RenderPass renderPass = {.depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearDepth = 1.0f}};
       lvk::Framebuffer framebuffer = {.depthStencil = {bakeDepth}};
@@ -8052,9 +8149,9 @@ VULKAN_APP_MAIN {
               pushStem(buffer, perFrame, l, kBakeDraws + p * kTreeDrawLevels + l);
               buffer.cmdDraw(stemVerts(l), protoSegCount[p][l]);
             }
-          } else if (protoLeafCount[p]) {
+          } else if (bakeLeaves) {
             pushLeaf(buffer, perFrame, kBakeDraws + p * kTreeDrawLevels + kMaxStemLevels);
-            buffer.cmdDraw(kLeafVerts, protoLeafCount[p]);
+            buffer.cmdDraw(kLeafVerts, bakeLeaves);
           }
         }
       }
