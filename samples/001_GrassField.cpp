@@ -476,7 +476,8 @@ struct TreeDraw {
 // forest prototype: bounding sphere in its local space and its impostor atlases
 struct ForestProto {
   vec4 sphere;
-  uvec4 tex; // x = albedo + coverage, y = normal + AO, z = depth + translucency (all premultiplied by the coverage),
+  uvec4 tex; // x = albedo + coverage, y = normal + AO, z = depth + translucency + specular weight (all premultiplied by
+             // the coverage),
              // w = the mean extinction of the crown (float bits, 1/m)
 };
 
@@ -3843,7 +3844,7 @@ layout (location=12) flat in vec4 v_Frame;
 layout (location=0) out vec4 out_FragColor;
 #ifdef IMPOSTOR_BAKE
 layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
-layout (location=2) out vec2 out_Depth;  // x = depth in the view, y = translucency
+layout (location=2) out vec4 out_Depth;  // x = depth in the view, y = translucency, z = specular weight
 #endif
 
 %PER_FRAME%
@@ -3930,7 +3931,7 @@ void main() {
 #ifdef IMPOSTOR_BAKE
   out_FragColor = vec4(albedo, 1.0);
   out_Normal = vec4(N * 0.5 + 0.5, v_AO * mix(0.6, 1.0, h));
-  out_Depth = vec2(gl_FragCoord.z, 0.0);
+  out_Depth = vec4(gl_FragCoord.z, 0.0, 1.0, 0.0);
   return;
 #endif
 
@@ -4144,7 +4145,7 @@ layout (location=11) flat in vec4 v_Frame;
 layout (location=0) out vec4 out_FragColor;
 #ifdef IMPOSTOR_BAKE
 layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
-layout (location=2) out vec2 out_Depth;  // x = depth in the view, y = translucency
+layout (location=2) out vec4 out_Depth;  // x = depth in the view, y = translucency, z = specular weight
 #endif
 
 %PER_FRAME%
@@ -4189,7 +4190,7 @@ void main() {
 #ifdef IMPOSTOR_BAKE
     out_FragColor = vec4(albedo, alpha);
     out_Normal = vec4(N * 0.5 + 0.5, v_AO);
-    out_Depth = vec2(gl_FragCoord.z, 0.0);
+    out_Depth = vec4(gl_FragCoord.z, 0.0, 1.0, 0.0);
     return;
 #endif
     vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) *
@@ -4255,7 +4256,8 @@ void main() {
 #ifdef IMPOSTOR_BAKE
   out_FragColor = vec4(albedo, alpha);
   out_Normal = vec4(N * 0.5 + 0.5, v_AO);
-  out_Depth = vec2(gl_FragCoord.z, 1.0);
+  // the specular reflection the leaf shading gives this texel: none off an underside, a quarter off a spray of needles
+  out_Depth = vec4(gl_FragCoord.z, 1.0, backFace ? 0.0 : (needles ? 0.25 : 1.0), 0.0);
   return;
 #endif
 
@@ -4404,7 +4406,10 @@ float crownSunlight(uvec4 crown, vec4 sphere, vec3 frame, vec3 X, out float path
   float lit = (0.5 - dep / max(cov, 1.0 / 255.0)) * 2.0 * R; // the sunlit leaves along d, from the center
   path = max(lit - dot(x, d), 0.0);
   // the gaps (cov < 1) let the sun through
-  return 1.0 - clamp(cov, 0.0, 1.0) * (1.0 - exp(-frame.z * path));
+  // the leaves on the sunlit envelope shade each other too (the depth is blurred: the envelope is their mean, not the
+  // outermost leaf): the light has crossed a shell of about a quarter of the radius before it (calibrated against the
+  // shadow map of the geometry)
+  return 1.0 - clamp(cov, 0.0, 1.0) * (1.0 - exp(-frame.z * (path + 0.25 * R)));
 }
 #endif
 )";
@@ -4553,7 +4558,7 @@ void main() {
   float border = 0.5 / float(kImpostorFrameRes);
   vec4 albedo = vec4(0.0);
   vec4 normal = vec4(0.0);
-  vec2 depth = vec2(0.0);
+  vec3 depth = vec3(0.0);
   vec2 t0 = vec2(0.0);
 #ifdef SHADOW_PASS
   {
@@ -4561,7 +4566,7 @@ void main() {
     uint f = v_Frames.x;
     vec2 t = (vec2(f % kImpostorFrames, f / kImpostorFrames) + clamp(uv[0], border, 1.0 - border)) / float(kImpostorFrames);
     albedo.a = texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t).a;
-    depth = texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.z], kSamplers[pc.samp])), t).xy;
+    depth = texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.z], kSamplers[pc.samp])), t).xyz;
   }
 #else
   for (int k = 0; k != 3; k++) {
@@ -4571,7 +4576,7 @@ void main() {
     float w = v_Weights[k] * (all(greaterThanEqual(uv[k], vec2(0.0))) && all(lessThanEqual(uv[k], vec2(1.0))) ? 1.0 : 0.0);
     albedo += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t);
     normal += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.y], kSamplers[pc.samp])), t);
-    depth += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.z], kSamplers[pc.samp])), t).xy;
+    depth += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.z], kSamplers[pc.samp])), t).xyz;
   }
 #endif
   float coverage = albedo.a;
@@ -4606,8 +4611,13 @@ void main() {
   vec3 base = clamp(albedo.rgb / c, 0.0, 1.0);
   vec3 n = normal.xyz / c * 2.0 - 1.0;
   vec3 N = normalize(vec3(v_Inst.x * n.x + v_Inst.y * n.z, n.y, -v_Inst.y * n.x + v_Inst.x * n.z) + vec3(0.0, 1e-4, 0.0));
+  // a texel averages the leaves in it: the shorter their mean normal, the more ways they face (some of them lit from
+  // behind while the mean faces the sun; their reflections spread out)
+  float coherence = clamp(length(n), 0.0, 1.0);
+  float spread = 1.0 - coherence;
   float ao = clamp(normal.w / c, 0.0, 1.0);
   float translucency = clamp(depth.y / c, 0.0, 1.0);
+  float specWeight = clamp(depth.z / c, 0.0, 1.0); // as the geometry: no reflection off the undersides, little off needles
   vec3 V = -normalize(X);
 
   // the same lighting as the leaves (the bark does not transmit)
@@ -4624,10 +4634,10 @@ void main() {
   float crownAO = ao;
   ao *= v_Ground.z * exp(-0.8 * laiAbove); // skyVisibility(), with the maps from the vertex shader
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + crownBounce(sunOpen, crownAO) * (a + aT);
-  // the leaves of a texel face many ways: rougher than a single leaf
-  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
-               E * specularGGX(N, V, L, 0.65, 0.04) * translucency +
-               skySpecular(N, V, 0.65, 0.04, 1.0) * canopySpecularOcclusion(ao, reflect(-V, N)) * translucency;
+  // the leaves of a texel face many ways: rougher than a single leaf, and the ones turned away from the sun transmit it
+  // (as many as the spread of their normals shifts the cosine); their reflections cancel out as much as their normals do
+  vec3 spec = E * specularGGX(N, V, L, 0.65, 0.04) + skySpecular(N, V, 0.65, 0.04, 1.0) * canopySpecularOcclusion(ao, reflect(-V, N));
+  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL - spread, L, V)) + sky) / PI + spec * specWeight * coherence;
   out_FragColor = vec4(outputRadiance(color, X + pc.perFrame.cameraPos.xyz), 1.0);
 #endif
 }
@@ -6816,7 +6826,7 @@ VULKAN_APP_MAIN {
 
   // impostor atlases: albedo + coverage, normal + AO, depth + translucency (premultiplied by the coverage, so the mips
   // average them correctly); baked row by row through 4x MSAA scratch targets
-  const lvk::Format kAtlasFormats[3] = {lvk::Format_RGBA_UN8, lvk::Format_RGBA_UN8, lvk::Format_RG_UN8};
+  const lvk::Format kAtlasFormats[3] = {lvk::Format_RGBA_UN8, lvk::Format_RGBA_UN8, lvk::Format_RGBA_UN8};
   lvk::Holder<lvk::TextureHandle> impostorAtlas[kNumForestProtos][3];
   ForestProto forestProtos[kNumForestProtos] = {};
   for (uint32_t p = 0; p != kNumForestProtos; p++) {
