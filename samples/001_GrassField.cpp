@@ -48,6 +48,19 @@
 //  - aerial perspective froxels with per-channel transmittance, the in-scattering shadowed by the terrain (light shafts),
 //    an adjustable amount of haze (aerosols)
 //  - auto exposure, bloom (Jimenez 2014) and AgX tone mapping; 4x MSAA resolved on compressed radiance
+//  - the sun's disk with limb darkening per wavelength (Neckel and Labs 1994)
+//
+// Clouds (a volumetric layer over the curved planet, 3.3 to 6 km; ideas from lovisdotio/cloud-lab and the real-time
+// cloudscape literature):
+//  - density: a weather map of coverage and cloud height, rounded height profiles, tiling Perlin-Worley noise eroded by
+//    Worley noise (Schneider 2015); the noise volumes are generated on the GPU at startup
+//  - ray marched at half resolution with temporal accumulation: long steps through clear air, short ones in the clouds
+//  - sunlight through an exponentially widening cone of steps, a three-lobe phase function (silver linings); multiple
+//    scattering of the sunlight and the sky light from a diffusion model calibrated against a Monte Carlo reference
+//    (a slab of cloud, the same phase function), using the optical depth of the cloud towards the sun, above and below
+//  - a high cirrus layer at 8 km: one 2D lookup, the same lighting (Bauer 2019, Red Dead Redemption 2)
+//  - the clouds shadow the landscape and the haze (light shafts), and they dim and tint the sky light (a panorama of the
+//    clouds goes into its spherical harmonics); aerial perspective at their distance
 //
 // Forest (GPU-driven: a compute shader scatters the trees around the camera every frame, indirect draws):
 //  - 9 tree prototypes (spruce, birch, maple, oak) with 4 wind animation variants, placed by the ecosystem out to 4 km
@@ -68,12 +81,13 @@
 #include <random>
 #include <string>
 #include <thread>
+#include <unordered_set>
 
 constexpr float kFieldSize = 20.0f;
 constexpr uint32_t kWindTexSize = 256;
 constexpr uint32_t kMSAASamples = 4;
-constexpr lvk::Format kHDRFormat = lvk::Format_RGBA_F16;
-constexpr uint32_t kBloomLevels = 6; // half resolution and below // the main pass: exposed scene radiance, compressed for the resolve
+constexpr lvk::Format kHDRFormat = lvk::Format_RGBA_F16; // the main pass: exposed scene radiance, compressed for the resolve
+constexpr uint32_t kBloomLevels = 6; // half resolution and below
 constexpr float kNearPlane = 0.1f;
 
 // terrain: the near heightmap covers the 16x16 km world, the far heightmap covers 64x64 km around it
@@ -133,13 +147,66 @@ constexpr uint32_t kImpostorAtlasSize = kImpostorFrames * kImpostorFrameRes;
 
 // clang-format off
 
-// Shared GLSL: per-frame data (injected as %PER_FRAME%)
-const char* codePerFrame = R"(
-// irradiance from the sky and the ground bounce: second order spherical harmonics, already convolved with the cosine
-layout(std430, buffer_reference) readonly buffer SkyLight {
+// Shared GLSL: irradiance from the sky and the ground bounce (injected as %SKY_LIGHT%): second order spherical harmonics,
+// already convolved with the cosine
+const char* codeSkyLight = R"(
+#ifndef SKY_LIGHT_GLSL
+#define SKY_LIGHT_GLSL
+layout(std430, buffer_reference) buffer SkyLight {
   vec4 sh[9];
   vec4 exposure; // x = the camera's exposure (auto exposure), y = average scene luminance
 };
+
+// irradiance on a surface facing n
+vec3 evalSkyLight(SkyLight s, vec3 n) {
+  vec3 e = s.sh[0].rgb * 0.282095 + s.sh[1].rgb * (0.488603 * n.y) + s.sh[2].rgb * (0.488603 * n.z) +
+           s.sh[3].rgb * (0.488603 * n.x) + s.sh[4].rgb * (1.092548 * n.x * n.y) + s.sh[5].rgb * (1.092548 * n.y * n.z) +
+           s.sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0)) + s.sh[7].rgb * (1.092548 * n.x * n.z) +
+           s.sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
+  return max(e, vec3(0.0));
+}
+
+// the sky's radiance towards -n, blurred by the roughness: the irradiance coefficients deconvolved band by band, from the
+// cosine lobe (roughness 1) towards the radiance itself (L2 is the sharpest the sky light holds)
+vec3 evalSkyRadiance(SkyLight s, vec3 n, float roughness) {
+  float k = 1.0 - roughness * roughness;
+  float b1 = mix(1.0, 1.5, k) / 3.14159265; // band 1: 1 / (2 pi / 3) for the radiance
+  float b2 = mix(1.0, 4.0, k) / 3.14159265; // band 2: 1 / (pi / 4)
+  vec3 e = s.sh[0].rgb * (0.282095 / 3.14159265) +
+           (s.sh[1].rgb * n.y + s.sh[2].rgb * n.z + s.sh[3].rgb * n.x) * (0.488603 * b1) +
+           (s.sh[4].rgb * (1.092548 * n.x * n.y) + s.sh[5].rgb * (1.092548 * n.y * n.z) +
+            s.sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0)) + s.sh[7].rgb * (1.092548 * n.x * n.z) +
+            s.sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y))) * b2;
+  return max(e, vec3(0.0));
+}
+#endif
+)";
+
+// Shared GLSL: cloud parameters (injected as %CLOUD_PARAMS%), mirrored by CloudParams
+const char* codeCloudParams = R"(
+#ifndef CLOUD_PARAMS_GLSL
+#define CLOUD_PARAMS_GLSL
+layout(std430, buffer_reference) buffer Clouds {
+  vec4 layer;  // x = cloud base (m), y = cloud tops (m), z = coverage [0..1], w = extinction of the densest cloud (1/m)
+  vec4 wind;   // xy = drift of the cloud field (m), z = vertical drift (the clouds evolve), w = 1 if the clouds are on
+  vec4 shadow; // xy = world xz of the center of the cloud shadow map, z = its half extent (m)
+  vec4 cirrus; // x = altitude (m), y = coverage [0..1], z = vertical optical depth of the densest cirrus, w = wind angle
+  uint texShape;      // 3D tiling noise: r = Perlin-Worley, gba = Worley fbm of rising frequencies
+  uint texDetail;     // 3D tiling noise: rgb = Worley fbm of rising frequencies
+  uint sampRepeat;
+  uint texShadow;     // the optical depth of the clouds from the cloud base towards the sun
+  uint texCloud;      // the clouds seen by the camera (half resolution): rgb = scattered light, a = transmittance
+  uint texCloudDepth; // r = distance to the clouds (km)
+  uint sampClamp;
+  uint pad;
+};
+#endif
+)";
+
+// Shared GLSL: per-frame data (injected as %PER_FRAME%)
+const char* codePerFrame = R"(
+%SKY_LIGHT%
+%CLOUD_PARAMS%
 
 // All positions are world-space, but every transform is camera-relative: gl_Position = proj * view * (pos - cameraPos)
 layout(std430, buffer_reference) readonly buffer PerFrame {
@@ -185,6 +252,10 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texAerialTransmittance;
   uint texSkyShadow;        // the in-scattering the terrain's shadows take from the sky
   SkyLight skyLight;
+  Clouds clouds;
+  uvec2 forestProtos;       // ForestProtos: the impostor atlases (the crowns' self-shadowing, see crownSunlight())
+  uint sampImpostor;
+  uint pad;
 };
 )";
 
@@ -228,6 +299,13 @@ float shadow(vec4 s) {
     return mix(shadowSample, 1.0, smoothstep(0.8, 1.0, edge));
   }
   return 1.0;
+}
+
+// how much shadow() knows at a point: 1 inside the shadow box, fading to 0 towards its border
+float shadowMapWeight(vec4 s) {
+  s = s / s.w;
+  float edge = max(abs(s.x), abs(s.y));
+  return s.z > 0.0 && s.z < 1.0 ? 1.0 - smoothstep(0.8, 1.0, edge) : 0.0;
 }
 
 float sampleSSAO() {
@@ -364,7 +442,8 @@ struct TreeDraw {
 // forest prototype: bounding sphere in its local space and its impostor atlases
 struct ForestProto {
   vec4 sphere;
-  uvec4 tex; // x = albedo + coverage, y = normal + AO, z = depth + translucency (all premultiplied by the coverage)
+  uvec4 tex; // x = albedo + coverage, y = normal + AO, z = depth + translucency (all premultiplied by the coverage),
+             // w = the mean extinction of the crown (float bits, 1/m)
 };
 
 layout(std430, buffer_reference) readonly buffer Segments { TreeSegment segments[]; };
@@ -1066,11 +1145,12 @@ void main() {
   float dry = max(smoothstep(2.9, 3.7, S), 1.0 - smoothstep(0.6, 1.4, S));
 
   float nMid = noised(xz * 0.07).x * (1.0 - smoothstep(4.0, 12.0, footprint));
-  vec3 meadow = mix(vec3(0.11, 0.22, 0.04), vec3(0.22, 0.30, 0.08), clamp(0.5 + 0.4 * n0 + 0.25 * nMid + 0.15 * n1, 0.0, 1.0));
-  meadow = mix(meadow, vec3(0.26, 0.27, 0.10), 0.35 * smoothstep(0.3, 0.8, nMid * n0 + 0.3 * breakup)); // drier patches
+  // the grass blades' measured colors (see the grass), mixed towards their darker bases as a canopy does
+  vec3 meadow = mix(vec3(0.23, 0.30, 0.05), vec3(0.27, 0.34, 0.06), clamp(0.5 + 0.4 * n0 + 0.25 * nMid + 0.15 * n1, 0.0, 1.0));
+  meadow = mix(meadow, vec3(0.32, 0.32, 0.14), 0.35 * smoothstep(0.3, 0.8, nMid * n0 + 0.3 * breakup)); // drier patches
   // lush in the wet hollows and along the streams, parched on dry sunny ground
-  meadow = mix(meadow, vec3(0.08, 0.19, 0.05), 0.55 * smoothstep(0.55, 0.9, wet));
-  meadow = mix(meadow, vec3(0.27, 0.27, 0.11), 0.4 * (1.0 - smoothstep(0.05, 0.35, wet)));
+  meadow = mix(meadow, vec3(0.21, 0.30, 0.05), 0.55 * smoothstep(0.55, 0.9, wet));
+  meadow = mix(meadow, vec3(0.33, 0.33, 0.16), 0.4 * (1.0 - smoothstep(0.05, 0.35, wet)));
   meadow = mix(meadow, vec3(0.30, 0.26, 0.13), dry * 0.7);
   // under the trees: litter and shade
   float crowns = noised(xz * 0.22).x * (1.0 - smoothstep(1.0, 4.0, footprint));
@@ -1095,7 +1175,8 @@ void main() {
 
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
-  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) *
+           canopySunlight(v_WorldPos, 4.0, shadowMapWeight(v_ShadowCoords));
   // the sky is partly hidden in the hollows and mostly under the canopy
   float ao = sampleSSAO() * mix(1.0, 0.7, clamp(curvature * 2.0, 0.0, 1.0)) * mix(1.0, 0.45, forest) * skyVisibility(v_WorldPos);
   float roughness = mix(mix(0.85, 0.65, rockAmount), 0.4, snowCover);
@@ -1106,7 +1187,8 @@ void main() {
   float diffuse = mix(max(dot(N, L), 0.0), max(0.0, (dot(N, L) + 0.4) / 1.4), vegetation);
   float trans = vegetation * (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0));
   float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25, vegetation);
-  vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * skyIrradiance(N) * ao) / PI + E * specular;
+  vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * skyIrradiance(N) * multiBounceAO(ao, a)) / PI +
+               E * specular + skySpecular(N, V, roughness, 0.03, ao) * mix(1.0, 0.25, vegetation);
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
 )";
@@ -1434,8 +1516,11 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
 layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
 layout (set = 0, binding = 2, rgba16f) uniform image3D kTextures3DInOut[];
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
+
+%CLOUD_PARAMS%
 
 layout(push_constant) uniform constants {
   mat4 invViewProj; // clip -> camera-relative world
@@ -1453,11 +1538,13 @@ layout(push_constant) uniform constants {
   uint texTerrainShadowFar;
   uint sampTerrain;
   float haze;
+  Clouds clouds;
 } pc;
 
 #define ATMOSPHERE_HAZE pc.haze
 %CONSTS%
 %ATMOSPHERE_FUNC%
+%CLOUD_FUNC%
 
 // see terrainShadow(): softer, the froxels are large
 float sunVisibility(vec3 p) {
@@ -1513,7 +1600,9 @@ void main() {
         vec3 ambient = ms * (m.scatR + m.scatM);
         vec3 sampleT = exp(-m.ext * dt);
         vec3 w = T * (1.0 - sampleT) / m.ext;
-        L += w * (sun * sunVisibility(pc.cameraPos.xyz + rd * (t * 1000.0)) + ambient);
+        vec3 pw = pc.cameraPos.xyz + rd * (t * 1000.0);
+        Clouds clouds = pc.clouds;
+        L += w * (sun * sunVisibility(pw) * cloudShadow(clouds, pw, sunDir) + ambient);
         Lun += w * (sun + ambient);
         T *= sampleT;
       }
@@ -1526,25 +1615,97 @@ void main() {
 }
 )";
 
-// Shared GLSL: physically based lighting and aerial perspective for opaque surfaces (fragment shaders, injected as
-// %AERIAL_FUNC%). Everything is linear scene radiance in the units of the atmosphere model (the sun's illuminance outside
-// the atmosphere is 1): sunlight through the atmosphere's transmittance, skylight from the same atmosphere. The output is
-// exposed and compressed (Reinhard on the max channel) so that the MSAA resolve averages perceptually; the post pass
-// expands it again and tone maps.
-const char* codeAerialFunc = R"(
-#ifndef AERIAL_FUNC_GLSL
-#define AERIAL_FUNC_GLSL
-%CONSTS%
-%ATMOSPHERE_FUNC%
+// Shared GLSL: the cloud layer (injected as %CLOUD_FUNC%). A shell of the atmosphere between the cloud base and the
+// cloud tops; the density follows the established recipe of real-time cloudscapes (Schneider 2015, Hillaire 2016):
+// a weather map sets the coverage and how tall the clouds grow, a height profile rounds their bases and tops, tiling
+// Perlin-Worley noise gives the billows, Worley noise erodes their edges (wispy at the base, billowy above).
+const char* codeCloudFunc = R"(
+#ifndef CLOUD_FUNC_GLSL
+#define CLOUD_FUNC_GLSL
+%CLOUD_PARAMS%
 
-// material colors are authored display-referred: linearized and a little desaturated, closer to measured albedos
-const vec3 kLeafTransmission = vec3(1.0, 1.15, 0.5); // relative to the albedo: light through a leaf is yellower
+const float kCloudShapePeriod = 10000.0;   // m: the shape noise repeats
+const float kCloudDetailPeriod = 800.0;
+const float kCloudBillowPeriod = 3000.0;
+const float kCloudWeatherPeriod = 110000.0;
 
-vec3 linearAlbedo(vec3 c) {
-  vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
-  return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, 0.8), vec3(0.0));
+float cloudRemap(float v, float a, float b, float c, float d) {
+  return c + (v - a) / (b - a) * (d - c);
 }
 
+vec4 cloudNoise(uint tex, uint samp, vec3 p) {
+  return textureLod(nonuniformEXT(sampler3D(kTextures3D[tex], kSamplers[samp])), p, 0.0);
+}
+
+// x = local coverage, y = how tall the clouds grow [0..1]
+vec2 cloudWeather(Clouds c, vec2 xz) {
+  vec2 q = (xz + c.wind.xy * 0.3) / kCloudWeatherPeriod;
+  vec4 n = cloudNoise(c.texShape, c.sampRepeat, vec3(q.x, 0.37, q.y));
+  vec4 m = cloudNoise(c.texShape, c.sampRepeat, vec3(q.y * 3.1 + 0.21, 0.71, q.x * 3.1 + 0.53));
+  float field = n.g * 0.55 + m.g * 0.45;
+  float cov = clamp(c.layer.z + (field - 0.5) * 1.1, 0.0, 1.0);
+  return vec2(cov, clamp(m.r * 1.6 - 0.35 + c.layer.z * 0.4, 0.0, 1.0));
+}
+
+// flat bases at the condensation level; above, a dome: the stronger the updraft (the shape noise), the higher it climbs,
+// so every cloud grows as tall as it is strong, its tops rounded, up to a height set by the weather
+float cloudProfile(float h, float tall) {
+  float top = mix(0.5, 1.0, tall);
+  return smoothstep(0.0, 0.025, h) * (1.0 - pow(clamp(h / top, 0.0, 1.0), 2.5));
+}
+
+// the coarse shape (no detail); h = height in the layer [0..1]
+float cloudShape(Clouds c, vec3 p, float h, vec2 weather) {
+  if (h < 0.0 || h > 1.0 || weather.x <= 0.0)
+    return 0.0;
+  float profile = cloudProfile(h, weather.y);
+  if (profile <= 0.0)
+    return 0.0;
+  vec4 n = cloudNoise(c.texShape, c.sampRepeat, vec3(p.x + c.wind.x, p.y + c.wind.z, p.z + c.wind.y) / kCloudShapePeriod);
+  float fbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
+  float base = cloudRemap(n.r, fbm - 1.0, 1.0, 0.0, 1.0);
+  return clamp(cloudRemap(base * profile, 1.0 - weather.x, 1.0, 0.0, 1.0), 0.0, 1.0) * weather.x;
+}
+
+// the mean erosion of cloudDetail(): the density without the detail, density() and verticalDepth()
+const float kCloudErosion = 0.2;
+
+// the shape eroded by the billows and the detail noise: the density [0..1]. Rising thermals pile up as puffs (cauliflower):
+// round billows of 150-500 m on the tops and the flanks (cellular noise: 1 at the puffs' centers), with finer puffs on
+// them; the base is flat and ragged instead (the inverted noise: wisps)
+float cloudDetail(Clouds c, vec3 p, float h, float shape) {
+  vec3 qb = vec3(p.x + c.wind.x * 1.1, p.y + c.wind.z * 2.0, p.z + c.wind.y * 1.1) / kCloudBillowPeriod;
+  vec4 b = cloudNoise(c.texShape, c.sampRepeat, qb);
+  float billow = b.g * 0.6 + b.b * 0.3 + b.a * 0.1;
+  vec3 q = vec3(p.x + c.wind.x * 1.3, p.y + c.wind.z * 3.0, p.z + c.wind.y * 1.3) / kCloudDetailPeriod;
+  vec3 n = cloudNoise(c.texDetail, c.sampRepeat, q).rgb;
+  float fbm = n.r * 0.625 + n.g * 0.25 + n.b * 0.125;
+  float puffs = clamp(h * 6.0, 0.0, 1.0);
+  // the billows push the boundary out and in about the same mean (the clouds keep their size)
+  float erosion = mix(fbm * 0.4, 0.2 + (0.5 - billow) * 0.5 + (0.5 - fbm) * 0.1, puffs);
+  // droplets fill a cloud evenly: the density rises steeply at the edges
+  return clamp(cloudRemap(shape, erosion, 1.0, 0.0, 1.0) * 6.0, 0.0, 1.0);
+}
+
+// the direct sunlight through the clouds at a point below the cloud tops (Beer-Lambert): the optical depth from the cloud
+// base along the sun. The light the clouds scatter reaches the ground as sky light (the cloud panorama in the sky light)
+float cloudShadow(Clouds c, vec3 p, vec3 sunDir) {
+  if (c.wind.w == 0.0 || p.y >= c.layer.y)
+    return 1.0;
+  vec3 q = p + sunDir * (max(c.layer.x - p.y, 0.0) / max(sunDir.y, 0.02));
+  vec2 uv = (q.xz - c.shadow.xy) / (2.0 * c.shadow.z) + 0.5;
+  float tau = textureLod(nonuniformEXT(sampler2D(kTextures2D[c.texShadow], kSamplers[c.sampClamp])), uv, 0.0).r;
+  tau *= clamp((c.layer.y - p.y) / (c.layer.y - c.layer.x), 0.0, 1.0);
+  tau *= 1.0 - smoothstep(0.45, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
+  return exp(-tau);
+}
+#endif // CLOUD_FUNC_GLSL
+)";
+
+// Shared GLSL: maps of the landscape (injected as %LANDSCAPE_FUNC%); needs %CONSTS%, kTextures2D[], kSamplers[], pc.perFrame
+const char* codeLandscapeFunc = R"(
+#ifndef LANDSCAPE_FUNC_GLSL
+#define LANDSCAPE_FUNC_GLSL
 // a map of the landscape: the near map covers the world, the far map the far heightfield around it
 vec4 landscapeMap(uint texNear, uint texFar, vec2 p) {
   float t = smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, max(abs(p.x), abs(p.y)));
@@ -1556,6 +1717,34 @@ vec4 landscapeMap(uint texNear, uint texFar, vec2 p) {
                           p / (2.0 * kFarHalf) + 0.5, 0.0), t);
   return a;
 }
+#endif
+)";
+
+// Shared GLSL: physically based lighting and aerial perspective for opaque surfaces (fragment shaders, injected as
+// %AERIAL_FUNC%). Everything is linear scene radiance in the units of the atmosphere model (the sun's illuminance outside
+// the atmosphere is 1): sunlight through the atmosphere's transmittance, skylight from the same atmosphere. The output is
+// exposed and compressed (Reinhard on the max channel) so that the MSAA resolve averages perceptually; the post pass
+// expands it again and tone maps.
+const char* codeAerialFunc = R"(
+#ifndef AERIAL_FUNC_GLSL
+#define AERIAL_FUNC_GLSL
+%CONSTS%
+%ATMOSPHERE_FUNC%
+%CLOUD_FUNC%
+
+// material colors are authored display-referred: linearized and a little desaturated, closer to measured albedos
+// the diffuse transmittance of a leaf relative to its diffuse reflectance (the albedo): PROSPECT / LOPEX spectra in
+// linear sRGB give a transmittance of (0.079, 0.119, 0.000) for a diffuse reflectance of ~(0.06, 0.1, 0.015) (the
+// total minus the cuticle's surface reflection): more light comes through than is reflected, nearly none of it blue
+// (chlorophyll and carotenoids absorb it on the way through): light through a leaf is yellower
+const vec3 kLeafTransmission = vec3(1.3, 1.2, 0.05);
+
+vec3 linearAlbedo(vec3 c) {
+  vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
+  return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, 0.8), vec3(0.0));
+}
+
+%LANDSCAPE_FUNC%
 
 // the shadows of the mountains: the sun is visible above a height stored for every spot; the penumbra widens with the
 // distance to the occluder (the sun's disk is 0.53 deg wide), plus some slack for the coarser meshes far away
@@ -1570,6 +1759,61 @@ float skyVisibility(vec3 p) {
   return mix(0.3, 1.0, landscapeMap(pc.perFrame.texSkyVisibility, pc.perFrame.texSkyVisibilityFar, p.xz).r);
 }
 
+// ... and under the crowns of the forest around: the canopy cover map, a turbid medium of leaves (diffuse extinction ~0.8
+// per unit of leaf area index) with lai = the leaf area index of a closed forest seen from p (lower for the leaves of a
+// tree, whose own crown is ray cast); the crowns reach from ~4 m to ~20 m above the ground
+float canopyAbove(float lai, float cover, float heightAboveGround) {
+  return lai * cover * (1.0 - smoothstep(4.0, 20.0, heightAboveGround));
+}
+
+float skyVisibility(vec3 p, float lai) {
+  float ground = landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r;
+  float cover = landscapeMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, p.xz).g;
+  return skyVisibility(p) * exp(-0.8 * canopyAbove(lai, cover, p.y - ground));
+}
+
+// the sunlight through the crowns of the forest around, the same turbid medium (G = 0.5) along the sun's slanted path: the
+// share of sunflecks, on average. The shadow map draws these shadows up close (its weight w), this takes over beyond.
+float canopySunlight(float laiAbove, float w) {
+  return mix(exp(-0.5 * laiAbove / max(normalize(pc.perFrame.lightDir.xyz).y, 0.05)), 1.0, w);
+}
+
+// the leaf area index of the forest above p (the maps looked up once, for both the sky and the sun)
+float canopyLaiAbove(vec3 p, float lai) {
+  float ground = landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r;
+  float cover = landscapeMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, p.xz).g;
+  return canopyAbove(lai, cover, p.y - ground);
+}
+
+// leaf reflectance + transmittance (the single-scattering albedo of foliage), linear sRGB: PROSPECT / LOPEX green leaves
+const vec3 kFoliageAlbedo = vec3(0.16, 0.235, 0.04);
+
+// the sunlight the leaves of a crown scatter onto each other: the diffuse source of canopy radiative transfer (Ross 1981;
+// the SAIL models). Around a point, the crown intercepts the sunlight in proportion to how much of the sky it hides
+// (crownAO = the sky visibility through the crown; randomly oriented leaves, G = 0.5) and re-emits the share its leaves do
+// not absorb, green, from all sides; on its way in, the scattered light is attenuated like the sky light (the diffuse
+// extinction, ~sqrt of the sky visibility per unit of the sun's): it peaks part way into the crown and fades deeper.
+// eOpen = the sunlight reaching the crown (no shadow map: the crown's own leaves are what scatters it). The irradiance on
+// either side of a leaf.
+// the sunlight inside a crown, on average, from its ray-cast sky visibility alone (no direction): the leaf area above
+// from the diffuse extinction (~0.8 per unit), crossed along the sun (0.5 per unit, over the sun's slant)
+float crownSunStatistics(float crownAO) {
+  return pow(clamp(crownAO, 1e-3, 1.0), 0.625 / max(normalize(pc.perFrame.lightDir.xyz).y, 0.2));
+}
+
+vec3 crownBounce(vec3 eOpen, float crownAO) {
+  crownAO = clamp(crownAO, 0.0, 1.0); // multisampled interpolants extrapolate
+  return eOpen * (0.5 * (1.0 - crownAO) * sqrt(crownAO)) * kFoliageAlbedo;
+}
+
+float canopySunlight(vec3 p, float lai, float w) {
+  if (w >= 1.0)
+    return 1.0;
+  float ground = landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r;
+  float cover = landscapeMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, p.xz).g;
+  return canopySunlight(canopyAbove(lai, cover, p.y - ground), w);
+}
+
 // sunlight reaching a point (irradiance on a surface facing the sun): gone once the sun sets behind the planet or the
 // mountains
 vec3 sunIrradiance(vec3 worldPos) {
@@ -1577,17 +1821,14 @@ vec3 sunIrradiance(vec3 worldPos) {
   float r = kRb + max(worldPos.y * 0.001, 0.002);
   float horizon = -sqrt(max(1.0 - kRb * kRb / (r * r), 0.0));
   vec3 T = sampleLut(pc.perFrame.texTransmittance, pc.perFrame.sampAtmosphere, transmittanceUv(r, L.y));
-  return T * smoothstep(horizon - 0.004, horizon + 0.004, L.y) * terrainShadow(worldPos);
+  Clouds clouds = pc.perFrame.clouds;
+  return T * smoothstep(horizon - 0.004, horizon + 0.004, L.y) * terrainShadow(worldPos) * cloudShadow(clouds, worldPos, L);
 }
 
 // irradiance from the sky and the ground bounce on a surface facing n
 vec3 skyIrradiance(vec3 n) {
   SkyLight s = pc.perFrame.skyLight;
-  vec3 e = s.sh[0].rgb * 0.282095 + s.sh[1].rgb * (0.488603 * n.y) + s.sh[2].rgb * (0.488603 * n.z) +
-           s.sh[3].rgb * (0.488603 * n.x) + s.sh[4].rgb * (1.092548 * n.x * n.y) + s.sh[5].rgb * (1.092548 * n.y * n.z) +
-           s.sh[6].rgb * (0.315392 * (3.0 * n.z * n.z - 1.0)) + s.sh[7].rgb * (1.092548 * n.x * n.z) +
-           s.sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y));
-  return max(e, vec3(0.0));
+  return evalSkyLight(s, n);
 }
 
 // GGX specular BRDF times the cosine: height-correlated Smith visibility, Schlick Fresnel
@@ -1605,24 +1846,95 @@ float specularGGX(vec3 N, vec3 V, vec3 L, float roughness, float F0) {
   return D * vis * F * NdotL;
 }
 
-// aerial perspective: the surface radiance attenuated by the air in front of it, plus the light scattered towards the
-// camera; then exposed and compressed for the resolve
-vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
-  float distKm = length(worldPos - pc.perFrame.cameraPos.xyz) * 0.001 * pc.perFrame.aerialScale;
-  float z = sqrt(distKm / kAerialMaxKm);
-  vec3 uvw = vec3(gl_FragCoord.xy * pc.perFrame.viewport.zw, z);
-  vec3 inscatter = textureBindless3DLod(pc.perFrame.texAerial, pc.perFrame.sampAtmosphere, uvw, 0.0).rgb;
-  vec3 T = textureBindless3DLod(pc.perFrame.texAerialTransmittance, pc.perFrame.sampAtmosphere, uvw, 0.0).rgb;
+// the sky reflected by a surface (image-based specular): the split-sum approximation with the analytic fit of the
+// environment BRDF (Karis 2014), the sky light standing in for the prefiltered environment; occluded by the ambient
+// occlusion's cone (Lagarde and de Rousiers 2014)
+vec3 skySpecular(vec3 N, vec3 V, float roughness, float F0, float ao) {
+  float NdotV = max(dot(N, V), 1e-4);
+  const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+  const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+  vec4 r = roughness * c0 + c1;
+  float a004 = min(r.x * r.x, exp2(-9.28 * NdotV)) * r.x + r.y;
+  vec2 AB = vec2(-1.04, 1.04) * a004 + r.zw;
+  float so = clamp(pow(NdotV + ao, exp2(-16.0 * roughness - 1.0)) - 1.0 + ao, 0.0, 1.0);
+  SkyLight s = pc.perFrame.skyLight;
+  return evalSkyRadiance(s, reflect(-V, N), roughness) * ((F0 * AB.x + AB.y) * so);
+}
+
+// the sky reflected from inside a crown: the foliage is a turbid medium; its vertical optical depth follows from the
+// cosine-weighted sky visibility (exp(-1.5 tau) is close to the hemispherical average), the reflected ray crosses it along
+// its own direction (grazing and downward rays meet leaves)
+float canopySpecularOcclusion(float skyVis, vec3 R) {
+  float tau = -log(max(skyVis, 1e-3)) / 1.5;
+  return exp(-tau / clamp(R.y, 0.1, 1.0)) * (R.y > 0.0 ? 1.0 : 0.3);
+}
+
+// the light the occluders reflect back: ambient occlusion with multiple bounces between surfaces of this albedo (Jimenez
+// et al. 2016, fitted to Monte Carlo references)
+vec3 multiBounceAO(float ao, vec3 albedo) {
+  vec3 a = 2.0404 * albedo - 0.3324;
+  vec3 b = -4.7951 * albedo + 0.6417;
+  vec3 c = 2.7552 * albedo + 0.6903;
+  return max(vec3(ao), ((ao * a + b) * ao + c) * ao);
+}
+
+// thin leaves and blades: the diffuse transmission (BTDF) of a leaf, per unit transmittance: mostly diffuse, partly
+// forward-scattered along the light (a normalized cosine lobe around the refracted direction), times the cosine
+vec3 leafTransmission(vec3 aT, float NdotL, vec3 L, vec3 V) {
+  float lobe = pow(max(dot(-L, V), 0.0), 4.0) * (5.0 / 2.0); // (n + 1) / 2 relative to the Lambertian 1 / pi
+  return aT * max(-NdotL, 0.0) * (0.7 + 0.3 * lobe);
+}
+
+// the air between the camera and a distance along the pixel's ray: the light it scatters towards the camera and its
+// transmittance; extrapolated beyond the last slice
+void airInFront(vec2 uv, float distKm, out vec3 inscatter, out vec3 T) {
+  float d = distKm * pc.perFrame.aerialScale;
+  float z = sqrt(min(d, kAerialMaxKm) / kAerialMaxKm);
+  inscatter = textureBindless3DLod(pc.perFrame.texAerial, pc.perFrame.sampAtmosphere, vec3(uv, z), 0.0).rgb;
+  T = textureBindless3DLod(pc.perFrame.texAerialTransmittance, pc.perFrame.sampAtmosphere, vec3(uv, z), 0.0).rgb;
+  if (d > kAerialMaxKm) {
+    vec3 T1 = T;
+    T = pow(max(T1, vec3(1e-4)), vec3(d / kAerialMaxKm));
+    inscatter *= (1.0 - T) / max(1.0 - T1, vec3(1e-4));
+  }
   // in front of the first slice: fade in from no scattering
   float f = clamp(z * float(kAerialLutSize) * 2.0, 0.0, 1.0);
-  vec3 x = (radiance * mix(vec3(1.0), T, f) + inscatter * f) * pc.perFrame.skyLight.exposure.x;
+  inscatter *= f;
+  T = mix(vec3(1.0), T, f);
+}
+
+// the clouds in front of what is behind them (radiance x, its aerial perspective included): the air in front of the
+// clouds hazes them, the clouds hide the haze behind them
+vec3 cloudsInFront(vec3 x, vec2 uv) {
+  Clouds c = pc.perFrame.clouds;
+  if (c.wind.w == 0.0)
+    return x;
+  vec4 cloud = textureBindless2DLod(c.texCloud, c.sampClamp, uv, 0.0);
+  if (cloud.a > 0.9999)
+    return x;
+  vec3 inscatter, T;
+  airInFront(uv, textureBindless2DLod(c.texCloudDepth, c.sampClamp, uv, 0.0).r, inscatter, T);
+  return x * cloud.a + inscatter * (1.0 - cloud.a) + T * cloud.rgb;
+}
+
+// aerial perspective: the surface radiance attenuated by the air in front of it, plus the light scattered towards the
+// camera; seen from above, the clouds in front; then exposed and compressed for the resolve
+vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
+  vec2 uv = gl_FragCoord.xy * pc.perFrame.viewport.zw;
+  vec3 inscatter, T;
+  airInFront(uv, length(worldPos - pc.perFrame.cameraPos.xyz) * 0.001, inscatter, T);
+  vec3 x = radiance * T + inscatter;
+  // the landscape stays below the cloud base: the clouds are between the camera and the surface only from above
+  if (pc.perFrame.cameraPos.y > pc.perFrame.clouds.layer.x)
+    x = cloudsInFront(x, uv);
+  x *= pc.perFrame.skyLight.exposure.x;
   return x / (1.0 + max(x.r, max(x.g, x.b)));
 }
 #endif // AERIAL_FUNC_GLSL
 )";
 
-// Sky light: projects the sky-view LUT and the light bounced off the ground onto second order spherical harmonics,
-// convolved with the cosine lobe (Ramamoorthi and Hanrahan 2001): surfaces get the irradiance for their normal
+// Sky light: projects the sky-view LUT (with the clouds in front of it) and the light bounced off the ground onto second
+// order spherical harmonics, convolved with the cosine lobe (Ramamoorthi and Hanrahan 2001): surfaces get the irradiance for their normal
 const char* codeSkyLightCompute = R"(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
@@ -1640,6 +1952,7 @@ layout(push_constant) uniform constants {
   uint texSkyView;
   uint texTransmittance;
   uint samp;
+  uint texClouds; // the cloud panorama (rgb = scattered light, a = transmittance), or ~0u without clouds
 } pc;
 
 %ATMOSPHERE_FUNC%
@@ -1688,6 +2001,11 @@ void main() {
     bool ground = raySphere(ro, d, kRb) > 0.0;
     vec2 dH = d.xz / max(length(d.xz), 1e-5);
     vec3 L = sampleLut(pc.texSkyView, pc.samp, skyViewUv(ground, d.y, dot(dH, sunH), r));
+    if (pc.texClouds != ~0u && !ground) {
+      vec2 uv = vec2(atan(d.z, d.x) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI);
+      vec4 cloud = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texClouds], kSamplers[pc.samp])), uv, 0.0);
+      L = L * cloud.a + cloud.rgb;
+    }
     float y[9];
     basis(d, y);
     for (int k = 0; k != 9; k++)
@@ -1809,6 +2127,497 @@ void main() {
   }
   imageStore(kTextures2DOut[pc.texOut], xy, vec4(yMin, tOcc, 0.0, 0.0));
 #endif
+}
+)";
+
+// Clouds: tiling noise volumes, generated once. Cellular (Worley) noise from jittered points on a periodic grid,
+// gradient (Perlin) noise with periodic gradients; the shape noise is Perlin noise dilated by Worley noise
+const char* codeCloudNoiseCompute = R"(
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+
+layout (set = 0, binding = 2, rgba8) uniform writeonly image3D kTextures3DOut[];
+
+layout(push_constant) uniform constants {
+  uint texOut;
+  uint size;
+  uint detail; // 0 = the shape noise, 1 = the detail noise
+} pc;
+
+uvec3 pcg3d(uvec3 v) {
+  v = v * 1664525u + 1013904223u;
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  return v;
+}
+
+vec3 hash3(ivec3 c, int period, uint seed) {
+  uvec3 u = uvec3((c + period) % period);
+  return vec3(pcg3d(u + seed * uvec3(1301u, 7919u, 4271u))) * (1.0 / 4294967295.0);
+}
+
+// 1 at the feature points, falling off towards the cell borders
+float worley(vec3 p, int period, uint seed) {
+  vec3 cell = floor(p);
+  vec3 f = p - cell;
+  ivec3 i = ivec3(cell);
+  float d = 1.0;
+  for (int z = -1; z <= 1; z++)
+    for (int y = -1; y <= 1; y++)
+      for (int x = -1; x <= 1; x++) {
+        ivec3 o = ivec3(x, y, z);
+        vec3 r = vec3(o) + hash3(i + o, period, seed) - f;
+        d = min(d, dot(r, r));
+      }
+  return 1.0 - sqrt(d);
+}
+
+float worleyFbm(vec3 uvw, int freq, uint seed) {
+  return worley(uvw * float(freq), freq, seed) * 0.625 + worley(uvw * float(2 * freq), 2 * freq, seed + 1u) * 0.25 +
+         worley(uvw * float(4 * freq), 4 * freq, seed + 2u) * 0.125;
+}
+
+// [-1..1]
+float gradientNoise(vec3 p, int period) {
+  vec3 cell = floor(p);
+  vec3 f = p - cell;
+  ivec3 i = ivec3(cell);
+  vec3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  float n[8];
+  for (int k = 0; k != 8; k++) {
+    ivec3 o = ivec3(k & 1, (k >> 1) & 1, k >> 2);
+    vec3 g = normalize(hash3(i + o, period, 97u) * 2.0 - 1.0 + vec3(1e-4));
+    n[k] = dot(g, f - vec3(o));
+  }
+  return mix(mix(mix(n[0], n[1], u.x), mix(n[2], n[3], u.x), u.y), mix(mix(n[4], n[5], u.x), mix(n[6], n[7], u.x), u.y), u.z);
+}
+
+float perlinFbm(vec3 uvw, int freq, int octaves) {
+  float sum = 0.0;
+  float amp = 1.0;
+  float norm = 0.0;
+  for (int o = 0; o != octaves; o++) {
+    sum += amp * gradientNoise(uvw * float(freq), freq);
+    norm += amp;
+    amp *= 0.5;
+    freq *= 2;
+  }
+  return sum / norm;
+}
+
+void main() {
+  ivec3 xyz = ivec3(gl_GlobalInvocationID);
+  if (any(greaterThanEqual(xyz, ivec3(pc.size))))
+    return;
+  vec3 uvw = (vec3(xyz) + 0.5) / float(pc.size);
+  vec4 v;
+  if (pc.detail == 0u) {
+    float perlin = clamp(perlinFbm(uvw, 4, 6) * 1.4 + 0.5, 0.0, 1.0);
+    float w = worleyFbm(uvw, 4, 1u);
+    v.r = clamp(w + perlin * (1.0 - w) - 0.5 * (1.0 - perlin), 0.0, 1.0); // Perlin-Worley
+    v.g = worleyFbm(uvw, 6, 11u);
+    v.b = worleyFbm(uvw, 12, 21u);
+    v.a = worleyFbm(uvw, 24, 31u);
+  } else {
+    v = vec4(worleyFbm(uvw, 4, 41u), worleyFbm(uvw, 8, 51u), worleyFbm(uvw, 16, 61u), 1.0);
+  }
+  imageStore(kTextures3DOut[pc.texOut], xyz, clamp(v, 0.0, 1.0));
+}
+)";
+
+// Clouds: the shadow map of the clouds, per frame (the clouds drift). Around the camera, on the plane of the cloud base:
+// the optical depth of the clouds along the sun
+const char* codeCloudShadowCompute = R"(
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+layout (set = 0, binding = 2, r16f) uniform writeonly image2D kTextures2DOut[];
+
+%CLOUD_PARAMS%
+
+layout(push_constant) uniform constants {
+  vec4 sunDir;
+  Clouds clouds;
+  uint texOut;
+  uint size;
+} pc;
+
+%CLOUD_FUNC%
+
+void main() {
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= int(pc.size) || xy.y >= int(pc.size))
+    return;
+  Clouds c = pc.clouds;
+  vec2 xz = c.shadow.xy + ((vec2(xy) + 0.5) / float(pc.size) * 2.0 - 1.0) * c.shadow.z;
+  vec3 L = pc.sunDir.xyz;
+  float thickness = c.layer.y - c.layer.x;
+  const int kSteps = 32;
+  float dt = min(thickness / max(L.y, 0.02), 60000.0) / float(kSteps);
+  float tau = 0.0;
+  for (int i = 0; i != kSteps; i++) {
+    vec3 p = vec3(xz.x, c.layer.x, xz.y) + L * ((float(i) + 0.5) * dt);
+    float h = (p.y - c.layer.x) / thickness;
+    float shape = cloudShape(c, p, h, cloudWeather(c, p.xz));
+    if (shape > 0.0)
+      tau += cloudDetail(c, p, h, shape) * dt;
+  }
+  imageStore(kTextures2DOut[pc.texOut], xy, vec4(tau * c.layer.w));
+}
+)";
+
+// Clouds: ray marched at half resolution through the cloud layer, a shell of the planet's atmosphere. Every sample is lit
+// by the sun and the sky:
+//  - the sunlight's optical depth over a few steps towards the sun, each step longer than the one before (a widening
+//    cone: details up close, the bulk of the cloud further away; as in lovisdotio/cloud-lab)
+//  - single scattering exactly, with a phase function of three Henyey-Greenstein lobes: the strong forward peak of water
+//    droplets (silver linings), a broad forward lobe and a weak backward lobe
+//  - multiple scattering, of the sunlight and of the sky light (the sky and the ground bounce from the sky light's
+//    spherical harmonics): fitted to a Monte Carlo path tracer of a slab of cloud (droplet albedo 0.9999, the same phase
+//    function, the sun at 10-60 deg, optical depths 0.5-64; within x1.2 rms of the reference). It depends on the optical
+//    depth towards the sun and the vertical optical depths of the cloud above and below: diffusion inside a deck falls
+//    off linearly towards its base, light leaks out near its surfaces
+//  - energy-conserving integration of each step (Hillaire 2016)
+//  - the cirrus layer: a thin sheet, single scattering plus the sky light
+// The result: the scattered light, the transmittance and the distance to the clouds (for the aerial perspective and the
+// reprojection). CLOUD_PANORAMA: the clouds in all directions at a low resolution, for the sky light (no distance)
+const char* codeCloudCompute = R"(
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+layout (set = 0, binding = 2, rgba16f) uniform writeonly image2D kTextures2DOut[];
+layout (set = 0, binding = 2, r16f) uniform writeonly image2D kTextures2DOutR[];
+
+%SKY_LIGHT%
+%CLOUD_PARAMS%
+
+layout(push_constant) uniform constants {
+  mat4 invViewProj; // clip -> camera-relative world
+  vec4 cameraPos;   // xyz = world position, w = frame number
+  vec4 sunDir;
+  Clouds clouds;
+  SkyLight skyLight;
+  uint texOut;
+  uint texOutDepth;
+  uint width;
+  uint height;
+  uint texTransmittance;
+  uint sampAtmosphere;
+} pc;
+
+%ATMOSPHERE_FUNC%
+%CLOUD_FUNC%
+
+float henyeyGreenstein(float mu, float g) {
+  float d = 1.0 + g * g - 2.0 * g * mu;
+  return (1.0 - g * g) / (4.0 * PI * d * sqrt(d));
+}
+
+// k < 1: the broader lobes of the higher scattering orders
+float cloudPhase(float mu, float k) {
+  return 0.5 * henyeyGreenstein(mu, 0.8 * k) + 0.4 * henyeyGreenstein(mu, -0.25 * k) + 0.1 * henyeyGreenstein(mu, 0.97 * k);
+}
+
+// both intersections with a sphere around the planet's center (-1 if none)
+vec2 sphereHits(vec3 ro, vec3 rd, float radius) {
+  float b = dot(ro, rd);
+  float c = dot(ro, ro) - radius * radius;
+  float d = b * b - c;
+  if (d < 0.0)
+    return vec2(-1.0);
+  float s = sqrt(d);
+  return vec2(-b - s, -b + s);
+}
+
+// the density [0..1]; without detail, the shape sharpened as cloudDetail() does on average
+float density(Clouds c, vec3 p, float thickness, bool detail) {
+  float h = (p.y - c.layer.x) / thickness;
+  float shape = cloudShape(c, p, h, cloudWeather(c, p.xz));
+  if (shape <= 0.0)
+    return 0.0;
+  return detail ? cloudDetail(c, p, h, shape) : clamp((shape - kCloudErosion) * 6.0 / (1.0 - kCloudErosion), 0.0, 1.0);
+}
+
+// the optical depth of the cloud straight up (dir = 1) or down (dir = -1) from p, out to 880 m (coarse; finer close by:
+// the camera mostly sees the first few tens of meters of a cloud)
+float verticalDepth(Clouds c, vec3 p, float thickness, float dir) {
+  vec2 weather = cloudWeather(c, p.xz);
+  const vec4 kOffset = vec4(10.0, 50.0, 200.0, 600.0);
+  const vec4 kLength = vec4(20.0, 60.0, 240.0, 560.0);
+  float d = 0.0;
+  for (int i = 0; i != 4; i++) {
+    vec3 q = p + vec3(0.0, kOffset[i] * dir, 0.0);
+    float shape = cloudShape(c, q, (q.y - c.layer.x) / thickness, weather);
+    d += clamp((shape - kCloudErosion) * 6.0 / (1.0 - kCloudErosion), 0.0, 1.0) * kLength[i];
+  }
+  return d * c.layer.w;
+}
+
+// the sky light scattered by the cloud (isotropic): the share of the radiance of one hemisphere, a = the optical depth of
+// the cloud on its side, b = on the other side (fitted)
+float skyShare(float a, float b) {
+  return 0.52 * exp(-0.43 * a) + 1.2 * (b + 1.0) / (a + b + 2.0) * (1.0 - exp(-1.49 * a)) * (1.0 - exp(-0.28 * (a + b)));
+}
+
+// the sunlight scattered by the cloud more than once (isotropic), per unit irradiance: tauSun = optical depth towards the
+// sun, tauUp/tauDown = vertical optical depths of the cloud above and below, mu0 = sine of the sun's elevation (fitted to
+// a slab). A cumulus is no slab: the light diffusing in through its top has to cross the cloud sideways to reach the flank
+// turned away from the sun. There the path towards the sun is longer than through a slab (tauSun * mu0 > tauUp), and the
+// diffused light falls off with that excess (diffusion: about inversely with the distance, the transport mean free path
+// is ~7 optical depths: 1 / (1 - g))
+float sunMultiple(float tauSun, float tauUp, float tauDown, float mu0) {
+  float lowOrders = 0.96 * exp(-0.39 * tauSun) * (1.0 - exp(-0.72 * (tauUp + tauDown)));
+  float diffusion = 7.9 * pow(mu0, 1.38) * (tauDown + 0.5) / (tauUp + tauDown + 1.0) * (1.0 - exp(-0.56 * tauUp));
+  float lateral = max(tauSun * mu0 - tauUp, 0.0);
+  return (lowOrders + diffusion / (1.0 + lateral / 7.0)) / (4.0 * PI);
+}
+
+// the sun at a point of the atmosphere (planet-centered, m): through the air's transmittance, gone below the horizon
+vec3 sunAt(vec3 pp, vec3 sunDir) {
+  float r = length(pp) * 0.001;
+  float sunCos = dot(sunDir, pp) / length(pp);
+  float horizon = -sqrt(max(1.0 - kRb * kRb / (r * r), 0.0));
+  return sampleLut(pc.texTransmittance, pc.sampAtmosphere, transmittanceUv(r, sunCos)) *
+         smoothstep(horizon - 0.004, horizon + 0.004, sunCos);
+}
+
+// the cirrus layer along a ray (planet-centered origin ro): rgb = scattered light, a = transmittance; dist = distance
+vec4 cirrus(Clouds c, vec3 ro, vec3 rd, vec3 sunDir, vec3 skyAbove, vec3 skyBelow, out float dist) {
+  dist = -1.0;
+  if (c.cirrus.y <= 0.0 || c.cirrus.z <= 0.0)
+    return vec4(0.0, 0.0, 0.0, 1.0);
+  const float kPlanet = kRb * 1000.0;
+  vec2 hit = sphereHits(ro, rd, kPlanet + c.cirrus.x);
+  float t = hit.x > 0.0 ? hit.x : hit.y;
+  if (t <= 0.0 || (length(ro) < kPlanet + c.cirrus.x && sphereHits(ro, rd, kPlanet).x > 0.0))
+    return vec4(0.0, 0.0, 0.0, 1.0);
+  vec3 pp = ro + rd * t;
+  vec2 xz = vec2(pc.cameraPos.x, pc.cameraPos.z) + rd.xz * t;
+  // streaks along the wind: stretched noise, drifting faster than the clouds below
+  float a = c.cirrus.w;
+  vec2 q = mat2(cos(a), -sin(a), sin(a), cos(a)) * (xz + c.wind.xy * 2.5);
+  vec4 n = cloudNoise(c.texShape, c.sampRepeat, vec3(q.x / 60000.0, 0.53, q.y / 9000.0));
+  vec4 m = cloudNoise(c.texShape, c.sampRepeat, vec3(q.x / 14000.0, 0.81, q.y / 2500.0));
+  float field = n.r * 0.45 + n.g * 0.35 + m.g * 0.2;
+  float d = smoothstep(1.0 - c.cirrus.y, 1.0, field) * smoothstep(0.25, 0.6, m.b + 0.3 * n.b);
+  float fade = 1.0 - smoothstep(80000.0, 150000.0, t);
+  float cosZ = abs(dot(rd, pp) / length(pp));
+  float tau = d * c.cirrus.z * fade / max(cosZ, 0.03);
+  if (tau <= 1e-5)
+    return vec4(0.0, 0.0, 0.0, 1.0);
+  dist = t;
+  float T = exp(-tau);
+  vec3 S = sunAt(pp, sunDir) * cloudPhase(dot(rd, sunDir), 1.0) + 0.52 * (skyAbove + skyBelow);
+  return vec4(S * (1.0 - T), T);
+}
+
+void main() {
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= int(pc.width) || xy.y >= int(pc.height))
+    return;
+  Clouds c = pc.clouds;
+  vec2 uv = (vec2(xy) + 0.5) / vec2(pc.width, pc.height);
+#ifdef CLOUD_PANORAMA
+  // all directions (equirectangular), for the sky light
+  float phi = (uv.x - 0.5) * 2.0 * PI;
+  float theta = uv.y * PI;
+  vec3 rd = vec3(sin(theta) * cos(phi), cos(theta), sin(theta) * sin(phi));
+#else
+  vec4 q = pc.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+  vec3 rd = normalize(q.xyz / q.w);
+#endif
+  vec3 sunDir = pc.sunDir.xyz;
+
+  // the planet's center is below the camera; the layer is a shell
+  const float kPlanet = kRb * 1000.0;
+  const float kMaxDist = 100000.0;
+  vec3 ro = vec3(0.0, kPlanet + max(pc.cameraPos.y, 1.0), 0.0);
+  vec2 hitBase = sphereHits(ro, rd, kPlanet + c.layer.x);
+  vec2 hitTop = sphereHits(ro, rd, kPlanet + c.layer.y);
+  float t0 = -1.0, t1 = -1.0;
+  if (pc.cameraPos.y < c.layer.x) {
+    if (sphereHits(ro, rd, kPlanet).x <= 0.0) { // not into the ground
+      t0 = hitBase.y;
+      t1 = hitTop.y;
+    }
+  } else if (pc.cameraPos.y < c.layer.y) {
+    t0 = 0.0;
+    t1 = hitBase.x > 0.0 ? min(hitTop.y, hitBase.x) : hitTop.y;
+  } else if (hitTop.x > 0.0) {
+    t0 = hitTop.x;
+    t1 = hitBase.x > 0.0 ? min(hitTop.y, hitBase.x) : hitTop.y;
+  }
+  t1 = min(t1, kMaxDist);
+
+  vec3 L = vec3(0.0);
+  float T = 1.0;
+  float tSum = 0.0;
+  // the mean radiance of the sky above and of the ground below (cosine-weighted)
+  SkyLight skyLight = pc.skyLight;
+  vec3 skyAbove = evalSkyLight(skyLight, vec3(0.0, 1.0, 0.0)) / PI;
+  vec3 skyBelow = evalSkyLight(skyLight, vec3(0.0, -1.0, 0.0)) / PI;
+  if (c.wind.w != 0.0 && t1 > t0) {
+    float thickness = c.layer.y - c.layer.x;
+    float mu = dot(rd, sunDir);
+    float phase0 = cloudPhase(mu, 1.0);
+    float jitter = fract(52.9829189 * fract(dot(vec2(xy) + 5.588238 * float(uint(pc.cameraPos.w) % 64u), vec2(0.06711056, 0.00583715))));
+    // long steps through clear air; at a cloud, one step back and short steps (about a pixel or two) through it
+    float t = t0;
+    bool fine = false;
+    int empty = 0;
+    for (int i = 0; i != 400 && t < t1; i++) {
+#ifdef CLOUD_PANORAMA
+      float dt = max(max(100.0, 0.02 * t), (t1 - t0) / 64.0);
+#else
+      float dt = fine ? max(12.0, 0.0025 * t) : max(max(60.0, 0.012 * t), (t1 - t0) / 150.0);
+#endif
+      float ts = t + dt * jitter;
+      vec3 pp = ro + rd * ts;
+      float alt = length(pp) - kPlanet;
+      vec3 p = vec3(pc.cameraPos.x + rd.x * ts, alt, pc.cameraPos.z + rd.z * ts);
+      float h = (alt - c.layer.x) / thickness;
+      float shape = cloudShape(c, p, h, cloudWeather(c, p.xz));
+#ifdef CLOUD_PANORAMA
+      // coarse: the sky light only needs the large-scale clouds
+      fine = true;
+#endif
+      if (shape > 0.0 && !fine) {
+        fine = true;
+        empty = 0;
+        t = max(t - dt, t0);
+        continue;
+      }
+      if (fine && shape <= 0.0 && ++empty > 6)
+        fine = false;
+      if (shape > 0.0) {
+        empty = 0;
+        float fade = (1.0 - smoothstep(0.6 * kMaxDist, kMaxDist, ts)) * smoothstep(0.0, 60.0, ts);
+        float sigma = cloudDetail(c, p, h, shape) * c.layer.w * fade;
+        if (sigma > 1e-6) {
+          // the sunlight's optical depth
+          float tau = 0.0;
+          float s = 30.0;
+          float d = 0.0;
+#ifdef CLOUD_PANORAMA
+          const int kDetailSteps = 0;
+#else
+          const int kDetailSteps = 3;
+#endif
+          for (int j = 0; j != 6; j++) {
+            tau += density(c, p + sunDir * (d + 0.5 * s), thickness, j < kDetailSteps) * s;
+            d += s;
+            s *= 1.9;
+          }
+          tau *= c.layer.w;
+          // the vertical optical depths of the cloud above and below (coarse, out to 900 m, finer close by)
+          float tauUp = verticalDepth(c, p, thickness, 1.0);
+          float tauDown = verticalDepth(c, p, thickness, -1.0);
+          // the sun at this altitude, through the atmosphere
+          vec3 E = sunAt(pp, sunDir);
+          float mu0 = max(dot(sunDir, pp) / length(pp), 0.0);
+          vec3 sun = E * (phase0 * exp(-tau) + sunMultiple(tau, tauUp, tauDown, mu0));
+          vec3 ambient = skyAbove * skyShare(tauUp, tauDown) + skyBelow * skyShare(tauDown, tauUp);
+          vec3 S = sigma * (sun + ambient); // the albedo of the droplets is ~1
+          float Ts = exp(-sigma * dt);
+          L += T * (S - S * Ts) / sigma;
+          tSum += T * (1.0 - Ts) * ts;
+          T *= Ts;
+          if (T < 0.004)
+            break;
+        }
+      }
+      t += dt;
+    }
+  }
+  // the cirrus: in front of the cumulus seen from above it, behind them otherwise
+  if (c.wind.w != 0.0) {
+    float tc;
+    vec4 ci = cirrus(c, ro, rd, sunDir, skyAbove, skyBelow, tc);
+    if (tc > 0.0) {
+      if (pc.cameraPos.y > c.cirrus.x) {
+        L = ci.rgb + ci.a * L;
+        tSum = tSum * ci.a + (1.0 - ci.a) * tc;
+      } else {
+        L += T * ci.rgb;
+        tSum += T * (1.0 - ci.a) * tc;
+      }
+      T *= ci.a;
+    }
+  }
+  imageStore(kTextures2DOut[pc.texOut], xy, vec4(L, T));
+#ifndef CLOUD_PANORAMA
+  float depth = T < 0.999 ? tSum / (1.0 - T) : (t1 > t0 ? 0.5 * (t0 + t1) : 50000.0);
+  imageStore(kTextures2DOutR[pc.texOutDepth], xy, vec4(depth * 0.001));
+#endif
+}
+)";
+
+// Clouds: temporal accumulation. The new samples (jittered every frame) blend with the history reprojected at the
+// clouds' distance, clamped to the neighborhood of the new samples
+const char* codeCloudTemporalCompute = R"(
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+layout (set = 0, binding = 2, rgba16f) uniform writeonly image2D kTextures2DOut[];
+layout (set = 0, binding = 2, r16f) uniform writeonly image2D kTextures2DOutR[];
+
+layout(push_constant) uniform constants {
+  mat4 prevViewProj; // the previous frame: camera-relative world -> clip
+  mat4 invViewProj;  // this frame: clip -> camera-relative world
+  vec4 cameraDelta;  // xyz = camera position - the previous one, w = weight of the history (0 = none)
+  uint texNew;
+  uint texNewDepth;
+  uint texHistory;
+  uint texHistoryDepth;
+  uint texOut;
+  uint texOutDepth;
+  uint width;
+  uint height;
+  uint samp;
+} pc;
+
+void main() {
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= int(pc.width) || xy.y >= int(pc.height))
+    return;
+  vec4 cur = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texNew], kSamplers[pc.samp])), xy, 0);
+  float depth = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texNewDepth], kSamplers[pc.samp])), xy, 0).r;
+  vec4 lo = cur, hi = cur;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      vec4 n = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texNew], kSamplers[pc.samp])),
+                          clamp(xy + ivec2(x, y), ivec2(0), ivec2(pc.width - 1, pc.height - 1)), 0);
+      lo = min(lo, n);
+      hi = max(hi, n);
+    }
+  vec4 result = cur;
+  float resultDepth = depth;
+  if (pc.cameraDelta.w > 0.0) {
+    vec2 uv = (vec2(xy) + 0.5) / vec2(pc.width, pc.height);
+    vec4 q = pc.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+    vec3 pos = normalize(q.xyz / q.w) * (depth * 1000.0) + pc.cameraDelta.xyz;
+    vec4 clip = pc.prevViewProj * vec4(pos, 1.0);
+    if (clip.w > 0.0) {
+      vec2 prev = vec2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
+      if (all(greaterThanEqual(prev, vec2(0.0))) && all(lessThanEqual(prev, vec2(1.0)))) {
+        vec4 h = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHistory], kSamplers[pc.samp])), prev, 0.0);
+        float hd = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHistoryDepth], kSamplers[pc.samp])), prev, 0.0).r;
+        result = mix(cur, clamp(h, lo, hi), pc.cameraDelta.w);
+        resultDepth = mix(depth, hd, pc.cameraDelta.w);
+      }
+    }
+  }
+  imageStore(kTextures2DOut[pc.texOut], xy, result);
+  imageStore(kTextures2DOutR[pc.texOutDepth], xy, vec4(resultDepth));
 }
 )";
 
@@ -2029,18 +2838,21 @@ void main() {
   vec3 lost = textureBindless2D(pc.perFrame.texSkyShadow, pc.perFrame.sampAtmosphere, gl_FragCoord.xy * pc.perFrame.viewport.zw).rgb;
   L = max(L - lost, vec3(0.0));
 
-  // sun disk: its radiance is the illuminance over the solid angle (angular radius 0.2666 deg), with limb darkening
+  // sun disk: its radiance is the illuminance over the solid angle (angular radius 0.2666 deg); limb darkening per
+  // wavelength (Neckel and Labs 1994, fitted as mu^alpha): the edge of the disk is darker and redder
   if (!hitsGround) {
     const float kSunRadius = 0.004653;
     float a = acos(clamp(dot(dir, sunDir), -1.0, 1.0)) / kSunRadius;
     if (a < 1.2) {
+      const vec3 kAlpha = vec3(0.397, 0.503, 0.652);
       float mu = sqrt(max(1.0 - a * a, 0.0));
-      float limb = 1.0 - 0.6 * (1.0 - mu);
+      vec3 limb = pow(vec3(max(mu, 1e-4)), kAlpha) * (kAlpha + 2.0) * 0.5; // normalized: the disk's mean is 1
       float edge = 1.0 - smoothstep(1.0 - 0.15, 1.0, a);
       vec3 sunT = sampleLut(pc.perFrame.texTransmittance, pc.perFrame.sampAtmosphere, transmittanceUv(r, sunDir.y));
-      L += sunT * edge * limb / (PI * kSunRadius * kSunRadius * 0.8);
+      L += sunT * edge * limb / (PI * kSunRadius * kSunRadius);
     }
   }
+  L = cloudsInFront(L, gl_FragCoord.xy * pc.perFrame.viewport.zw);
   vec3 x = L * pc.perFrame.skyLight.exposure.x;
   out_FragColor = vec4(x / (1.0 + max(x.r, max(x.g, x.b))), 1.0);
 }
@@ -2332,24 +3144,26 @@ void main() {
   mat4 viewProj = pc.perFrame.proj * view;
   mat4 light = pc.perFrame.light;
 
-  // rich meadow color palette
+  // meadow palette: measured blades, like the leaves (the diffuse albedo, the cuticle's sheen is the specular lobe: linear
+  // sRGB ~(0.06, 0.10, 0.015) at the tip, darker and older towards the base), authored display-referred (inverted through
+  // linearAlbedo()); a few dry, straw-colored blades
   vec3 baseColor, tipColor;
   if (cv < 0.3) {
-    float f = cv / 0.3; // dark green / emerald
-    baseColor = mix(vec3(0.03, 0.10, 0.02), vec3(0.05, 0.14, 0.02), f);
-    tipColor  = mix(vec3(0.15, 0.40, 0.05), vec3(0.25, 0.55, 0.10), f);
+    float f = cv / 0.3; // dark green
+    baseColor = mix(vec3(0.16, 0.23, 0.10), vec3(0.18, 0.26, 0.09), f);
+    tipColor  = mix(vec3(0.24, 0.33, 0.04), vec3(0.28, 0.37, 0.04), f);
   } else if (cv < 0.6) {
-    float f = (cv - 0.3) / 0.3; // bright green / spring
-    baseColor = mix(vec3(0.05, 0.14, 0.02), vec3(0.08, 0.13, 0.03), f);
-    tipColor  = mix(vec3(0.25, 0.55, 0.10), vec3(0.40, 0.65, 0.12), f);
+    float f = (cv - 0.3) / 0.3; // fresh green
+    baseColor = mix(vec3(0.18, 0.26, 0.09), vec3(0.20, 0.26, 0.09), f);
+    tipColor  = mix(vec3(0.28, 0.37, 0.04), vec3(0.30, 0.37, 0.07), f);
   } else if (cv < 0.85) {
-    float f = (cv - 0.6) / 0.25; // olive / warm green
-    baseColor = mix(vec3(0.08, 0.13, 0.03), vec3(0.12, 0.11, 0.04), f);
-    tipColor  = mix(vec3(0.40, 0.65, 0.12), vec3(0.50, 0.50, 0.15), f);
+    float f = (cv - 0.6) / 0.25; // olive
+    baseColor = mix(vec3(0.20, 0.26, 0.09), vec3(0.21, 0.26, 0.08), f);
+    tipColor  = mix(vec3(0.30, 0.37, 0.07), vec3(0.32, 0.37, 0.10), f);
   } else {
-    float f = (cv - 0.85) / 0.15; // dried golden / straw
-    baseColor = mix(vec3(0.12, 0.11, 0.04), vec3(0.18, 0.14, 0.05), f);
-    tipColor  = mix(vec3(0.55, 0.50, 0.18), vec3(0.70, 0.60, 0.25), f);
+    float f = (cv - 0.85) / 0.15; // drying: straw
+    baseColor = mix(vec3(0.21, 0.26, 0.08), vec3(0.26, 0.25, 0.10), f);
+    tipColor  = mix(vec3(0.32, 0.37, 0.10), vec3(0.47, 0.42, 0.24), f);
   }
   // seasons: grass dries out in late fall and winter and gets dusted with snow
   float season = pc.perFrame.season;
@@ -2392,9 +3206,15 @@ void main() {
 
     uint o = baseVertex + v;
     v_Color[o] = color;
-    v_AO[o] = mix(0.6, 1.0, t); // darker at the base
+    v_AO[o] = t; // the height in the canopy
     v_BendAmount[o] = windLen * bendFactor;
-    v_Normal[o] = normalize(faceNormal * widthScale * 0.3 + vec3(windDisplacement.x * 0.2, 1.0, windDisplacement.y * 0.2));
+    // the blade's own surface (its random orientation, not the camera-facing quad): the normal of the bent blade,
+    // rounded across its width (Wohllaib 2021); far away it tends to the average of the blades, the ground's normal
+    vec3 bladeSide = vec3(-bladeDir.y, 0.0, bladeDir.x);
+    vec3 tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
+    vec3 bladeN = normalize(cross(bladeSide, tangent) + bladeSide * (widthScale * 0.5));
+    bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
+    v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), smoothstep(8.0, 40.0, d)));
     v_WorldPos[o] = cam + rel;
     v_ShadowCoords[o] = light * vec4(rel, 1.0);
     gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
@@ -2427,25 +3247,45 @@ layout(push_constant) uniform constants {
 %AERIAL_FUNC%
 
 void main() {
-  vec3 N = normalize(v_Normal);
+  vec3 N = normalize(v_Normal + vec3(0.0, 1e-4, 0.0));
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
 
-  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+  float dist = length(pc.perFrame.cameraPos.xyz - v_WorldPos);
+  // a blade is two-sided: the side facing the camera reflects, the light from the other side comes through
+  if (dot(N, V) < 0.0 && dist < 40.0)
+    N = -N;
+  float NdotL = dot(N, L);
   vec3 a = linearAlbedo(v_Color);
+  vec3 aT = a * kLeafTransmission;
 
-  // the blades within a pixel face all directions: wrapped diffuse reflection, and the blades lit from behind transmit
-  // light like the leaves (more of them towards the sun; the tips are thinner)
-  float wrapDiffuse = max(0.0, (dot(N, L) + 0.4) / 1.4);
-  float trans = (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0)) * v_AO;
-  // bent blades shadow each other, the sky is hidden near the ground
-  float windAO = 1.0 - clamp(v_BendAmount * 0.6, 0.0, 0.35);
-  float ao = sampleSSAO() * v_AO * windAO * skyVisibility(v_WorldPos);
+  // the canopy: the blades above shade the ones below (Beer-Lambert in a turbid medium of randomly oriented blades,
+  // G = 0.5; a meadow's leaf area index ~2): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit);
+  // bent blades crowd closer to the ground. The shadow map holds the blades' shadows at a coarser scale: half of it here
+  // (the multisampled interpolants extrapolate outside the blade: clamped)
+  float above = 2.0 * (1.0 - clamp(v_AO, 0.0, 1.0)) * (1.0 + clamp(v_BendAmount * 0.8, 0.0, 0.5));
+  // the hotspot: with the sun behind the camera, the gaps a blade is seen through are the gaps the sun shines through
+  // (correlated gaps, Kuusk 1985: over the angular width of a blade across the canopy's depth)
+  float hotspot = 1.0 - exp(-acos(clamp(dot(L, V), -1.0, 1.0)) / 0.1);
+  float sunGap = exp(-0.25 * above / max(L.y, 0.1) * hotspot);
+  float skyGap = exp(-0.8 * above);
+  vec3 E0 = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) *
+            canopySunlight(v_WorldPos, 4.0, shadowMapWeight(v_ShadowCoords));
+  vec3 E = E0 * sunGap;
+  float ao = sampleSSAO() * skyGap * skyVisibility(v_WorldPos, 4.0);
+  // the sunlight the blades around reflect and transmit (one bounce, arriving from all sides): what the canopy
+  // intercepted above this height, spread over its leaf area
+  vec3 bounce = E0 * L.y * (1.0 - sunGap) * 0.5 * (a + aT);
+  vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + bounce * a;
 
-  // the sheen of the blades, faded out once they get thinner than a pixel (it would sparkle)
-  float sheen = 0.3 * (1.0 - smoothstep(8.0, 30.0, length(pc.perFrame.cameraPos.xyz - v_WorldPos)));
-  vec3 color = (E * (a * wrapDiffuse * v_AO * windAO + a * kLeafTransmission * trans) + a * skyIrradiance(N) * ao) / PI +
-               E * specularGGX(N, V, L, 0.6, 0.04) * sheen;
+  // the waxy cuticle reflects the sun and the sky; the sun's highlights fade once the blades get thinner than a pixel. The
+  // sky seen in reflection is behind the blades around: the canopy's gap fraction along the reflected direction
+  vec3 R = reflect(-V, N);
+  float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyVisibility(v_WorldPos, 4.0);
+  float roughness = mix(0.4, 0.7, smoothstep(8.0, 40.0, dist));
+  float sheen = 1.0 - smoothstep(8.0, 30.0, dist);
+  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
+               E * specularGGX(N, V, L, roughness, 0.04) * sheen + skySpecular(N, V, roughness, 0.04, 1.0) * specGap;
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
 )";
@@ -2716,9 +3556,14 @@ layout (location=6) out float v_HeightAboveBase;
 layout (location=7) flat out uint v_Species;
 layout (location=8) flat out float v_StemRadius;
 layout (location=9) flat out vec2 v_Fade; // x = opacity, y = rotation of the coverage samples
+layout (location=10) flat out uvec4 v_Crown;  // see crownSunlight()
+layout (location=11) flat out vec4 v_Sphere;
+layout (location=12) flat out vec4 v_Frame;
 
 %PER_FRAME%
 %TREE_COMMON%
+%CONSTS%
+%IMPOSTOR_FUNC%
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
@@ -2731,6 +3576,21 @@ layout(push_constant) uniform constants {
   TreeDraws draws; // indexed by gl_DrawID
   uint animStride; // segments per animation variant
 } pc;
+
+// the crown's self-shadowing beyond the shadow map (see crownSunlight()): the forest instances use their prototype's
+// impostor atlases; the field trees and the bake have none
+void crownOut(uint instIndex, TreeInstance inst, out uvec4 crown, out vec4 sphere, out vec4 frame) {
+  crown = uvec4(0u);
+  sphere = vec4(0.0, 0.0, 0.0, 1.0);
+  frame = vec4(1.0, 0.0, 0.0, 0.0);
+  if (instIndex >= kNearSlots * kMaxNearTrees)
+    return;
+  ForestProto proto = ForestProtos(pc.perFrame.forestProtos).protos[instProto(inst)];
+  float scale = inst.posScale.w;
+  crown = uvec4(proto.tex.x, proto.tex.z, impostorSunFrame(instInverseRotate(inst, normalize(pc.perFrame.lightDir.xyz))), 1u);
+  sphere = vec4(instTransform(inst, proto.sphere.xyz) - pc.perFrame.cameraPos.xyz, proto.sphere.w * scale);
+  frame = vec4(inst.rot, uintBitsToFloat(proto.tex.w) / scale, 0.0);
+}
 
 void main() {
   TreeDraw d = pc.draws.draws[gl_DrawID];
@@ -2793,6 +3653,7 @@ void main() {
   v_Species = uint(tree.base.w + 0.5);
   v_StemRadius = s.stemRadius;
   v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
+  crownOut(d.instFirst + uint(gl_InstanceIndex) / d.count, inst, v_Crown, v_Sphere, v_Frame);
   gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
 )";
@@ -2809,6 +3670,9 @@ layout (location=6) in float v_HeightAboveBase;
 layout (location=7) flat in uint v_Species;
 layout (location=8) flat in float v_StemRadius;
 layout (location=9) flat in vec2 v_Fade;
+layout (location=10) flat in uvec4 v_Crown;
+layout (location=11) flat in vec4 v_Sphere;
+layout (location=12) flat in vec4 v_Frame;
 layout (location=0) out vec4 out_FragColor;
 #ifdef IMPOSTOR_BAKE
 layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
@@ -2825,6 +3689,7 @@ layout(push_constant) uniform constants {
 %AERIAL_FUNC%
 %NOISE_FUNC%
 %COVERAGE_FUNC%
+%CROWN_FUNC%
 
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple
 float barkHeight(vec2 p, float period, uint species) {
@@ -2902,10 +3767,22 @@ void main() {
   return;
 #endif
 
-  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
-  float ao = sampleSSAO() * v_AO * mix(0.6, 1.0, h) * skyVisibility(v_WorldPos);
+  float laiAbove = canopyLaiAbove(v_WorldPos, 2.0);
+  vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlight(laiAbove, 0.0);
+  float crownAO = v_AO * mix(0.6, 1.0, h);
+  // as the leaves: the shadow map up close, the crown's deep opacity map and the canopy around beyond it
+  float w = shadowMapWeight(v_ShadowCoords);
+  float crown = 1.0, crownPath;
+  if (w < 1.0)
+    crown = v_Crown.w != 0u ? crownSunlight(v_Crown, v_Sphere, v_Frame.xyz, v_WorldPos - pc.perFrame.cameraPos.xyz, crownPath)
+                            : crownSunStatistics(crownAO);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) * mix(crown, 1.0, w) * canopySunlight(laiAbove, w);
+  float ao = sampleSSAO() * crownAO * skyVisibility(v_WorldPos) * exp(-0.8 * laiAbove);
   vec3 a = linearAlbedo(albedo);
-  vec3 color = a / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N) * ao) + E * specularGGX(N, V, L, mix(0.8, 0.5, snowCover), 0.04);
+  float roughness = mix(0.8, 0.5, snowCover);
+  // bark inside a crown: also the green light its leaves scatter
+  vec3 color = a / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N) * multiBounceAO(ao, a) + crownBounce(sunOpen, crownAO)) +
+               E * specularGGX(N, V, L, roughness, 0.04) + skySpecular(N, V, roughness, 0.04, ao);
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
 )";
@@ -2921,11 +3798,16 @@ layout (location=5) flat out uint v_Shape;
 layout (location=6) flat out uint v_Kind;
 layout (location=7) out float v_AO;
 layout (location=8) flat out vec2 v_Fade; // x = opacity, y = rotation of the coverage samples
+layout (location=9) flat out uvec4 v_Crown;   // see crownSunlight()
+layout (location=10) flat out vec4 v_Sphere;
+layout (location=11) flat out vec4 v_Frame;
 
 %PER_FRAME%
 %WIND_FUNC%
 %TREE_COMMON%
 %LEAF_SHAPE%
+%CONSTS%
+%IMPOSTOR_FUNC%
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
@@ -2939,16 +3821,35 @@ layout(push_constant) uniform constants {
   uint animStride; // segments per animation variant
 } pc;
 
-// species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple
+// the crown's self-shadowing beyond the shadow map (see crownSunlight()): the forest instances use their prototype's
+// impostor atlases; the field trees and the bake have none
+void crownOut(uint instIndex, TreeInstance inst, out uvec4 crown, out vec4 sphere, out vec4 frame) {
+  crown = uvec4(0u);
+  sphere = vec4(0.0, 0.0, 0.0, 1.0);
+  frame = vec4(1.0, 0.0, 0.0, 0.0);
+  if (instIndex >= kNearSlots * kMaxNearTrees)
+    return;
+  ForestProto proto = ForestProtos(pc.perFrame.forestProtos).protos[instProto(inst)];
+  float scale = inst.posScale.w;
+  crown = uvec4(proto.tex.x, proto.tex.z, impostorSunFrame(instInverseRotate(inst, normalize(pc.perFrame.lightDir.xyz))), 1u);
+  sphere = vec4(instTransform(inst, proto.sphere.xyz) - pc.perFrame.cameraPos.xyz, proto.sphere.w * scale);
+  frame = vec4(inst.rot, uintBitsToFloat(proto.tex.w) / scale, 0.0);
+}
+
+// species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple. The summer colors are measured green leaves: PROSPECT /
+// LOPEX spectra through the CIE observer give a linear sRGB reflectance of ~(0.08, 0.12, 0.04), of which ~0.02 at every
+// wavelength is the waxy cuticle's surface reflection (Bousquet et al. 2005), rendered by the specular lobe: the diffuse
+// albedo is the rest, ~(0.06, 0.1, 0.015). Authored display-referred, i.e. inverted through linearAlbedo(); oak and
+// spruce darker, birch lighter
 vec3 seasonalLeafColor(int species, float S, float cv) {
   vec3 summer;
-  if (species == 0)      summer = mix(vec3(0.14, 0.28, 0.05), vec3(0.26, 0.42, 0.08), cv);
-  else if (species == 1) summer = mix(vec3(0.16, 0.34, 0.06), vec3(0.30, 0.48, 0.09), cv);
-  else if (species == 2) summer = mix(vec3(0.24, 0.44, 0.08), vec3(0.38, 0.56, 0.12), cv);
-  else if (species == 3) summer = mix(vec3(0.07, 0.18, 0.10), vec3(0.12, 0.26, 0.14), cv);
-  else                   summer = mix(vec3(0.18, 0.36, 0.07), vec3(0.30, 0.50, 0.10), cv);
+  if (species == 0)      summer = mix(vec3(0.22, 0.30, 0.03), vec3(0.27, 0.34, 0.03), cv);
+  else if (species == 1) summer = mix(vec3(0.23, 0.32, 0.03), vec3(0.28, 0.36, 0.03), cv);
+  else if (species == 2) summer = mix(vec3(0.27, 0.36, 0.03), vec3(0.31, 0.39, 0.03), cv);
+  else if (species == 3) summer = mix(vec3(0.16, 0.24, 0.14), vec3(0.21, 0.27, 0.17), cv);
+  else                   summer = mix(vec3(0.24, 0.33, 0.03), vec3(0.28, 0.37, 0.03), cv);
   if (species == 3) return summer;
-  vec3 spring = summer * 0.55 + vec3(0.17, 0.24, 0.02);
+  vec3 spring = summer * 0.7 + vec3(0.12, 0.15, 0.0); // young leaves: lighter, yellower
   vec3 fall;
   if (species == 0)      fall = mix(vec3(0.40, 0.22, 0.06), vec3(0.55, 0.36, 0.08), cv);
   else if (species == 1) fall = mix(vec3(0.70, 0.08, 0.03), vec3(0.88, 0.42, 0.04), cv);
@@ -3051,6 +3952,7 @@ void main() {
   v_Kind = leaf.kind;
   v_AO = leaf.ao;
   v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
+  crownOut(d.instFirst + uint(gl_InstanceIndex) / d.count, inst, v_Crown, v_Sphere, v_Frame);
   gl_Position = pc.perFrame.proj * view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
 )";
@@ -3066,6 +3968,9 @@ layout (location=5) flat in uint v_Shape;
 layout (location=6) flat in uint v_Kind;
 layout (location=7) in float v_AO;
 layout (location=8) flat in vec2 v_Fade;
+layout (location=9) flat in uvec4 v_Crown;
+layout (location=10) flat in vec4 v_Sphere;
+layout (location=11) flat in vec4 v_Frame;
 layout (location=0) out vec4 out_FragColor;
 #ifdef IMPOSTOR_BAKE
 layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
@@ -3088,6 +3993,7 @@ layout(push_constant) uniform constants {
 %AERIAL_FUNC%
 %NOISE_FUNC%
 %COVERAGE_FUNC%
+%CROWN_FUNC%
 
 void main() {
 #ifndef IMPOSTOR_BAKE
@@ -3116,10 +4022,12 @@ void main() {
     out_Depth = vec2(gl_FragCoord.z, 0.0);
     return;
 #endif
-    vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+    vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) *
+             canopySunlight(v_WorldPos, 2.0, shadowMapWeight(v_ShadowCoords));
     vec3 a = linearAlbedo(albedo);
-    float ao = v_AO * skyVisibility(v_WorldPos);
-    vec3 color = a / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N) * ao) + E * specularGGX(N, V, L, 0.3, 0.04);
+    float ao = v_AO * skyVisibility(v_WorldPos, 2.0);
+    vec3 color = a / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N) * multiBounceAO(ao, a)) +
+                 E * specularGGX(N, V, L, 0.3, 0.04) + skySpecular(N, V, 0.3, 0.04, ao);
     out_FragColor = vec4(outputRadiance(color, v_WorldPos), alpha);
     return;
   }
@@ -3139,6 +4047,18 @@ void main() {
   if (alpha < 0.02) discard;
 
   vec3 N = normalize(v_Normal);
+  // leaves are not flat: they curl across their width (folded along the midrib), so the light and the sky's reflection
+  // sweep across them; the leaf's width axis in the world from the screen-space derivatives
+  if (!needles) {
+    vec3 dpx = dFdx(v_WorldPos), dpy = dFdy(v_WorldPos);
+    vec2 dlx = dFdx(v_Local), dly = dFdy(v_Local);
+    float det = dlx.x * dly.y - dlx.y * dly.x;
+    vec3 side = (dpx * dly.y - dpy * dlx.y) * (abs(det) > 1e-12 ? 1.0 / det : 0.0);
+    side -= N * dot(side, N);
+    float len = length(side);
+    if (len > 1e-6)
+      N = normalize(N + side / len * clamp(v_Local.x * 2.0, -1.0, 1.0) * 0.5);
+  }
   bool backFace = dot(N, V) < 0.0;
   if (backFace) N = -N;
 
@@ -3169,16 +4089,33 @@ void main() {
   return;
 #endif
 
-  // thin leaves: diffuse reflection on the lit side, diffuse transmission (yellower, forward scattered) from behind
+  // thin leaves: diffuse reflection on the lit side, diffuse transmission (yellower, partly forward scattered) from behind;
+  // the sky through the gaps of the crown (v_AO); the waxy cuticle (n ~ 1.5) reflects the sun and the sky
   float NdotL = dot(N, L);
   vec3 a = linearAlbedo(albedo);
   vec3 aT = a * kLeafTransmission;
-  float trans = (pow(max(dot(-L, V), 0.0), 4.0) * 0.35 + 0.45) * max(-NdotL, 0.0);
-  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
-  float ao = sampleSSAO() * v_AO * skyVisibility(v_WorldPos);
-  vec3 sky = skyIrradiance(N) * a + skyIrradiance(-N) * aT * 0.5;
-  float spec = backFace ? 0.0 : specularGGX(N, V, L, 0.5, 0.04) * 0.6 * (1.0 - 0.5 * vein);
-  vec3 color = (E * (a * max(NdotL, 0.0) + aT * trans) + sky * ao) / PI + E * spec;
+  float laiAbove = canopyLaiAbove(v_WorldPos, 2.0);
+  vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlight(laiAbove, 0.0); // reaching this crown
+  // the crown's own leaves and the trees around: the shadow map up close; beyond it, the crown's deep opacity map (the
+  // field trees: the statistics of their sky visibility) and the forest canopy around
+  float w = shadowMapWeight(v_ShadowCoords);
+  float crown = 1.0, crownPath;
+  if (w < 1.0)
+    crown = v_Crown.w != 0u ? crownSunlight(v_Crown, v_Sphere, v_Frame.xyz, v_WorldPos - pc.perFrame.cameraPos.xyz, crownPath)
+                            : crownSunStatistics(v_AO);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) * mix(crown, 1.0, w) * canopySunlight(laiAbove, w);
+  float ao = sampleSSAO() * v_AO * skyVisibility(v_WorldPos) * exp(-0.8 * laiAbove);
+  // the sky through the gaps, and the sunlight the leaves around scatter (onto both sides)
+  vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + crownBounce(sunOpen, v_AO) * (a + aT);
+  // rougher once a leaf is a few pixels; a spray of needles faces every way: no coherent reflection off its card
+  float roughness = needles ? 0.9 : mix(0.5, 0.7, clamp(px * 4.0, 0.0, 1.0)) + 0.1 * vein;
+  // the needles of a shoot shade and mask each other (a shoot's silhouette is ~half its needle area): only a fraction of
+  // their surfaces reflect towards the camera
+  vec3 spec = backFace ? vec3(0.0)
+                       : (E * specularGGX(N, V, L, roughness, 0.04) +
+                          skySpecular(N, V, roughness, 0.04, 1.0) * canopySpecularOcclusion(ao, reflect(-V, N))) *
+                             (needles ? 0.25 : 1.0);
+  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI + spec;
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), alpha);
 }
 )";
@@ -3222,10 +4159,12 @@ void main() {
 }
 )";
 
-// Shared GLSL: hemi-octahedral impostor views (injected as %IMPOSTOR_FUNC%); mirrored by the C++ baking code
+// Shared GLSL: hemi-octahedral impostor views (injected as %IMPOSTOR_FUNC%; needs %CONSTS%); mirrored by the C++ baking
+// code
 const char* codeImpostorFunc = R"(
 #ifndef IMPOSTOR_FUNC_GLSL
 #define IMPOSTOR_FUNC_GLSL
+%CONSTS%
 // maps the upper hemisphere to [0..1]^2: the center is the view from above, the border the views from the horizon
 vec2 hemiOctEncode(vec3 d) {
   vec2 p = d.xz / (abs(d.x) + abs(d.y) + abs(d.z));
@@ -3243,6 +4182,55 @@ void frameBasis(vec3 d, out vec3 right, out vec3 up) {
   right = abs(d.y) > 0.999 ? vec3(1.0, 0.0, 0.0) : normalize(cross(vec3(0.0, 1.0, 0.0), d));
   up = cross(d, right);
 }
+
+// the baked view closest to the sun (its index), sunLocal = the direction towards the sun in the frame of the tree
+uint impostorSunFrame(vec3 sunLocal) {
+  uvec2 f = uvec2(round(hemiOctEncode(normalize(vec3(sunLocal.x, max(sunLocal.y, 0.0), sunLocal.z) + vec3(0.0, 1e-4, 0.0))) *
+                        float(kImpostorFrames - 1u)));
+  return f.x + f.y * kImpostorFrames;
+}
+#endif
+)";
+
+// Shared GLSL: a crown's self-shadowing from its impostor atlases (injected as %CROWN_FUNC%; fragment shaders, needs
+// kTextures2D[], kSamplers[], pc.perFrame). The prototype's baked view closest to the sun is a deep opacity map of the
+// crown (Kim and Neumann 2001): the depth of its sunlit leaves (blurred by a coarser mip: the light also gets in sideways)
+// and their coverage. The sunlight reaching a point inside has crossed the foliage between them, a turbid medium
+// (Beer-Lambert with the crown's mean extinction). The shadow map draws this up close only; this takes over beyond it, for
+// the geometry and the impostors alike.
+const char* codeCrownFunc = R"(
+#ifndef CROWN_FUNC_GLSL
+#define CROWN_FUNC_GLSL
+%CONSTS%
+%IMPOSTOR_FUNC%
+// crown: x = coverage atlas, y = depth atlas, z = the view closest to the sun, w = 1 for a prototype (else no atlases);
+// sphere = camera-relative center and radius; frame: xy = rotation around Y (cos, sin), z = the crown's extinction (1/m);
+// X = camera-relative position. Returns the attenuation; path = the distance through the crown towards the sun
+float crownSunlight(uvec4 crown, vec4 sphere, vec3 frame, vec3 X, out float path) {
+  path = 0.0;
+  if (crown.w == 0u)
+    return 1.0;
+  vec3 x = X - sphere.xyz;
+  x = vec3(frame.x * x.x - frame.y * x.z, x.y, frame.y * x.x + frame.x * x.z); // into the frame of the tree
+  float R = sphere.w;
+  uint n = kImpostorFrames;
+  vec2 cell = vec2(crown.z % n, crown.z / n);
+  vec3 d = hemiOctDecode(cell / float(n - 1u));
+  vec3 fr, fu;
+  frameBasis(d, fr, fu);
+  vec2 uv = vec2(dot(x, fr), -dot(x, fu)) / (2.0 * R) + 0.5;
+  if (any(lessThan(uv, vec2(0.0))) || any(greaterThan(uv, vec2(1.0))))
+    return 1.0;
+  float border = 2.5 / float(kImpostorFrameRes);
+  vec2 t = (cell + clamp(uv, border, 1.0 - border)) / float(n);
+  uint samp = pc.perFrame.sampImpostor;
+  float cov = textureLod(nonuniformEXT(sampler2D(kTextures2D[crown.x], kSamplers[samp])), t, 2.0).a;
+  float dep = textureLod(nonuniformEXT(sampler2D(kTextures2D[crown.y], kSamplers[samp])), t, 2.0).x;
+  float lit = (0.5 - dep / max(cov, 1.0 / 255.0)) * 2.0 * R; // the sunlit leaves along d, from the center
+  path = max(lit - dot(x, d), 0.0);
+  // the gaps (cov < 1) let the sun through
+  return 1.0 - clamp(cov, 0.0, 1.0) * (1.0 - exp(-frame.z * path));
+}
 #endif
 )";
 
@@ -3258,6 +4246,12 @@ layout (location=4) flat out uvec4 v_Frames;  // xyz = views, w = rotation of th
 layout (location=5) flat out uvec4 v_Tex;     // atlases
 layout (location=6) flat out vec4 v_Inst;     // xy = rotation, z = opacity of the geometry (cross-fade), w = opacity
 layout (location=7) flat out float v_Radius;  // scaled bounding sphere radius
+layout (location=8) flat out vec4 v_Center;   // xyz = camera-relative center of the sphere, w = extinction of the crown
+layout (location=9) flat out uint v_SunFrame; // the view closest to the sun
+layout (location=10) flat out vec3 v_Ground;  // under the tree: x = height of the ground, y = canopy cover, z = sky visibility
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
 
 %PER_FRAME%
 %TREE_COMMON%
@@ -3271,6 +4265,8 @@ layout(push_constant) uniform constants {
   uint samp;
   uint shadowPass; // the cards face the sun, orthographic
 } pc;
+
+%LANDSCAPE_FUNC%
 
 void main() {
   TreeInstance inst = pc.inst.instances[gl_InstanceIndex];
@@ -3325,6 +4321,13 @@ void main() {
   v_Tex = proto.tex;
   v_Inst = vec4(inst.rot, inst.fade, float(inst.bits >> 24u) / 255.0);
   v_Radius = R;
+  v_Center = vec4(center, uintBitsToFloat(proto.tex.w) / scale);
+  v_SunFrame = impostorSunFrame(instInverseRotate(inst, L));
+  // the maps of the landscape under the tree, once per tree instead of per pixel
+  vec2 xz = inst.posScale.xz;
+  v_Ground = vec3(landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, xz).r,
+                  landscapeMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, xz).g,
+                  mix(0.3, 1.0, landscapeMap(pc.perFrame.texSkyVisibility, pc.perFrame.texSkyVisibilityFar, xz).r));
   v_Pos = center + instRotate(inst, card);
   gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(v_Pos, 1.0);
 }
@@ -3342,6 +4345,9 @@ layout (location=4) flat in uvec4 v_Frames;
 layout (location=5) flat in uvec4 v_Tex;
 layout (location=6) flat in vec4 v_Inst;
 layout (location=7) flat in float v_Radius;
+layout (location=8) flat in vec4 v_Center;
+layout (location=9) flat in uint v_SunFrame;
+layout (location=10) flat in vec3 v_Ground;
 #ifdef SHADOW_PASS
 layout (depth_greater) out float gl_FragDepth; // the card is in front of the tree (closer to the sun)
 #else
@@ -3364,6 +4370,7 @@ layout(push_constant) uniform constants {
 %SHADOW_FUNC%
 %AERIAL_FUNC%
 %COVERAGE_FUNC%
+%CROWN_FUNC%
 #endif
 
 void main() {
@@ -3432,10 +4439,20 @@ void main() {
   float NdotL = dot(N, L);
   vec3 a = linearAlbedo(base);
   vec3 aT = a * kLeafTransmission * translucency;
-  float trans = (pow(max(dot(-L, V), 0.0), 4.0) * 0.35 + 0.45) * max(-NdotL, 0.0);
-  vec3 E = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * shadow(pc.perFrame.light * vec4(X + L * (0.15 * R), 1.0));
-  vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT * 0.5) * skyVisibility(X + pc.perFrame.cameraPos.xyz);
-  vec3 color = (E * (a * max(NdotL, 0.0) + aT * trans) + sky * ao) / PI + E * specularGGX(N, V, L, 0.5, 0.04) * 0.3;
+  // the other trees: the shadow map (tested beyond the crown's own sunlit leaves) up close, the canopy around further away
+  float path;
+  float self = crownSunlight(uvec4(v_Tex.x, v_Tex.z, v_SunFrame, 1u), vec4(v_Center.xyz, R), vec3(v_Inst.xy, v_Center.w), X, path);
+  vec4 sc = pc.perFrame.light * vec4(X + L * (path + 0.15 * R), 1.0);
+  float laiAbove = canopyAbove(2.0, v_Ground.y, X.y + pc.perFrame.cameraPos.y - v_Ground.x);
+  vec3 sunOpen = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * canopySunlight(laiAbove, 0.0);
+  vec3 E = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * self * shadow(sc) * canopySunlight(laiAbove, shadowMapWeight(sc));
+  float crownAO = ao;
+  ao *= v_Ground.z * exp(-0.8 * laiAbove); // skyVisibility(), with the maps from the vertex shader
+  vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + crownBounce(sunOpen, crownAO) * (a + aT);
+  // the leaves of a texel face many ways: rougher than a single leaf
+  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
+               E * specularGGX(N, V, L, 0.65, 0.04) * translucency +
+               skySpecular(N, V, 0.65, 0.04, 1.0) * canopySpecularOcclusion(ao, reflect(-V, N)) * translucency;
   out_FragColor = vec4(outputRadiance(color, X + pc.perFrame.cameraPos.xyz), 1.0);
 #endif
 }
@@ -3703,8 +4720,22 @@ struct PerFrame {
   uint32_t texAerialTransmittance;
   uint32_t texSkyShadow;
   uint64_t skyLight;
+  uint64_t clouds;
+  uint64_t forestProtos;
+  uint32_t sampImpostor;
+  uint32_t pad;
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 8);
+static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 32);
+
+// mirrors Clouds in codeCloudParams
+struct CloudParams {
+  vec4 layer;
+  vec4 wind;
+  vec4 shadow;
+  vec4 cirrus;
+  uint32_t texShape, texDetail, sampRepeat, texShadow, texCloud, texCloudDepth, sampClamp, pad;
+};
+static_assert(sizeof(CloudParams) == 96);
 // the impostor bake keeps an array of them: buffer references need 16-byte alignment
 constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
 
@@ -4867,39 +5898,110 @@ class TreeBuilder {
   std::uniform_real_distribution<float> dist01_{0.0f, 1.0f};
 };
 
-// canopy occlusion: elements deep inside the crown receive less skylight
-static void computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels],
+// canopy occlusion: the share of the sky each element sees through the crown. The leaves are splatted into a grid of
+// leaf area density; rays over the upper hemisphere (cosine-weighted) gather the optical depth of the foliage, Beer-Lambert
+// with randomly oriented leaves (G = 0.5, Monsi and Saeki 1953; the turbid-medium model of canopy radiative transfer).
+// Returns the mean extinction coefficient of the crown (1/m): G * leaf area / crown volume (the 1 m cells with leaves)
+static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels],
                             const size_t (&segStart)[kMaxStemLevels],
                             std::vector<TreeLeaf>& leaves,
                             size_t leafStart) {
-  vec3 center(0.0f);
-  uint32_t count = 0;
+  if (leafStart >= leaves.size())
+    return 0.0f;
+  constexpr float kVoxel = 0.3f; // m
+  constexpr float kLeafArea = 0.4f; // one side of a leaf, relative to its length squared
+  vec3 lo(FLT_MAX), hi(-FLT_MAX);
   for (size_t i = leafStart; i < leaves.size(); i++) {
-    center += leaves[i].pos;
-    count++;
+    lo = glm::min(lo, leaves[i].pos - vec3(leaves[i].size));
+    hi = glm::max(hi, leaves[i].pos + vec3(leaves[i].size));
   }
-  if (!count)
-    return;
-  center /= float(count);
-  float sumSq = 0.0f;
-  for (size_t i = leafStart; i < leaves.size(); i++) {
-    const vec3 d = leaves[i].pos - center;
-    sumSq += glm::dot(d, d);
-  }
-  const float crownRadius = std::max(sqrtf(sumSq / float(count)), 0.1f);
-  auto ao = [&](const vec3& p) {
-    const float d = glm::length(p - center) / crownRadius;
-    const float upper = glm::clamp((p.y - center.y) / crownRadius * 0.5f + 0.5f, 0.0f, 1.0f);
-    return glm::mix(0.45f, 1.0f, glm::smoothstep(0.1f, 1.1f, d)) * glm::mix(0.85f, 1.0f, upper);
+  const glm::ivec3 dim = glm::clamp(glm::ivec3(glm::ceil((hi - lo) / kVoxel)), glm::ivec3(1), glm::ivec3(128));
+  const vec3 cell = (hi - lo) / vec3(dim);
+  std::vector<float> lad(size_t(dim.x) * dim.y * dim.z, 0.0f); // m2 of leaves per m3
+  auto index = [&](const vec3& p, size_t& idx) {
+    const glm::ivec3 c = glm::ivec3(glm::floor((p - lo) / cell));
+    if (glm::any(glm::lessThan(c, glm::ivec3(0))) || glm::any(glm::greaterThanEqual(c, dim)))
+      return false;
+    idx = (size_t(c.z) * dim.y + c.y) * dim.x + c.x;
+    return true;
   };
-  for (size_t i = leafStart; i < leaves.size(); i++)
-    leaves[i].ao = ao(leaves[i].pos);
-  for (uint32_t l = 0; l != kMaxStemLevels; l++) {
-    for (size_t i = segStart[l]; i < segments[l].size(); i++) {
-      segments[l][i].ao0 = ao(segments[l][i].p0);
-      segments[l][i].ao1 = ao(segments[l][i].p1);
-    }
+  const float cellVolume = cell.x * cell.y * cell.z;
+  for (size_t i = leafStart; i < leaves.size(); i++) {
+    size_t idx;
+    if (index(leaves[i].pos, idx))
+      lad[idx] += kLeafArea * leaves[i].size * leaves[i].size / cellVolume;
   }
+  // cosine-weighted directions over the upper hemisphere (Hammersley)
+  constexpr uint32_t kRays = 24;
+  vec3 dirs[kRays];
+  for (uint32_t i = 0; i != kRays; i++) {
+    const float u = (float(i) + 0.5f) / float(kRays);
+    uint32_t bits = i;
+    bits = (bits << 16u) | (bits >> 16u);
+    bits = ((bits & 0x55555555u) << 1u) | ((bits & 0xAAAAAAAAu) >> 1u);
+    bits = ((bits & 0x33333333u) << 2u) | ((bits & 0xCCCCCCCCu) >> 2u);
+    bits = ((bits & 0x0F0F0F0Fu) << 4u) | ((bits & 0xF0F0F0F0u) >> 4u);
+    bits = ((bits & 0x00FF00FFu) << 8u) | ((bits & 0xFF00FF00u) >> 8u);
+    const float phi = 2.0f * glm::pi<float>() * float(bits) * 2.3283064e-10f;
+    const float r = sqrtf(u);
+    dirs[i] = vec3(r * cosf(phi), sqrtf(1.0f - u), r * sinf(phi));
+  }
+  const float step = std::min(cell.x, std::min(cell.y, cell.z));
+  auto ao = [&](const vec3& p) {
+    float sum = 0.0f;
+    for (const vec3& d : dirs) {
+      float tau = 0.0f;
+      for (float t = 0.5f * kVoxel; tau < 8.0f; t += step) {
+        size_t idx;
+        const vec3 q = p + d * t;
+        if (glm::any(glm::lessThan(q, lo)) || glm::any(glm::greaterThan(q, hi)))
+          break;
+        if (index(q, idx))
+          tau += 0.5f * lad[idx] * step;
+      }
+      sum += expf(-tau);
+    }
+    return sum / float(kRays);
+  };
+  // in parallel: every thread takes every n-th element
+  const uint32_t numThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+  std::vector<std::thread> threads;
+  for (uint32_t k = 0; k != numThreads; k++) {
+    threads.emplace_back([&, k]() {
+      for (size_t i = leafStart + k; i < leaves.size(); i += numThreads)
+        leaves[i].ao = ao(leaves[i].pos);
+      for (uint32_t l = 0; l != kMaxStemLevels; l++) {
+        for (size_t i = segStart[l] + k; i < segments[l].size(); i += numThreads) {
+          segments[l][i].ao0 = ao(segments[l][i].p0);
+          segments[l][i].ao1 = ao(segments[l][i].p1);
+        }
+      }
+    });
+  }
+  for (std::thread& t : threads)
+    t.join();
+  float leafArea = 0.0f;
+  std::unordered_set<uint64_t> crownCells;
+  for (size_t i = leafStart; i < leaves.size(); i++) {
+    leafArea += kLeafArea * leaves[i].size * leaves[i].size;
+    const glm::ivec3 c = glm::ivec3(glm::floor(leaves[i].pos - lo)) & 0xFFFF;
+    crownCells.insert(uint64_t(c.x) | (uint64_t(c.y) << 16u) | (uint64_t(c.z) << 32u));
+  }
+  const float extinction = 0.5f * leafArea / float(crownCells.size());
+  if (getenv("GRASSFIELD_AO_STATS")) {
+    float mean = 0.0f, mn = 1.0f;
+    for (size_t i = leafStart; i < leaves.size(); i++) {
+      mean += leaves[i].ao;
+      mn = std::min(mn, leaves[i].ao);
+    }
+    float area = 0.0f;
+    for (size_t i = leafStart; i < leaves.size(); i++)
+      area += kLeafArea * leaves[i].size * leaves[i].size;
+    const float crown = (hi.x - lo.x) * (hi.z - lo.z) * 0.785f;
+    LLOGL("Canopy: %u leaves, LAI %.1f, sky visibility mean %.2f min %.2f, extinction %.2f/m\n",
+          uint32_t(leaves.size() - leafStart), area / crown, mean / float(leaves.size() - leafStart), mn, extinction);
+  }
+  return extinction;
 }
 
 // snow cover as a function of the season [0..4)
@@ -4925,10 +6027,11 @@ VULKAN_APP_MAIN {
   lvk::IContext* ctx = app.ctx_.get();
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
+  // --clouds <coverage 0..1> --no-clouds
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
-  float sunElevation = 63.0f; // degrees from horizontal
+  float sunElevation = 30.0f; // degrees from horizontal
   float sunAzimuth = 53.0f; // degrees around Y axis
   float exposure = 6.0f;
   bool autoExposure = true;
@@ -4936,6 +6039,8 @@ VULKAN_APP_MAIN {
   bool logTimings = false; // print the GPU pass timings every 120 frames
   bool noGrass = false;
   bool noForest = false;
+  bool cloudsEnabled = true;
+  float cloudCoverage = 0.45f;
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--camera-preset") && i + 1 < argc)
       initialPreset = atoi(argv[++i]);
@@ -4951,6 +6056,10 @@ VULKAN_APP_MAIN {
     } else if (!strcmp(argv[i], "--exposure") && i + 1 < argc) {
       exposure = (float)atof(argv[++i]);
       autoExposure = false;
+    } else if (!strcmp(argv[i], "--clouds") && i + 1 < argc) {
+      cloudCoverage = (float)atof(argv[++i]);
+    } else if (!strcmp(argv[i], "--no-clouds")) {
+      cloudsEnabled = false;
     } else if (!strcmp(argv[i], "--no-grass"))
       noGrass = true;
     else if (!strcmp(argv[i], "--no-forest"))
@@ -4972,11 +6081,16 @@ VULKAN_APP_MAIN {
         {"%LEAF_SHAPE%", codeLeafShape},
         {"%HASH_FUNC%", codeHashFunc},
         {"%ATMOSPHERE_FUNC%", codeAtmosphereFunc},
+        {"%SKY_LIGHT%", codeSkyLight},
+        {"%CLOUD_PARAMS%", codeCloudParams},
+        {"%CLOUD_FUNC%", codeCloudFunc},
         {"%AERIAL_FUNC%", codeAerialFunc},
+        {"%LANDSCAPE_FUNC%", codeLandscapeFunc},
         {"%GRASS_FUNC%", codeGrassFunc},
         {"%GRASS_PC%", codeGrassPC},
         {"%COVERAGE_FUNC%", codeCoverageFunc},
         {"%IMPOSTOR_FUNC%", codeImpostorFunc},
+        {"%CROWN_FUNC%", codeCrownFunc},
         {"%CONSTS%", shaderConstants.c_str()},
     };
     std::string s(src);
@@ -5201,6 +6315,7 @@ VULKAN_APP_MAIN {
   uint32_t protoLeafBucket[kNumForestProtos][kLodBuckets] = {}; // leaves drawn per distance bucket (sorted by LOD order)
   float protoLevelRadius[kMaxStemLevels] = {}; // thickest stem of every level over all prototypes
   vec4 protoSphere[kNumForestProtos] = {};
+  float protoExtinction[kNumForestProtos] = {}; // mean extinction of the crown (1/m), for the impostors' self-shadowing
   {
     std::mt19937 treeRng(123);
     std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
@@ -5286,7 +6401,7 @@ VULKAN_APP_MAIN {
 
       TreeBuilder builder(sp, (uint32_t)treeInfos.size(), treeRng, segmentsByLevel, treeLeaves);
       const float height = builder.build(vec3(0.0f));
-      computeCanopyAO(segmentsByLevel, segStart, treeLeaves, leafStart);
+      protoExtinction[p] = computeCanopyAO(segmentsByLevel, segStart, treeLeaves, leafStart);
       treeInfos.push_back({
           .base = vec4(0.0f, 0.0f, 0.0f, float(protoSpecies[p])),
           .params = vec4((dist01(treeRng) - 0.5f) * 0.25f, sp.evergreen ? 1.0f : 0.0f, float(sp.lobes), sp.lobeDepth),
@@ -5464,7 +6579,6 @@ VULKAN_APP_MAIN {
       .size = kBakeViewStride * kImpostorFrames * kImpostorFrames,
       .debugName = "Buffer: impostor bake views",
   });
-  static_assert(kBakeViewStride * kImpostorFrames * kImpostorFrames <= 65536); // cmdUpdateBuffer()
 
   // impostor atlases: albedo + coverage, normal + AO, depth + translucency (premultiplied by the coverage, so the mips
   // average them correctly); baked row by row through 4x MSAA scratch targets
@@ -5483,7 +6597,10 @@ VULKAN_APP_MAIN {
       });
     forestProtos[p] = {
         .sphere = protoSphere[p],
-        .tex = {impostorAtlas[p][0].index(), impostorAtlas[p][1].index(), impostorAtlas[p][2].index(), 0},
+        .tex = {impostorAtlas[p][0].index(),
+                impostorAtlas[p][1].index(),
+                impostorAtlas[p][2].index(),
+                glm::floatBitsToUint(protoExtinction[p])},
     };
   }
   lvk::Holder<lvk::TextureHandle> bakeMSAA[3], bakeResolve[3];
@@ -5732,6 +6849,84 @@ VULKAN_APP_MAIN {
       .debugName = "Buffer: sky light",
   });
   bool exposureReset = true;
+
+  // Clouds: the noise volumes (generated once), the cloud shadow map around the camera, the clouds seen by the camera at
+  // half resolution (new samples and the accumulated history, recreated on resize)
+  constexpr uint32_t kCloudShapeSize = 128, kCloudDetailSize = 32, kCloudShadowSize = 512;
+  constexpr float kCloudShadowHalf = 32000.0f;
+  auto createNoiseVolume = [ctx](uint32_t size, const char* debugName) {
+    return ctx->createTexture({
+        .type = lvk::TextureType_3D,
+        .format = lvk::Format_RGBA_UN8,
+        .dimensions = {size, size, size},
+        .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+        .debugName = debugName,
+    });
+  };
+  lvk::Holder<lvk::TextureHandle> texCloudShape = createNoiseVolume(kCloudShapeSize, "Texture: cloud shape noise");
+  lvk::Holder<lvk::TextureHandle> texCloudDetail = createNoiseVolume(kCloudDetailSize, "Texture: cloud detail noise");
+  lvk::Holder<lvk::TextureHandle> texCloudShadow = createTerrainLight(kCloudShadowSize, lvk::Format_R_F16, "Texture: cloud shadows");
+  lvk::Holder<lvk::SamplerHandle> cloudSampler = ctx->createSampler({.debugName = "Sampler: cloud noise"});
+  lvk::Holder<lvk::BufferHandle> bufClouds = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = sizeof(CloudParams),
+      .debugName = "Buffer: clouds",
+  });
+  lvk::Holder<lvk::ShaderModuleHandle> smCloudNoise = createShader(codeCloudNoiseCompute, lvk::Stage_Comp, "Shader Module: cloud noise");
+  lvk::Holder<lvk::ShaderModuleHandle> smCloudShadow =
+      createShader(codeCloudShadowCompute, lvk::Stage_Comp, "Shader Module: cloud shadows");
+  lvk::Holder<lvk::ShaderModuleHandle> smClouds = createShader(codeCloudCompute, lvk::Stage_Comp, "Shader Module: clouds");
+  lvk::Holder<lvk::ShaderModuleHandle> smCloudPanorama =
+      createShaderVariant("#define CLOUD_PANORAMA\n", codeCloudCompute, lvk::Stage_Comp, "Shader Module: cloud panorama");
+  lvk::Holder<lvk::ShaderModuleHandle> smCloudTemporal =
+      createShader(codeCloudTemporalCompute, lvk::Stage_Comp, "Shader Module: cloud accumulation");
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudNoise =
+      ctx->createComputePipeline({.smComp = smCloudNoise, .debugName = "Pipeline: cloud noise"});
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudShadow =
+      ctx->createComputePipeline({.smComp = smCloudShadow, .debugName = "Pipeline: cloud shadows"});
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineClouds =
+      ctx->createComputePipeline({.smComp = smClouds, .debugName = "Pipeline: clouds"});
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudPanorama =
+      ctx->createComputePipeline({.smComp = smCloudPanorama, .debugName = "Pipeline: cloud panorama"});
+  constexpr uint32_t kCloudPanoramaW = 64, kCloudPanoramaH = 32;
+  lvk::Holder<lvk::TextureHandle> texCloudPanorama = ctx->createTexture({
+      .type = lvk::TextureType_2D,
+      .format = lvk::Format_RGBA_F16,
+      .dimensions = {kCloudPanoramaW, kCloudPanoramaH},
+      .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+      .debugName = "Texture: cloud panorama",
+  });
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudTemporal =
+      ctx->createComputePipeline({.smComp = smCloudTemporal, .debugName = "Pipeline: cloud accumulation"});
+  {
+    const double t0 = glfwGetTime();
+    lvk::ICommandBuffer& buf = ctx->acquireCommandBuffer();
+    buf.cmdBindComputePipeline(pipelineCloudNoise);
+    auto generate = [&buf](lvk::TextureHandle tex, uint32_t size, uint32_t detail) {
+      const struct {
+        uint32_t texOut, size, detail;
+      } pc = {tex.index(), size, detail};
+      buf.cmdPushConstants(pc);
+      buf.cmdDispatch({size / 4, size / 4, size / 4}, {.storageImages = {tex}});
+    };
+    generate(texCloudShape, kCloudShapeSize, 0);
+    generate(texCloudDetail, kCloudDetailSize, 1);
+    ctx->wait(ctx->submit(buf));
+    LLOGL("Clouds: noise volumes in %.0f ms\n", (glfwGetTime() - t0) * 1000.0);
+  }
+  lvk::Holder<lvk::TextureHandle> cloudNew, cloudNewDepth, cloudHistory[2], cloudHistoryDepth[2];
+  uint32_t cloudParity = 0;
+  uint32_t cloudFrame = 0;
+  bool cloudHistoryValid = false;
+  float cloudBase = 3300.0f, cloudThickness = 2700.0f; // m
+  float cloudDensity = 0.04f; // extinction of the densest cloud (1/m)
+  float cirrusCoverage = 0.5f;
+  float cirrusOpticalDepth = 0.25f; // vertical, the densest cirrus
+  float cloudWindSpeed = 12.0f; // m/s
+  float cloudWindDirection = 70.0f; // degrees
+  mat4 prevViewProjRel(1.0f);
+  vec3 prevCameraPos(0.0f);
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineTerrain = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
@@ -6078,6 +7273,16 @@ VULKAN_APP_MAIN {
       presets.push_back(
           {"Canopy", vec3(best.x, groundHeight(best.x, best.y) + 32.0f, best.y), vec3(far.x, groundHeight(far.x, far.y) + 10.0f, far.y)});
     }
+    // the clouds from the meadows, looking up across the sky with the sun to the side
+    {
+      const float a = glm::radians(sunAzimuth + 120.0f);
+      const vec3 pos(150.0f, groundHeight(150.0f, 400.0f) + 1.7f, 400.0f);
+      presets.push_back({"Cumulus", pos, pos + vec3(sinf(a), 0.45f, cosf(a)) * 100.0f});
+      // above the clouds: the cloud tops in the sunlight, the mountains below
+      const float b = glm::radians(sunAzimuth + 60.0f);
+      const vec3 high(0.0f, 7500.0f, 0.0f);
+      presets.push_back({"Above Clouds", high, high + vec3(sinf(b), -0.15f, cosf(b)) * 100.0f});
+    }
   }
   auto applyPreset = [&](int index, vec3 offset = vec3(0.0f)) {
     const CameraPreset& p = presets[std::clamp(index, 0, (int)presets.size() - 1)];
@@ -6228,7 +7433,9 @@ VULKAN_APP_MAIN {
         v.leafLodDist = -bakeLeafKeep;
       }
     }
-    buffer.cmdUpdateBuffer(bufBakePerFrame, 0, views.size(), views.data());
+    // cmdUpdateBuffer() takes at most 64 KiB at a time
+    for (size_t offset = 0; offset < views.size(); offset += 65536)
+      buffer.cmdUpdateBuffer(bufBakePerFrame, offset, std::min<size_t>(65536, views.size() - offset), views.data() + offset);
     for (uint32_t i = 0; i != 3; i++)
       buffer.cmdClearColorImage(impostorAtlas[p][i], {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}});
     lvk::TextureHandle sampled[] = {windTexture};
@@ -6296,6 +7503,25 @@ VULKAN_APP_MAIN {
           .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
           .debugName = "Texture: HDR color",
       });
+      {
+        const lvk::Dimensions dim = {(width + 1) / 2, (height + 1) / 2};
+        auto createCloudTexture = [&](lvk::Format format, const char* debugName) {
+          return ctx->createTexture({
+              .type = lvk::TextureType_2D,
+              .format = format,
+              .dimensions = dim,
+              .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+              .debugName = debugName,
+          });
+        };
+        cloudNew = createCloudTexture(lvk::Format_RGBA_F16, "Texture: clouds");
+        cloudNewDepth = createCloudTexture(lvk::Format_R_F16, "Texture: cloud distance");
+        for (uint32_t i = 0; i != 2; i++) {
+          cloudHistory[i] = createCloudTexture(lvk::Format_RGBA_F16, "Texture: clouds (accumulated)");
+          cloudHistoryDepth[i] = createCloudTexture(lvk::Format_R_F16, "Texture: cloud distance (accumulated)");
+        }
+        cloudHistoryValid = false;
+      }
       for (uint32_t i = 0; i != kBloomLevels; i++) {
         const lvk::Dimensions dim = {std::max(width >> (i + 1), 1u), std::max(height >> (i + 1), 1u)};
         bloomDown[i] = ctx->createTexture({
@@ -6463,7 +7689,33 @@ VULKAN_APP_MAIN {
         .texAerialTransmittance = texAerialT.index(),
         .texSkyShadow = texSkyShadow.index(),
         .skyLight = ctx->gpuAddress(bufSkyLight),
+        .clouds = ctx->gpuAddress(bufClouds),
+        .forestProtos = ctx->gpuAddress(bufForestProtos),
+        .sampImpostor = impostorSampler.index(),
     };
+
+    // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
+    const uint32_t cloudCur = cloudParity ^ 1u;
+    CloudParams cloudParams;
+    {
+      const float windRad = glm::radians(cloudWindDirection);
+      const float texel = 2.0f * kCloudShadowHalf / kCloudShadowSize;
+      cloudParams = {
+          .layer = vec4(cloudBase, cloudBase + cloudThickness, cloudCoverage, cloudDensity),
+          .wind = vec4(-vec2(cosf(windRad), sinf(windRad)) * (cloudWindSpeed * currentTime),
+                       -0.1f * cloudWindSpeed * currentTime,
+                       cloudsEnabled ? 1.0f : 0.0f),
+          .shadow = vec4(floorf(cameraPos.x / texel) * texel, floorf(cameraPos.z / texel) * texel, kCloudShadowHalf, 0.0f),
+          .cirrus = vec4(8000.0f, cirrusCoverage, cirrusOpticalDepth, windRad),
+          .texShape = texCloudShape.index(),
+          .texDetail = texCloudDetail.index(),
+          .sampRepeat = cloudSampler.index(),
+          .texShadow = texCloudShadow.index(),
+          .texCloud = cloudHistory[cloudCur].index(),
+          .texCloudDepth = cloudHistoryDepth[cloudCur].index(),
+          .sampClamp = atmosphereSampler.index(),
+      };
+    }
 
     PerFrame perFrameShadow = perFrame;
     perFrameShadow.proj = lightProj;
@@ -6492,6 +7744,7 @@ VULKAN_APP_MAIN {
 
     buffer.cmdUpdateBuffer(bufPerFrame, perFrame);
     buffer.cmdUpdateBuffer(bufPerFrameShadow, perFrameShadow);
+    buffer.cmdUpdateBuffer(bufClouds, cloudParams);
     if (!terrainNodes.empty())
       buffer.cmdUpdateBuffer(bufTerrainNodes, 0, terrainNodes.size() * sizeof(TerrainNode), terrainNodes.data());
     if (!terrainNodesShadow.empty())
@@ -6745,6 +7998,25 @@ VULKAN_APP_MAIN {
       buffer.cmdDispatch({(kMultiScatLutSize + 7) / 8, (kMultiScatLutSize + 7) / 8, 1},
                          {.sampledImages = {texTransmittance}, .storageImages = {texMultiScat}});
     }
+    lvk::BufferHandle cloudBuffers[] = {bufClouds};
+    struct CloudMarchPC {
+      mat4 invViewProj;
+      vec4 cameraPos, sunDir;
+      uint64_t clouds, skyLight;
+      uint32_t texOut, texOutDepth, width, height, texTransmittance, sampAtmosphere;
+    };
+    if (cloudsEnabled) {
+      const struct {
+        vec4 sunDir;
+        uint64_t clouds;
+        uint32_t texOut, size;
+      } cloudShadowPC = {vec4(lightDir, 0.0f), ctx->gpuAddress(bufClouds), texCloudShadow.index(), kCloudShadowSize};
+      lvk::TextureHandle noise[] = {texCloudShape, texCloudDetail};
+      buffer.cmdBindComputePipeline(pipelineCloudShadow);
+      buffer.cmdPushConstants(cloudShadowPC);
+      buffer.cmdDispatch({kCloudShadowSize / 8, kCloudShadowSize / 8, 1},
+                         {.sampledImages = noise, .storageImages = {texCloudShadow}, .buffers = cloudBuffers});
+    }
     {
       const float cameraRadius = 6360.0f + std::max(cameraPos.y * 0.001f, 0.002f);
       lvk::TextureHandle luts[] = {texTransmittance, texMultiScat};
@@ -6769,6 +8041,7 @@ VULKAN_APP_MAIN {
         uint32_t texOut, texOutT, texSkyShadow, width, height, texTransmittance, texMultiScat, samp;
         uint32_t texTerrainShadow, texTerrainShadowFar, sampTerrain;
         float haze;
+        uint64_t clouds;
       } aerialPC = {
           .invViewProj = perFrame.invViewProj,
           .sunDir = vec4(lightDir, cameraRadius),
@@ -6785,17 +8058,41 @@ VULKAN_APP_MAIN {
           .texTerrainShadowFar = texTerrainShadowFar.index(),
           .sampTerrain = terrainSampler.index(),
           .haze = haze,
+          .clouds = ctx->gpuAddress(bufClouds),
       };
-      lvk::TextureHandle aerialSampled[] = {texTransmittance, texMultiScat, texTerrainShadow, texTerrainShadowFar};
+      lvk::TextureHandle aerialSampled[] = {texTransmittance, texMultiScat, texTerrainShadow, texTerrainShadowFar, texCloudShadow};
       buffer.cmdBindComputePipeline(pipelineAerial);
       buffer.cmdPushConstants(aerialPC);
       buffer.cmdDispatch({(kAerialLutW + 7) / 8, (kAerialLutH + 7) / 8, 1},
-                         {.sampledImages = aerialSampled, .storageImages = {texAerial, texAerialT, texSkyShadow}});
+                         {.sampledImages = aerialSampled, .storageImages = {texAerial, texAerialT, texSkyShadow}, .buffers = cloudBuffers});
+      // the clouds all around for the sky light (lit by the previous frame's sky light)
+      if (cloudsEnabled) {
+        const CloudMarchPC panoramaPC = {
+            .cameraPos = vec4(cameraPos, 0.0f),
+            .sunDir = vec4(lightDir, 0.0f),
+            .clouds = ctx->gpuAddress(bufClouds),
+            .skyLight = ctx->gpuAddress(bufSkyLight),
+            .texOut = texCloudPanorama.index(),
+            .width = kCloudPanoramaW,
+            .height = kCloudPanoramaH,
+            .texTransmittance = texTransmittance.index(),
+            .sampAtmosphere = atmosphereSampler.index(),
+        };
+        lvk::TextureHandle panoramaSampled[] = {texCloudShape, texCloudDetail, texTransmittance};
+        lvk::BufferHandle panoramaBuffers[] = {bufClouds, bufSkyLight};
+        buffer.cmdBindComputePipeline(pipelineCloudPanorama);
+        buffer.cmdPushConstants(panoramaPC);
+        buffer.cmdDispatch({kCloudPanoramaW / 8, kCloudPanoramaH / 8, 1},
+                           {.sampledImages = panoramaSampled,
+                            .storageImages = {texCloudPanorama},
+                            .buffers = panoramaBuffers,
+                            .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Fragment});
+      }
       // the landscape around reflects some light back: green, or white under snow
       const struct {
         vec4 sunDir, groundAlbedo;
         uint64_t result;
-        uint32_t texSkyView, texTransmittance, samp;
+        uint32_t texSkyView, texTransmittance, samp, texClouds;
       } skyLightPC = {
           .sunDir = vec4(lightDir, cameraRadius),
           .groundAlbedo = vec4(glm::mix(vec3(0.05f, 0.075f, 0.035f), vec3(0.7f), snow), 0.0f),
@@ -6803,8 +8100,9 @@ VULKAN_APP_MAIN {
           .texSkyView = texSkyView.index(),
           .texTransmittance = texTransmittance.index(),
           .samp = atmosphereSampler.index(),
+          .texClouds = cloudsEnabled ? texCloudPanorama.index() : ~0u,
       };
-      lvk::TextureHandle skyLuts[] = {texSkyView, texTransmittance};
+      lvk::TextureHandle skyLuts[] = {texSkyView, texTransmittance, texCloudPanorama};
       lvk::BufferHandle skyLightBuffers[] = {bufSkyLight};
       buffer.cmdBindComputePipeline(pipelineSkyLight);
       buffer.cmdPushConstants(skyLightPC);
@@ -6814,6 +8112,60 @@ VULKAN_APP_MAIN {
                           .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Fragment});
     }
     markPass("Atmosphere LUTs");
+
+    // Clouds: new samples, then accumulated with the history
+    if (cloudsEnabled) {
+      const uint32_t cw = (width + 1) / 2, ch = (height + 1) / 2;
+      const CloudMarchPC cloudPC = {
+          .invViewProj = perFrame.invViewProj,
+          .cameraPos = vec4(cameraPos, float(cloudFrame++ % 1024)),
+          .sunDir = vec4(lightDir, 0.0f),
+          .clouds = ctx->gpuAddress(bufClouds),
+          .skyLight = ctx->gpuAddress(bufSkyLight),
+          .texOut = cloudNew.index(),
+          .texOutDepth = cloudNewDepth.index(),
+          .width = cw,
+          .height = ch,
+          .texTransmittance = texTransmittance.index(),
+          .sampAtmosphere = atmosphereSampler.index(),
+      };
+      lvk::TextureHandle cloudSampled[] = {texCloudShape, texCloudDetail, texTransmittance};
+      lvk::BufferHandle cloudMarchBuffers[] = {bufClouds, bufSkyLight};
+      buffer.cmdBindComputePipeline(pipelineClouds);
+      buffer.cmdPushConstants(cloudPC);
+      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
+                         {.sampledImages = cloudSampled, .storageImages = {cloudNew, cloudNewDepth}, .buffers = cloudMarchBuffers});
+      const struct {
+        mat4 prevViewProj, invViewProj;
+        vec4 cameraDelta;
+        uint32_t texNew, texNewDepth, texHistory, texHistoryDepth, texOut, texOutDepth, width, height, samp;
+      } temporalPC = {
+          .prevViewProj = prevViewProjRel,
+          .invViewProj = perFrame.invViewProj,
+          .cameraDelta = vec4(cameraPos - prevCameraPos, cloudHistoryValid ? 0.9f : 0.0f),
+          .texNew = cloudNew.index(),
+          .texNewDepth = cloudNewDepth.index(),
+          .texHistory = cloudHistory[cloudParity].index(),
+          .texHistoryDepth = cloudHistoryDepth[cloudParity].index(),
+          .texOut = cloudHistory[cloudCur].index(),
+          .texOutDepth = cloudHistoryDepth[cloudCur].index(),
+          .width = cw,
+          .height = ch,
+          .samp = atmosphereSampler.index(),
+      };
+      lvk::TextureHandle temporalSampled[] = {cloudNew, cloudNewDepth, cloudHistory[cloudParity], cloudHistoryDepth[cloudParity]};
+      buffer.cmdBindComputePipeline(pipelineCloudTemporal);
+      buffer.cmdPushConstants(temporalPC);
+      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
+                         {.sampledImages = temporalSampled, .storageImages = {cloudHistory[cloudCur], cloudHistoryDepth[cloudCur]}});
+      cloudParity = cloudCur;
+      cloudHistoryValid = true;
+    } else {
+      cloudHistoryValid = false;
+    }
+    prevViewProjRel = viewProjRel;
+    prevCameraPos = cameraPos;
+    markPass("Clouds");
 
     // 4. Shadow pass: render depth from light perspective
     {
@@ -6940,6 +8292,9 @@ VULKAN_APP_MAIN {
           texSkyVisibilityFar,
           texAerialT,
           texSkyShadow,
+          texCloudShadow,
+          cloudHistory[cloudCur],
+          cloudHistoryDepth[cloudCur],
       };
       std::vector<lvk::TextureHandle> mainSampled(std::begin(sampled), std::end(sampled));
       lvk::BufferHandle mainBuffers[] = {bufSkyLight};
@@ -7056,8 +8411,10 @@ VULKAN_APP_MAIN {
         for (size_t i = 0; i != presets.size(); i++) {
           if (i)
             ImGui::SameLine();
+          ImGui::PushID((int)i); // the preset names repeat other labels ("Forest")
           if (ImGui::Button(presets[i].name))
             applyPreset((int)i);
+          ImGui::PopID();
         }
         ImGui::Text("Position: %.0f, %.0f, %.0f (%.1f m above ground)",
                     cameraPos.x,
@@ -7079,6 +8436,17 @@ VULKAN_APP_MAIN {
         ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
         ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
         ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
+        ImGui::Separator();
+        ImGui::Text("Clouds");
+        ImGui::Checkbox("Clouds", &cloudsEnabled);
+        ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Cloud Density", &cloudDensity, 0.005f, 0.2f, "%.3f / m", ImGuiSliderFlags_Logarithmic);
+        ImGui::SliderFloat("Cloud Base", &cloudBase, 1000.0f, 8000.0f, "%.0f m");
+        ImGui::SliderFloat("Cloud Thickness", &cloudThickness, 300.0f, 6000.0f, "%.0f m");
+        ImGui::SliderFloat("Cloud Wind Speed", &cloudWindSpeed, 0.0f, 60.0f, "%.0f m/s");
+        ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
+        ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
+        ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
         ImGui::Separator();
         ImGui::Text("Grass");
         ImGui::Checkbox("Grass", &grassEnabled);
