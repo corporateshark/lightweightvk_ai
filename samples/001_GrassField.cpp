@@ -264,7 +264,6 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texShadowFar;        // the far shadow cascade: the trees only (the terrain shadows itself through texTerrainShadow)
   vec4 shadowFarScale;      // shadow map coordinates -> far cascade: xyz * scale + offset; w = depth per meter
   vec4 shadowFarOffset;
-  float grassRange;         // the range of the grass blades: beyond it, the terrain alone shows the meadow
 };
 )";
 
@@ -1308,23 +1307,6 @@ float patchNoise(vec2 p, float freq, int octaves, float footprint) {
   return s / norm * 1.6;
 }
 
-// scattered bushes and clumps of young trees: at most one per cell, a disc whose edge is softened over the pixel; once it
-// is smaller than a pixel, its share of the pixel (no aliasing, and the mean coverage stays the same at every distance).
-// Only specks a few pixels wide: closer, a flat disc would read as a hole in the meadow, not as a bush (it has no height)
-float bushes(vec2 p, float kCell, vec2 radius, float density, float footprint, float pixel) {
-  vec2 cell = floor(p / kCell);
-  ivec2 c = ivec2(cell) + ivec2(int(kCell) * 7919);
-  float h0 = cheapHash(c) * 0.5 + 0.5;
-  float h1 = cheapHash(c + ivec2(1913, 7)) * 0.5 + 0.5;
-  float h2 = cheapHash(c + ivec2(31, 2741)) * 0.5 + 0.5;
-  float r = mix(radius.x, radius.y, h2 * h2);
-  vec2 center = (cell + 0.5) * kCell + (vec2(h0, h1) - 0.5) * (kCell - 2.0 * r);
-  float present = step(cheapHash(c + ivec2(523, 911)) * 0.5 + 0.5, density);
-  float meanCover = present * PI * r * r / (kCell * kCell);
-  float disc = present * (1.0 - smoothstep(r - 0.5 * footprint, r + 0.5 * footprint, distance(p, center)));
-  return mix(disc, meanCover, max(smoothstep(0.5 * r, 2.0 * r, footprint), smoothstep(1.5, 3.0, r / pixel)));
-}
-
 // tussocks and hummocks: the gentle relief of a meadow below the heightmap (its gradient, filtered by the footprint)
 vec3 meadowBump(vec2 p, vec3 N, float footprint) {
   vec2 g = vec2(0.0);
@@ -1403,7 +1385,7 @@ void main() {
   flowerTint = mix(flowerTint, vec3(0.45, 0.33, 0.45), 0.4 * smoothstep(0.2, 0.7, noised(xz * 0.003 + vec2(5.0)).x));
   meadow = mix(meadow, flowerTint, 0.22 * flowers * smoothstep(0.3, 0.7, wet + 0.2));
   // shrubs and young trees scattered along the forest edges and over the high pastures
-  float edge = smoothstep(0.02, 0.15, forest) * (1.0 - smoothstep(0.4, 0.8, forest)) + 0.35 * smoothstep(700.0, 1300.0, h);
+  float edge = smoothstep(0.02, 0.15, forest) * (1.0 - smoothstep(0.4, 0.8, forest)) + 0.35 * smoothstep(80.0, 400.0, h);
   float shrubs = edge > 0.0 ? edge * smoothstep(0.35, 0.75, patchNoise(xz + vec2(41.0, 9.0), 0.08, 3, footprint)) : 0.0;
   meadow = mix(meadow, vec3(0.13, 0.17, 0.05), 0.8 * shrubs);
   // under the trees: litter and shade
@@ -1421,18 +1403,6 @@ void main() {
   albedo = mix(albedo, alpine, smoothstep(1450.0, 1900.0, h + 150.0 * n0 + 300.0 * breakup));
   albedo = mix(albedo, forestFloor, forest);
   float meadowShare = (1.0 - forest);
-  // bushes: along the forest edges (the forest spreading), on the slopes and pastures above the valley, in clumps
-  float bushDensity = (0.12 + 0.6 * edge + 0.45 * smoothstep(400.0, 1000.0, h)) * smoothstep(-1.0, 0.3, pSmall + 0.5 * pLarge) *
-                      (1.0 - smoothstep(2000.0, 2300.0, h));
-  // (only where the blades end: closer, there are no bushes among them)
-  float bushFade = smoothstep(0.8, 1.0, length(v_WorldPos - pc.perFrame.cameraPos.xyz) / max(pc.perFrame.grassRange, 1.0));
-  float pixel = min(length(dFdx(v_WorldPos)), length(dFdy(v_WorldPos))); // across the view: the width of a pixel
-  float clumpDensity = 0.6 * bushDensity + 0.3 * smoothstep(0.04, 0.2, slope);
-  float bush = meadowShare * bushFade > 0.0 ? bushFade * meadowShare *
-                                                  max(bushes(xz, 16.0, vec2(1.5, 4.0), bushDensity, footprint, pixel),
-                                                      bushes(xz, 72.0, vec2(6.0, 16.0), clumpDensity, footprint, pixel))
-                                            : 0.0;
-  albedo = mix(albedo, mix(vec3(0.07, 0.10, 0.035), vec3(0.11, 0.13, 0.05), 0.5 + 0.5 * n0) * mix(1.0, 1.6, dry), bush);
   // rock on steep slopes and exposed ridges, vegetation holds on in the gullies
   float rockAmount = smoothstep(0.18, 0.42, slope + 0.12 * breakup + 0.04 * n1 - 0.25 * curvature) * (1.0 - 0.85 * forest);
   rockAmount = max(rockAmount, smoothstep(2100.0, 2500.0, h + 200.0 * breakup) * smoothstep(0.03, 0.15, slope));
@@ -4850,23 +4820,36 @@ void main() {
   float dHoriz = distance(p, cam.xz);
   if (dHoriz > pc.farRange || max(abs(p.x), abs(p.y)) > kFarHalf - 1024.0)
     return;
-  float canopy = terrainAttrib(p, kForestCell).g;
+  vec4 attr = terrainAttrib(p, kForestCell);
+  float canopy = attr.g;
   // trees follow the canopy cover; along the edges a mantle of young trees; a few big solitary broadleaves stand in the
   // meadows where trees would grow (about 20 per square kilometer)
   float edge = 4.0 * canopy * (1.0 - canopy);
   vec4 eco = terrainEco(p, kForestCell);
   float pTree = canopy * pc.density;
   float pYoung = 0.45 * edge;
-  float pSolitary = 0.0008 * smoothstep(0.6, 0.85, eco.b) * (1.0 - canopy);
-  if (r1.x >= pTree + pYoung + pSolitary)
+  // bushes: the decoration between the grass and the trees (the sparse, far-reaching level of Battlefield 3's terrain
+  // decoration, Widmark 2012): in clumps, along the forest edges (the forest spreading) and over the pastures above the
+  // valley floor and on its slopes; the flat valley meadows stay open. Present at every distance: nothing pops in
+  float h = terrainHeight(p, 1.0);
+  float tanSlope = attr.a * 4.0;
+  float clumps = smoothstep(-0.2, 0.8, noised(p * 0.012 + vec2(41.0, 9.0)).x + 0.6 * noised(p * 0.05 + vec2(3.0, 17.0)).x);
+  // (the trees are the far-reaching level: wood pastures on the slopes above the valley, with groups of trees that still
+  // show kilometers away where a bush is smaller than a pixel)
+  float pSolitary = (0.0008 * smoothstep(0.6, 0.85, eco.b) + 0.02 * clumps * smoothstep(80.0, 400.0, h) *
+                     (1.0 - smoothstep(1700.0, 2000.0, h))) * (1.0 - canopy);
+  float pBush = (0.04 + 0.35 * edge * (1.0 - canopy) + 0.1 * smoothstep(80.0, 400.0, h) + 0.1 * smoothstep(0.1, 0.4, tanSlope)) *
+                clumps * (1.0 - smoothstep(0.5, 0.9, canopy)) * (1.0 - smoothstep(1900.0, 2300.0, h)) *
+                (1.0 - smoothstep(0.6, 1.0, tanSlope)); // (not on the rock)
+  if (r1.x >= pTree + pYoung + pSolitary + pBush)
     return;
   bool young = r1.x >= pTree && r1.x < pTree + pYoung;
-  bool solitary = r1.x >= pTree + pYoung;
+  bool solitary = r1.x >= pTree + pYoung && r1.x < pTree + pYoung + pSolitary;
+  bool bush = r1.x >= pTree + pYoung + pSolitary;
 
   float wet = eco.r;
-  float h = terrainHeight(p, 1.0);
   uint proto;
-  if (r2.y < eco.g * (young ? 0.6 : (solitary ? 0.25 : 1.0))) {
+  if (r2.y < eco.g * (young ? 0.6 : (solitary ? 0.25 : (bush ? 0.15 + 0.6 * smoothstep(1300.0, 1800.0, h) : 1.0)))) {
     proto = min(uint(r2.x * 3.0), 2u); // spruces
   } else {
     // broadleaves: birch is the pioneer (edges, young stands, wet ground, high up), oak likes the dry lowlands, maple
@@ -4876,6 +4859,8 @@ void main() {
                   (1.2 - wet) * (1.0 - smoothstep(600.0, 1100.0, h)));
     uint dominant = min(uint(eco.a * 3.0), 2u);
     w[dominant] *= 4.0;
+    if (bush)
+      w.yz += 1.0; // the rounder, denser crowns
     float pick = fract(r2.x * 7.31) * (w.x + w.y + w.z);
     uint species = pick < w.x ? 0u : (pick < w.x + w.y ? 1u : 2u);
     proto = 3u + 2u * species + (fract(r2.x * 17.9) < 0.5 ? 0u : 1u);
@@ -4885,19 +4870,21 @@ void main() {
   float scale = eco.b * (young ? 0.3 + 0.2 * rnd : (0.8 + 0.4 * rnd) * mix(0.75, 1.0, smoothstep(0.3, 0.9, canopy)));
   if (solitary)
     scale = eco.b * (1.05 + 0.25 * rnd); // open-grown trees spread wide
-  scale = max(scale, 0.2);
+  scale = bush ? mix(0.15, 0.35, rnd * rnd) : max(scale, 0.2);
   float angle = fract(r1.y * 3.71 + r0.y * 5.3) * 6.2831853;
   uint variant = (h2.x >> 4u) % kAnimVariants;
   uint rotation = (h2.y >> 7u) & 3u;
   float opacity = 1.0 - smoothstep(0.75 * pc.farRange, pc.farRange, dHoriz);
 
   TreeInstance inst;
-  inst.posScale = vec4(p.x, h - 0.3 * scale, p.y, scale);
+  // (a bush: the crown sits on the ground, the stems below it are hidden in the grass and the crown's own shade)
+  ForestProto fp = pc.protos.protos[proto];
+  float sink = bush ? max(fp.sphere.y - 0.75 * fp.sphere.w, 0.0) * scale : 0.3 * scale;
+  inst.posScale = vec4(p.x, h - sink, p.y, scale);
   inst.rot = vec2(cos(angle), sin(angle));
   inst.fade = 1.0;
   inst.bits = proto | (variant << 8u) | (rotation << 16u) | (uint(opacity * 255.0 + 0.5) << 24u);
 
-  ForestProto fp = pc.protos.protos[proto];
   vec3 center = instTransform(inst, fp.sphere.xyz) - cam;
   float R = fp.sphere.w * scale;
   float d = length(center);
@@ -5052,10 +5039,8 @@ struct PerFrame {
   uint32_t texShadowFar;
   vec4 shadowFarScale;
   vec4 shadowFarOffset;
-  float grassRange;
-  float pad[3];
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 64 + 16);
+static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 64);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -8100,7 +8085,6 @@ VULKAN_APP_MAIN {
         .texShadowFar = shadowMapFar.index(),
         .shadowFarScale = shadowFarScale,
         .shadowFarOffset = shadowFarOffset,
-        .grassRange = grassEnabled ? grassRange : 0.0f,
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
