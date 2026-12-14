@@ -76,6 +76,7 @@
 #include "VulkanApp.h"
 
 #include <algorithm>
+#include <array>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -125,7 +126,7 @@ constexpr uint32_t kStemTessellation[kMaxStemLevels][2] = {{16, 4}, {10, 3}, {6,
 constexpr uint32_t kStemTessellationFar[kMaxStemLevels][2] = {{8, 2}, {5, 2}, {3, 1}, {3, 1}}; // last distance bucket
 
 // forest: prototype trees instanced over the canopy cover; full geometry up close, impostors further away
-constexpr uint32_t kNumForestProtos = 9; // 3 spruces, 2 birches, 2 maples, 2 oaks
+constexpr uint32_t kNumForestProtos = 11; // 3 spruces, 2 birches, 2 maples, 2 oaks; an open-grown oak and maple
 constexpr uint32_t kAnimVariants = 4; // wind animations of every tree with different phases: neighbours do not sway in sync
 constexpr uint32_t kLodBuckets = 4; // distance buckets of the geometry trees: fewer leaves and stem levels further away
 constexpr uint32_t kTreeLists = 2; // geometry trees seen by the camera, geometry trees casting shadows
@@ -3022,6 +3023,8 @@ layout(push_constant) uniform constants {
   uint samp;
   uint texBloom;
   float bloom; // strength
+  float fade; // 0 = black
+  float letterbox; // the height of the bars, a fraction of the screen
 } pc;
 
 vec3 agxContrast(vec3 x) {
@@ -3058,9 +3061,11 @@ void main() {
   vec2 uv = gl_FragCoord.xy / vec2(textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), 0));
   vec3 glow = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texBloom], kSamplers[pc.samp])), uv, 0.0).rgb / float(kBloomLevels);
   x = mix(x, glow, pc.bloom);
-  vec3 c = encodeSRGB(clamp(agx(x), 0.0, 1.0));
+  vec3 c = encodeSRGB(clamp(agx(x), 0.0, 1.0) * pc.fade);
+  float bar = abs(uv.y - 0.5) > 0.5 - pc.letterbox ? 0.0 : 1.0;
+  c *= bar;
   float dither = fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715)))) - 0.5;
-  out_FragColor = vec4(c + dither / 255.0, 1.0);
+  out_FragColor = vec4(c + bar * dither / 255.0, 1.0);
 }
 )";
 
@@ -3341,7 +3346,7 @@ void main() {
   GrassTile tile = payload.tiles[t];
   uint idx = (g - tile.firstGroup) * kBladesPerGroup + gl_LocalInvocationIndex;
 
-  // blade attributes: 45% short, 35% medium and 20% tall grass
+  // blade attributes: short, medium and tall grass, mixed by the patch the blade grows in
   uvec2 state = pcg2d(uvec2(tile.tile) * uvec2(1597334677u, 3812015801u) + uvec2(idx, idx ^ 0x5bd1e995u));
   vec2 u0 = rand2(state);
   vec2 u1 = rand2(state);
@@ -3349,14 +3354,29 @@ void main() {
   vec2 u3 = rand2(state);
   vec2 u4 = rand2(state);
   vec2 xz = (vec2(tile.tile) + u0) * pc.tileSize;
+  // a meadow is no lawn: its height varies at every scale. Patches a few meters across of short (grazed, dry) turf and of
+  // tall grass, tussocks under a meter, and flowering stalks rising above the leaves in the tall patches
+  float patchNoise = 0.65 * noised(xz * 0.09 + vec2(17.0, 3.0)).x + 0.35 * noised(xz * 0.31 + vec2(5.0, 11.0)).x;
+  float tallness = smoothstep(-0.55, 0.55, patchNoise); // 0 = short turf, 1 = tall grass
+  float tussock = noised(xz * 1.7 + vec2(2.0, 9.0)).x;
+  float pShort = mix(0.55, 0.25, tallness);
+  float pMedium = pShort + mix(0.35, 0.4, tallness);
+  float seasonNow = pc.perFrame.season;
+  bool stalk = fract(u2.x * 13.7 + u0.y * 5.1) < 0.06 * smoothstep(0.3, 0.8, tallness) * smoothstep(1.2, 1.6, seasonNow) *
+                                                    (1.0 - smoothstep(3.3, 3.7, seasonNow));
+  float hr = u1.y * u1.y; // most blades short, a few long ones
   float h, w, stiffness, curvature;
-  if (u1.x < 0.45) {
-    h = mix(0.12, 0.30, u1.y); w = mix(0.010, 0.022, u2.x); stiffness = mix(1.5, 3.0, u2.y); curvature = mix(0.03, 0.12, u3.x);
-  } else if (u1.x < 0.80) {
-    h = mix(0.30, 0.60, u1.y); w = mix(0.008, 0.018, u2.x); stiffness = mix(0.8, 1.8, u2.y); curvature = mix(0.08, 0.22, u3.x);
+  if (stalk) {
+    h = mix(0.8, 1.35, u1.y); w = 0.004; stiffness = mix(1.5, 2.5, u2.y); curvature = mix(0.03, 0.1, u3.x);
+  } else if (u1.x < pShort) {
+    h = mix(0.16, 0.34, hr); w = mix(0.010, 0.022, u2.x); stiffness = mix(1.5, 3.0, u2.y); curvature = mix(0.03, 0.12, u3.x);
+  } else if (u1.x < pMedium) {
+    h = mix(0.28, 0.65, hr); w = mix(0.008, 0.018, u2.x); stiffness = mix(0.8, 1.8, u2.y); curvature = mix(0.08, 0.22, u3.x);
   } else {
-    h = mix(0.55, 1.00, u1.y); w = mix(0.006, 0.014, u2.x); stiffness = mix(0.4, 1.0, u2.y); curvature = mix(0.15, 0.40, u3.x);
+    h = mix(0.55, 1.10, hr); w = mix(0.006, 0.014, u2.x); stiffness = mix(0.4, 1.0, u2.y); curvature = mix(0.15, 0.40, u3.x);
   }
+  if (!stalk)
+    h *= mix(0.8, 1.3, tallness) * (0.85 + 0.25 * tussock);
   float lean = u3.y * 2.0 - 1.0;
   float phase = u4.x * 6.2831853;
   float cv = u4.y;
@@ -3427,6 +3447,10 @@ void main() {
     float f = (cv - 0.85) / 0.15; // drying: straw
     baseColor = mix(vec3(0.21, 0.26, 0.08), vec3(0.26, 0.25, 0.10), f);
     tipColor  = mix(vec3(0.32, 0.37, 0.10), vec3(0.47, 0.42, 0.24), f);
+  }
+  if (stalk) { // the flowering heads: straw and purplish
+    baseColor = vec3(0.22, 0.27, 0.10);
+    tipColor = mix(vec3(0.46, 0.41, 0.24), vec3(0.40, 0.31, 0.30), fract(u3.y * 9.7));
   }
   // seasons: grass dries out in late fall and winter and gets dusted with snow
   float season = pc.perFrame.season;
@@ -4827,7 +4851,7 @@ void main() {
   float edge = 4.0 * canopy * (1.0 - canopy);
   vec4 eco = terrainEco(p, kForestCell);
   float pTree = canopy * pc.density;
-  float pYoung = 0.45 * edge;
+  float pYoung = 0.45 * edge * smoothstep(0.08, 0.25, canopy); // (the mantle: along the forest's edge, not out in the meadow)
   // bushes: the decoration between the grass and the trees (the sparse, far-reaching level of Battlefield 3's terrain
   // decoration, Widmark 2012): in clumps, along the forest edges (the forest spreading) and over the pastures above the
   // valley floor and on its slopes; the flat valley meadows stay open. Present at every distance: nothing pops in
@@ -4836,7 +4860,7 @@ void main() {
   float clumps = smoothstep(-0.2, 0.8, noised(p * 0.012 + vec2(41.0, 9.0)).x + 0.6 * noised(p * 0.05 + vec2(3.0, 17.0)).x);
   // (the trees are the far-reaching level: wood pastures on the slopes above the valley, with groups of trees that still
   // show kilometers away where a bush is smaller than a pixel)
-  float pSolitary = (0.0008 * smoothstep(0.6, 0.85, eco.b) + 0.02 * clumps * smoothstep(80.0, 400.0, h) *
+  float pSolitary = (0.0012 * smoothstep(0.6, 0.85, eco.b) + 0.007 * clumps * smoothstep(80.0, 400.0, h) *
                      (1.0 - smoothstep(1700.0, 2000.0, h))) * (1.0 - canopy);
   float pBush = (0.04 + 0.35 * edge * (1.0 - canopy) + 0.1 * smoothstep(80.0, 400.0, h) + 0.1 * smoothstep(0.1, 0.4, tanSlope)) *
                 clumps * (1.0 - smoothstep(0.5, 0.9, canopy)) * (1.0 - smoothstep(1900.0, 2300.0, h)) *
@@ -4846,10 +4870,23 @@ void main() {
   bool young = r1.x >= pTree && r1.x < pTree + pYoung;
   bool solitary = r1.x >= pTree + pYoung && r1.x < pTree + pYoung + pSolitary;
   bool bush = r1.x >= pTree + pYoung + pSolitary;
+  if (bush && canopy < 0.2 && fract(r1.y * 31.7 + r0.y * 7.9) < 0.015) { // one in 70 out in the open grew into a tree
+    bush = false;
+    solitary = true;
+  }
+  // a mature tree out in the open (alone, or one of a few scattered over a meadow) grows into an open-grown giant; one
+  // in three: they keep their distance (a giant's crown is 20-30 meters across)
+  if (!young && !bush && !solitary && canopy < 0.2) {
+    if (fract(r1.y * 23.3 + r0.x * 11.1) > 0.35)
+      return;
+    solitary = true;
+  }
 
   float wet = eco.r;
   uint proto;
-  if (r2.y < eco.g * (young ? 0.6 : (solitary ? 0.25 : (bush ? 0.15 + 0.6 * smoothstep(1300.0, 1800.0, h) : 1.0)))) {
+  if (solitary && r2.y >= 0.1 * eco.g) {
+    proto = fract(r2.x * 7.31) < 0.65 ? kNumForestProtos - 2u : kNumForestProtos - 1u; // an open-grown oak or maple
+  } else if (r2.y < eco.g * (young ? 0.6 : (solitary ? 1.0 : (bush ? 0.15 + 0.6 * smoothstep(1300.0, 1800.0, h) : 1.0)))) {
     proto = min(uint(r2.x * 3.0), 2u); // spruces
   } else {
     // broadleaves: birch is the pioneer (edges, young stands, wet ground, high up), oak likes the dry lowlands, maple
@@ -4859,8 +4896,10 @@ void main() {
                   (1.2 - wet) * (1.0 - smoothstep(600.0, 1100.0, h)));
     uint dominant = min(uint(eco.a * 3.0), 2u);
     w[dominant] *= 4.0;
-    if (bush)
-      w.yz += 1.0; // the rounder, denser crowns
+    if (bush) { // the rounder, denser crowns (a birch's narrow crown on its long trunk reads as a small tree, not a bush)
+      w.yz += 1.0;
+      w.x *= 0.05;
+    }
     float pick = fract(r2.x * 7.31) * (w.x + w.y + w.z);
     uint species = pick < w.x ? 0u : (pick < w.x + w.y ? 1u : 2u);
     proto = 3u + 2u * species + (fract(r2.x * 17.9) < 0.5 ? 0u : 1u);
@@ -4868,8 +4907,10 @@ void main() {
   // size: vigour of the site, smaller trees towards the edges; young trees are a fraction of it
   float rnd = fract(r1.y * 13.7 + r0.x * 3.1);
   float scale = eco.b * (young ? 0.3 + 0.2 * rnd : (0.8 + 0.4 * rnd) * mix(0.75, 1.0, smoothstep(0.3, 0.9, canopy)));
-  if (solitary)
-    scale = eco.b * (1.05 + 0.25 * rnd); // open-grown trees spread wide
+  if (!young && !bush) // the fewer the neighbors, the wider and taller a tree grows
+    scale *= mix(1.0, 1.3, 1.0 - smoothstep(0.2, 0.6, canopy));
+  if (solitary) // the giants of the meadows, centuries old (their own prototypes; a lone spruce grows big as well)
+    scale = max(eco.b, 0.85) * (proto < 3u ? 1.5 + 0.3 * rnd : 0.9 + 0.25 * rnd);
   scale = bush ? mix(0.15, 0.35, rnd * rnd) : max(scale, 0.2);
   float angle = fract(r1.y * 3.71 + r0.y * 5.3) * 6.2831853;
   uint variant = (h2.x >> 4u) % kAnimVariants;
@@ -4877,9 +4918,9 @@ void main() {
   float opacity = 1.0 - smoothstep(0.75 * pc.farRange, pc.farRange, dHoriz);
 
   TreeInstance inst;
-  // (a bush: the crown sits on the ground, the stems below it are hidden in the grass and the crown's own shade)
+  // (a bush: the crown half sunk into the ground, the stems below it are hidden in the grass and the crown's own shade)
   ForestProto fp = pc.protos.protos[proto];
-  float sink = bush ? max(fp.sphere.y - 0.75 * fp.sphere.w, 0.0) * scale : 0.3 * scale;
+  float sink = bush ? max(fp.sphere.y - 0.2 * fp.sphere.w, 0.0) * scale : 0.3 * scale;
   inst.posScale = vec4(p.x, h - sink, p.y, scale);
   inst.rot = vec2(cos(angle), sin(angle));
   inst.fade = 1.0;
@@ -6323,6 +6364,9 @@ static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels
 }
 
 // snow cover as a function of the season [0..4)
+// F toggles the fly-by (a plain GLFW callback: no captures)
+static bool g_flybyToggle = false;
+
 static float snowFromSeason(float s) {
   return std::max(1.0f - glm::smoothstep(0.35f, 0.8f, s), glm::smoothstep(3.75f, 3.98f, s));
 }
@@ -6345,7 +6389,7 @@ VULKAN_APP_MAIN {
   lvk::IContext* ctx = app.ctx_.get();
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
-  // --clouds <coverage 0..1> --no-clouds
+  // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>]
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
@@ -6359,6 +6403,8 @@ VULKAN_APP_MAIN {
   bool noForest = false;
   bool cloudsEnabled = true;
   float cloudCoverage = 0.45f;
+  bool flybyAtStart = false; // the demo plays its fly-by from the start
+  float flybyStartTime = 0.0f; // seconds into the fly-by (repeatable shots together with --screenshot-frame)
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--camera-preset") && i + 1 < argc)
       initialPreset = atoi(argv[++i]);
@@ -6384,6 +6430,12 @@ VULKAN_APP_MAIN {
       noForest = true;
     else if (!strcmp(argv[i], "--profile"))
       logTimings = true;
+    else if (!strcmp(argv[i], "--flyby"))
+      flybyAtStart = true;
+    else if (!strcmp(argv[i], "--flyby-time") && i + 1 < argc) {
+      flybyAtStart = true;
+      flybyStartTime = (float)atof(argv[++i]);
+    }
   }
 
   // Inject shared GLSL snippets into %PLACEHOLDER%s; snippets may contain other snippets (repeated ones have include guards)
@@ -6743,12 +6795,36 @@ VULKAN_APP_MAIN {
                                                       Species_Maple,
                                                       Species_Maple,
                                                       Species_Oak,
-                                                      Species_Oak};
+                                                      Species_Oak,
+                                                      Species_Oak,
+                                                      Species_Maple};
     for (uint32_t p = 0; p != kNumForestProtos; p++) {
       Species sp = species[protoSpecies[p]];
       sp.scale *= 2.4f;
       sp.scaleV *= 2.0f;
       sp.leafScale *= 1.9f;
+      if (p >= kNumForestProtos - 2) {
+        // the giants of the meadows: grown in the open, with no neighbors to compete with for the light, a tree spends
+        // its growth on width instead of height; a short, thick bole forking low into heavy limbs that spread almost
+        // horizontally, a broad dome of a crown reaching down to the grass. Twice the forest trees' height: the crown holds
+        // several times their foliage (more twigs, more and slightly larger leaves) to stay as dense
+        sp.scale *= 1.9f;
+        sp.scaleV = 0.0f;
+        sp.baseSize = 0.2f;
+        sp.shape = 2; // hemispherical
+        sp.ratio *= 1.7f;
+        sp.flare = 1.2f;
+        sp.baseSplits = 3;
+        sp.attractionUp = 0.15f;
+        sp.lv[1].length = 0.8f;
+        sp.lv[1].downAngle = 72.0f;
+        sp.lv[1].curve = -15.0f; // the limbs sweep out, then up
+        sp.lv[1].branches = sp.lv[1].branches * 8 / 5;
+        sp.lv[2].branches += 3;
+        sp.lv[3].branches += 3;
+        sp.leavesPerStem *= 2;
+        sp.leafScale *= 1.3f;
+      }
 
       size_t segStart[kMaxStemLevels];
       for (uint32_t l = 0; l != kMaxStemLevels; l++)
@@ -7663,6 +7739,144 @@ VULKAN_APP_MAIN {
   };
   applyPreset(initialPreset, cameraOffset);
 
+  // Fly-by: the demo plays itself, a sequence of cinematic shots in the manner of the terrain trailer of Ghost Recon
+  // Wildlands ("Terrain Tools and Technology", GDC 2017): slow camera moves of about ten seconds, each shot in its own
+  // light and weather (dawn haze with the sun in the frame, crisp air over the ridges, backlit grass, a sunset), joined by
+  // fades through black and framed by letterbox bars. A shot is a cubic Bezier path for the camera and one for its target,
+  // eased at both ends; the scene parameters are interpolated along it. F toggles it, moving the camera hands it back.
+  struct FlybyShot {
+    const char* name;
+    float duration; // seconds
+    vec3 pos[4]; // Bezier control points of the camera
+    vec3 target[4]; // and of the point it looks at
+    vec2 fov; // degrees, at the start and at the end of the shot
+    float sunElevation; // the sun stays put during a shot (a moving sun marches the terrain shadows every frame)
+    float sunAzimuth;
+    vec2 season;
+    vec2 clouds; // coverage
+    float haze, wind, ev; // aerosols, wind strength, exposure compensation
+    float clearance; // the camera stays this high above the ground
+  };
+  std::vector<FlybyShot> flybyShots;
+  {
+    auto findPreset = [&](const char* name) -> const CameraPreset& {
+      for (const CameraPreset& p : presets)
+        if (!strcmp(p.name, name))
+          return p;
+      return presets[0];
+    };
+    auto above = [&](vec2 xz, float h) { return vec3(xz.x, groundHeight(xz.x, xz.y) + h, xz.y); };
+    auto at = [](vec2 xz, float y) { return vec3(xz.x, y, xz.y); };
+    auto line = [](vec3 a, vec3 b) -> std::array<vec3, 4> { return {a, glm::mix(a, b, 1.0f / 3.0f), glm::mix(a, b, 2.0f / 3.0f), b}; };
+    auto azimuthOf = [](vec2 d) { return glm::degrees(atan2f(d.x, d.y)); }; // the sun's azimuth in that direction
+    auto rotate = [](vec2 d, float degrees) {
+      const float a = glm::radians(degrees);
+      return vec2(d.x * cosf(a) - d.y * sinf(a), d.x * sinf(a) + d.y * cosf(a));
+    };
+    auto shot = [&](FlybyShot s, std::array<vec3, 4> pos, std::array<vec3, 4> target) {
+      std::copy(pos.begin(), pos.end(), s.pos);
+      std::copy(target.begin(), target.end(), s.target);
+      flybyShots.push_back(s);
+    };
+    const vec3 summit = findPreset("Summit").pos;
+    const vec2 peak(summit.x, summit.z);
+    const vec2 toPeak = glm::length(peak) > 1.0f ? glm::normalize(peak) : vec2(0.0f, -1.0f); // from the central valley
+    const vec2 side(-toPeak.y, toPeak.x);
+    const CameraPreset& forest = findPreset("Forest");
+    const vec2 forestXZ(forest.pos.x, forest.pos.z);
+    const vec2 forestDir = glm::normalize(vec2(forest.target.x, forest.target.z) - forestXZ);
+    const vec2 prairie(150.0f, 400.0f);
+    const vec2 prairieDir = glm::normalize(vec2(-250.0f, -400.0f) - prairie);
+
+    // dawn: rising over the valley towards the sun, the haze glowing in its light
+    shot({.name = "Dawn", .duration = 10.0f, .fov = {50.0f, 46.0f}, .sunElevation = 2.5f, .sunAzimuth = 192.0f,
+          .season = {2.0f, 2.0f}, .clouds = {0.3f, 0.3f}, .haze = 9.0f, .wind = 0.3f, .ev = 0.3f, .clearance = 20.0f},
+         {above({0.0f, 1500.0f}, 120.0f), above({0.0f, 1200.0f}, 150.0f), above({0.0f, 800.0f}, 190.0f), above({30.0f, 450.0f}, 230.0f)},
+         line(above({-300.0f, -4000.0f}, 180.0f), above({200.0f, -4000.0f}, 260.0f)));
+    // the ridges: a telephoto pass along the summit's flank in a raking light that carves out every gully
+    shot({.name = "Ridges", .duration = 10.0f, .fov = {32.0f, 30.0f}, .sunElevation = 12.0f,
+          .sunAzimuth = azimuthOf(side + 0.3f * toPeak), .season = {2.0f, 2.0f},
+          .clouds = {0.5f, 0.5f}, .haze = 2.0f, .wind = 0.5f, .ev = 0.3f, .clearance = 60.0f},
+         line(at(peak - toPeak * 1900.0f + side * 900.0f, summit.y + 220.0f),
+              at(peak - toPeak * 1600.0f - side * 400.0f, summit.y + 330.0f)),
+         line(at(peak + side * 250.0f, summit.y - 180.0f), at(peak - side * 250.0f, summit.y - 220.0f)));
+    // the meadow: a low dolly through the grass, the wind running over it, the low sun shining through the blades
+    {
+      const vec2 a = prairie, b = prairie + prairieDir * 60.0f;
+      const vec2 sun = rotate(prairieDir, -35.0f);
+      shot({.name = "Meadow", .duration = 9.0f, .fov = {58.0f, 52.0f}, .sunElevation = 10.0f,
+            .sunAzimuth = azimuthOf(sun), .season = {2.0f, 2.0f}, .clouds = {0.45f, 0.45f}, .haze = 4.0f,
+            .wind = 1.5f, .ev = 0.2f, .clearance = 0.6f},
+           line(above(a, 0.8f), above(b, 1.4f)),
+           line(above(a + prairieDir * 500.0f, 6.0f), above(b + rotate(prairieDir, 6.0f) * 500.0f, 14.0f)));
+    }
+    // the canopy: skimming over the treetops, then rising to reveal the valley
+    {
+      const vec2 a = forestXZ - forestDir * 60.0f, b = forestXZ + forestDir * 160.0f;
+      const vec2 sun = rotate(-forestDir, 40.0f);
+      shot({.name = "Canopy", .duration = 9.0f, .fov = {52.0f, 48.0f}, .sunElevation = 35.0f,
+            .sunAzimuth = azimuthOf(sun), .season = {2.0f, 2.0f}, .clouds = {0.5f, 0.5f}, .haze = 2.0f, .wind = 0.8f,
+            .ev = 0.0f, .clearance = 28.0f},
+           {above(a, 30.0f), above(glm::mix(a, b, 0.4f), 30.0f), above(glm::mix(a, b, 0.75f), 40.0f), above(b, 80.0f)},
+           {above(a + forestDir * 300.0f, 5.0f), above(a + forestDir * 600.0f, 10.0f), above(b + forestDir * 1200.0f, 40.0f),
+            above(b + forestDir * 2000.0f, 80.0f)});
+    }
+    // the seasons: a slow crane away from the forest edge while the year turns from summer into winter
+    shot({.name = "Seasons", .duration = 12.0f, .fov = {45.0f, 45.0f}, .sunElevation = 24.0f, .sunAzimuth = 125.0f,
+          .season = {2.0f, 3.9f}, .clouds = {0.4f, 0.65f}, .haze = 3.0f, .wind = 0.7f, .ev = 0.0f, .clearance = 5.0f},
+         line(above({330.0f, 640.0f}, 14.0f), above({420.0f, 760.0f}, 110.0f)),
+         line(above({100.0f, 400.0f}, 4.0f), above({80.0f, 380.0f}, 0.0f)));
+    // sunset: on the summit, pushing in towards the valley, the sun on the far mountains
+    {
+      const vec2 toValley = -toPeak;
+      const vec2 a = peak + toPeak * 25.0f, b = peak + toValley * 30.0f;
+      shot({.name = "Sunset", .duration = 12.0f, .fov = {44.0f, 40.0f}, .sunElevation = 2.0f,
+            .sunAzimuth = azimuthOf(rotate(toValley, 18.0f)), .season = {2.0f, 2.0f},
+            .clouds = {0.4f, 0.4f}, .haze = 6.0f, .wind = 0.4f, .ev = 0.2f, .clearance = 3.0f},
+           line(above(a, 5.0f), above(b, 4.0f)),
+           line(at(peak + toValley * 3000.0f, 0.55f * summit.y), at(peak + toValley * 3000.0f, 0.45f * summit.y)));
+    }
+  }
+  float flybyLength = 0.0f;
+  for (const FlybyShot& s : flybyShots)
+    flybyLength += s.duration;
+  struct {
+    bool active = false;
+    float time = 0.0f;
+    int shot = -1;
+    float letterbox = 0.0f; // 0..1: how far the bars are in
+    // the user's settings, restored when the fly-by ends
+    float fov, sunElevation, sunAzimuth, season, clouds, haze, wind, ev;
+    bool cloudsEnabled, animateSeasons;
+  } flyby;
+  float fovDeg = 45.0f;
+  auto startFlyby = [&](float time) {
+    flyby = {.active = true, .time = time, .letterbox = flyby.letterbox, .fov = fovDeg, .sunElevation = sunElevation,
+             .sunAzimuth = sunAzimuth, .season = season, .clouds = cloudCoverage, .haze = haze, .wind = windStrength,
+             .ev = exposureCompensation, .cloudsEnabled = cloudsEnabled, .animateSeasons = animateSeasons};
+  };
+  auto stopFlyby = [&]() {
+    if (!flyby.active)
+      return;
+    flyby.active = false;
+    fovDeg = flyby.fov;
+    sunElevation = flyby.sunElevation;
+    sunAzimuth = flyby.sunAzimuth;
+    season = flyby.season;
+    cloudCoverage = flyby.clouds;
+    haze = flyby.haze;
+    windStrength = flyby.wind;
+    exposureCompensation = flyby.ev;
+    cloudsEnabled = flyby.cloudsEnabled;
+    animateSeasons = flyby.animateSeasons;
+  };
+  app.addKeyCallback([](GLFWwindow*, int key, int, int action, int) {
+    if (key == GLFW_KEY_F && action == GLFW_PRESS && !ImGui::GetIO().WantCaptureKeyboard)
+      g_flybyToggle = true;
+  });
+  if (flybyAtStart)
+    startFlyby(flybyStartTime);
+
   // MSAA textures (recreated on resize)
   lvk::Holder<lvk::TextureHandle> msaaColor;
   lvk::Holder<lvk::TextureHandle> hdrColor; // the resolved main pass
@@ -7956,7 +8170,60 @@ VULKAN_APP_MAIN {
       });
     }
 
-    const float fov = float(45.0f * (M_PI / 180.0f));
+    // the fly-by: F toggles it; moving the camera (the keys, or the mouse outside the UI) hands the camera back
+    if (g_flybyToggle) {
+      g_flybyToggle = false;
+      if (flyby.active)
+        stopFlyby();
+      else
+        startFlyby(0.0f);
+    }
+    if (flyby.active) {
+      const auto& m = app.positioner_.movement_;
+      if (m.forward_ || m.backward_ || m.left_ || m.right_ || m.up_ || m.down_ ||
+          (app.mouseState_.pressedLeft && !ImGui::GetIO().WantCaptureMouse))
+        stopFlyby();
+    }
+    float fade = 1.0f; // through black between the shots
+    if (flyby.active && !flybyShots.empty()) {
+      flyby.time = fmodf(flyby.time, flybyLength);
+      int index = 0;
+      float t = flyby.time;
+      while (index + 1 < (int)flybyShots.size() && t >= flybyShots[index].duration)
+        t -= flybyShots[index++].duration;
+      const FlybyShot& shot = flybyShots[index];
+      if (index != flyby.shot) {
+        // a cut: the exposure and the clouds' history start over
+        flyby.shot = index;
+        exposureReset = true;
+        cloudHistoryValid = false;
+      }
+      const float x = std::clamp(t / shot.duration, 0.0f, 1.0f);
+      const float u = glm::mix(x, x * x * (3.0f - 2.0f * x), 0.6f); // eased at both ends, still moving there
+      auto bezier = [u](const vec3* p) {
+        const float v = 1.0f - u;
+        return v * v * v * p[0] + 3.0f * v * v * u * p[1] + 3.0f * v * u * u * p[2] + u * u * u * p[3];
+      };
+      vec3 pos = bezier(shot.pos);
+      pos.y = std::max(pos.y, groundHeight(pos.x, pos.z) + shot.clearance);
+      app.positioner_.lookAt(pos, bezier(shot.target), vec3(0.0f, 1.0f, 0.0f));
+      fovDeg = glm::mix(shot.fov.x, shot.fov.y, u);
+      sunElevation = shot.sunElevation;
+      sunAzimuth = shot.sunAzimuth;
+      season = glm::mix(shot.season.x, shot.season.y, x);
+      animateSeasons = false;
+      cloudsEnabled = true;
+      cloudCoverage = glm::mix(shot.clouds.x, shot.clouds.y, x);
+      haze = shot.haze;
+      windStrength = shot.wind;
+      exposureCompensation = shot.ev;
+      const float kFade = 0.9f;
+      fade = std::min(glm::smoothstep(0.0f, kFade, t), glm::smoothstep(0.0f, kFade, shot.duration - t));
+      flyby.time += deltaSeconds;
+    }
+    flyby.letterbox = std::clamp(flyby.letterbox + (flyby.active ? deltaSeconds : -deltaSeconds) / 0.8f, 0.0f, 1.0f);
+
+    const float fov = glm::radians(fovDeg);
     // screenshots run with a fixed time step: the same frame number shows the same wind, whatever the frame rate
     simulatedTime += deltaSeconds;
     const float currentTime = app.cfg_.screenshotFrameNumber ? simulatedTime : (float)glfwGetTime();
@@ -8816,144 +9083,154 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({});
         const struct {
           uint32_t texHDR, samp, texBloom;
-          float bloom;
-        } postPC = {hdrColor.index(), atmosphereSampler.index(), bloomUp[0].index(), bloomStrength};
+          float bloom, fade, letterbox;
+        } postPC = {hdrColor.index(),
+                    atmosphereSampler.index(),
+                    bloomUp[0].index(),
+                    bloomStrength,
+                    fade,
+                    flyby.letterbox * std::max(0.25f * (1.0f - aspectRatio / 2.39f), 0.0f)}; // half of cinemascope's bars
         buffer.cmdPushConstants(postPC);
         buffer.cmdDraw(3);
         markPass("Post");
         app.imgui_->beginFrame(framebuffer);
         ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
         ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
-        ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-        ImGui::Text("Camera");
-        ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
-        ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
-        for (size_t i = 0; i != presets.size(); i++) {
-          if (i)
-            ImGui::SameLine();
-          ImGui::PushID((int)i); // the preset names repeat other labels ("Forest")
-          if (ImGui::Button(presets[i].name))
-            applyPreset((int)i);
-          ImGui::PopID();
-        }
-        ImGui::Text("Position: %.0f, %.0f, %.0f (%.1f m above ground)",
-                    cameraPos.x,
-                    cameraPos.y,
-                    cameraPos.z,
-                    cameraPos.y - groundHeight(cameraPos.x, cameraPos.z));
-        ImGui::Separator();
-        ImGui::Text("Terrain / Atmosphere");
-        ImGui::SliderFloat("Terrain LOD Distance", &terrainLodBase, 80.0f, 400.0f, "%.0f m");
-        ImGui::Text("%u patches (%u in the shadow map), %.2fM triangles",
-                    (uint32_t)terrainNodes.size(),
-                    (uint32_t)terrainNodesShadow.size(),
-                    float(terrainNodes.size() * kPatchQuads * kPatchQuads * 2) * 1e-6f);
-        ImGui::Checkbox("Auto Exposure", &autoExposure);
-        if (autoExposure)
-          ImGui::SliderFloat("Exposure Compensation", &exposureCompensation, -3.0f, 3.0f, "%+.1f EV");
-        else
-          ImGui::SliderFloat("Exposure", &exposure, 0.5f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
-        ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
-        ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
-        ImGui::Separator();
-        ImGui::Text("Clouds");
-        ImGui::Checkbox("Clouds", &cloudsEnabled);
-        ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Cloud Density", &cloudDensity, 0.005f, 0.2f, "%.3f / m", ImGuiSliderFlags_Logarithmic);
-        ImGui::SliderFloat("Cloud Base", &cloudBase, 1000.0f, 8000.0f, "%.0f m");
-        ImGui::SliderFloat("Cloud Thickness", &cloudThickness, 300.0f, 6000.0f, "%.0f m");
-        ImGui::SliderFloat("Cloud Wind Speed", &cloudWindSpeed, 0.0f, 60.0f, "%.0f m/s");
-        ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
-        ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
-        ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
-        ImGui::Separator();
-        ImGui::Text("Grass");
-        ImGui::Checkbox("Grass", &grassEnabled);
-        ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
-        ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
-        ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
-        ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
-        ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
-        ImGui::SliderFloat("Max Blade Widening", &grassMaxWidening, 1.0f, 8.0f);
-        ImGui::Text("Blades: %.2fM (depth %.2fM, shadow %.2fM)", grassBlades[0] * 1e-6f, grassBlades[1] * 1e-6f, grassBlades[2] * 1e-6f);
-        ImGui::Separator();
-        ImGui::Text("Wind");
-        ImGui::SliderFloat("Wind Strength", &windStrength, 0.0f, 2.0f);
-        ImGui::SliderFloat("Wind Direction", &windAngle, 0.0f, 360.0f, "%.0f deg");
-        ImGui::SliderFloat("Wind Frequency", &windFrequency, 1.0f, 16.0f, "%.0f");
-        ImGui::SliderFloat("Wind Speed", &windSpeed, 0.5f, 5.0f);
-        ImGui::SliderFloat("Gust Strength", &gustStrength, 0.0f, 1.0f);
-        ImGui::SliderFloat("Gust Frequency", &gustFrequency, 1.0f, 4.0f, "%.0f");
-        ImGui::Separator();
-        ImGui::Text("Trees");
-        char seasonFormat[32];
-        snprintf(seasonFormat, sizeof(seasonFormat), "%%.2f (%s)", seasonName(season));
-        ImGui::SliderFloat("Season", &season, 0.0f, 3.999f, seasonFormat);
-        ImGui::Checkbox("Cycle Seasons", &animateSeasons);
-        if (animateSeasons)
-          ImGui::SliderFloat("Season Speed", &seasonSpeed, 0.01f, 0.5f);
-        ImGui::SliderFloat("Tree Wind Response", &treeWind, 0.0f, 3.0f);
-        ImGui::SliderFloat("Leaf LOD Distance", &leafLodDist, 5.0f, 60.0f);
-        ImGui::Text("%u trees: %u oak, %u maple, %u birch, %u spruce, %u apple",
-                    (uint32_t)treeInfos.size(),
-                    speciesCount[Species_Oak],
-                    speciesCount[Species_Maple],
-                    speciesCount[Species_Birch],
-                    speciesCount[Species_Spruce],
-                    speciesCount[Species_Apple]);
-        ImGui::Text("%u stem segments, %u leaves", totalSegments, totalLeaves);
-        ImGui::Separator();
-        ImGui::Text("Forest");
-        ImGui::Checkbox("Forest", &forestEnabled);
-        ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
-        ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 400.0f, "%.0f m");
-        ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
-        ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
-        {
-          uint32_t near[kTreeLists] = {};
-          for (uint32_t i = 0; i != kNearSlots; i++)
-            near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
-          ImGui::Text("Geometry trees %u (shadow %u), impostors %u (shadow %u, far %u)",
-                      near[0],
-                      near[1],
-                      forestStats[kNearSlots],
-                      forestStats[kNearSlots + 1],
-                      forestStats[kNearSlots + 2]);
-        }
-        ImGui::Separator();
-        ImGui::Text("Sun / Shadow");
-        ImGui::SliderFloat("Sun Elevation", &sunElevation, -5.0f, 89.0f, "%.0f deg");
-        ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
-        ImGui::SliderFloat("Shadow Distance", &shadowDistance, 20.0f, 400.0f, "%.0f m");
-        ImGui::SliderFloat("Tree Shadow Distance", &shadowDistanceFar, 100.0f, 1500.0f, "%.0f m");
-        ImGui::SliderFloat("Depth Bias", &depthBiasMeters, 0.0f, 0.3f, "%.3f m");
-        ImGui::Checkbox("Show Shadow Map", &showShadowMap);
-        if (showShadowMap) {
-          ImGui::Image(shadowMap.index(), ImVec2(256, 256));
+        if (!flyby.active) {
+          ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+          ImGui::Text("Camera");
+          if (ImGui::Button("Fly-by (F)"))
+            startFlyby(0.0f);
           ImGui::SameLine();
-          ImGui::Image(shadowMapFar.index(), ImVec2(256, 256));
-        }
-        ImGui::Separator();
-        ImGui::Text("SSAO");
-        ImGui::Checkbox("Enable SSAO", &ssaoEnabled);
-        if (ssaoEnabled) {
-          ImGui::SliderFloat("SSAO Radius", &ssaoRadius, 0.1f, 2.0f);
-          ImGui::SliderFloat("SSAO Bias", &ssaoBias, 0.001f, 0.1f, "%.3f");
-          ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
-        }
-        ImGui::Separator();
-        ImGui::Checkbox("GPU Timings", &profileGpu);
-        if (profileGpu) {
-          float total = 0.0f;
-          for (uint32_t i = 0; i != profiler.numPasses; i++) {
-            ImGui::Text("  %-16s %6.2f ms", profiler.names[i] ? profiler.names[i] : "", profiler.ms[i]);
-            total += profiler.ms[i];
+          ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
+          ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
+          for (size_t i = 0; i != presets.size(); i++) {
+            if (i)
+              ImGui::SameLine();
+            ImGui::PushID((int)i); // the preset names repeat other labels ("Forest")
+            if (ImGui::Button(presets[i].name))
+              applyPreset((int)i);
+            ImGui::PopID();
           }
-          ImGui::Text("  %-16s %6.2f ms", "Total", total);
+          ImGui::Text("Position: %.0f, %.0f, %.0f (%.1f m above ground)",
+                      cameraPos.x,
+                      cameraPos.y,
+                      cameraPos.z,
+                      cameraPos.y - groundHeight(cameraPos.x, cameraPos.z));
+          ImGui::Separator();
+          ImGui::Text("Terrain / Atmosphere");
+          ImGui::SliderFloat("Terrain LOD Distance", &terrainLodBase, 80.0f, 400.0f, "%.0f m");
+          ImGui::Text("%u patches (%u in the shadow map), %.2fM triangles",
+                      (uint32_t)terrainNodes.size(),
+                      (uint32_t)terrainNodesShadow.size(),
+                      float(terrainNodes.size() * kPatchQuads * kPatchQuads * 2) * 1e-6f);
+          ImGui::Checkbox("Auto Exposure", &autoExposure);
+          if (autoExposure)
+            ImGui::SliderFloat("Exposure Compensation", &exposureCompensation, -3.0f, 3.0f, "%+.1f EV");
+          else
+            ImGui::SliderFloat("Exposure", &exposure, 0.5f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+          ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
+          ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
+          ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
+          ImGui::Separator();
+          ImGui::Text("Clouds");
+          ImGui::Checkbox("Clouds", &cloudsEnabled);
+          ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
+          ImGui::SliderFloat("Cloud Density", &cloudDensity, 0.005f, 0.2f, "%.3f / m", ImGuiSliderFlags_Logarithmic);
+          ImGui::SliderFloat("Cloud Base", &cloudBase, 1000.0f, 8000.0f, "%.0f m");
+          ImGui::SliderFloat("Cloud Thickness", &cloudThickness, 300.0f, 6000.0f, "%.0f m");
+          ImGui::SliderFloat("Cloud Wind Speed", &cloudWindSpeed, 0.0f, 60.0f, "%.0f m/s");
+          ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
+          ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
+          ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
+          ImGui::Separator();
+          ImGui::Text("Grass");
+          ImGui::Checkbox("Grass", &grassEnabled);
+          ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
+          ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
+          ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
+          ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
+          ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
+          ImGui::SliderFloat("Max Blade Widening", &grassMaxWidening, 1.0f, 8.0f);
+          ImGui::Text("Blades: %.2fM (depth %.2fM, shadow %.2fM)", grassBlades[0] * 1e-6f, grassBlades[1] * 1e-6f, grassBlades[2] * 1e-6f);
+          ImGui::Separator();
+          ImGui::Text("Wind");
+          ImGui::SliderFloat("Wind Strength", &windStrength, 0.0f, 2.0f);
+          ImGui::SliderFloat("Wind Direction", &windAngle, 0.0f, 360.0f, "%.0f deg");
+          ImGui::SliderFloat("Wind Frequency", &windFrequency, 1.0f, 16.0f, "%.0f");
+          ImGui::SliderFloat("Wind Speed", &windSpeed, 0.5f, 5.0f);
+          ImGui::SliderFloat("Gust Strength", &gustStrength, 0.0f, 1.0f);
+          ImGui::SliderFloat("Gust Frequency", &gustFrequency, 1.0f, 4.0f, "%.0f");
+          ImGui::Separator();
+          ImGui::Text("Trees");
+          char seasonFormat[32];
+          snprintf(seasonFormat, sizeof(seasonFormat), "%%.2f (%s)", seasonName(season));
+          ImGui::SliderFloat("Season", &season, 0.0f, 3.999f, seasonFormat);
+          ImGui::Checkbox("Cycle Seasons", &animateSeasons);
+          if (animateSeasons)
+            ImGui::SliderFloat("Season Speed", &seasonSpeed, 0.01f, 0.5f);
+          ImGui::SliderFloat("Tree Wind Response", &treeWind, 0.0f, 3.0f);
+          ImGui::SliderFloat("Leaf LOD Distance", &leafLodDist, 5.0f, 60.0f);
+          ImGui::Text("%u trees: %u oak, %u maple, %u birch, %u spruce, %u apple",
+                      (uint32_t)treeInfos.size(),
+                      speciesCount[Species_Oak],
+                      speciesCount[Species_Maple],
+                      speciesCount[Species_Birch],
+                      speciesCount[Species_Spruce],
+                      speciesCount[Species_Apple]);
+          ImGui::Text("%u stem segments, %u leaves", totalSegments, totalLeaves);
+          ImGui::Separator();
+          ImGui::Text("Forest");
+          ImGui::Checkbox("Forest", &forestEnabled);
+          ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
+          ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 400.0f, "%.0f m");
+          ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
+          ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
+          {
+            uint32_t near[kTreeLists] = {};
+            for (uint32_t i = 0; i != kNearSlots; i++)
+              near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
+            ImGui::Text("Geometry trees %u (shadow %u), impostors %u (shadow %u, far %u)",
+                        near[0],
+                        near[1],
+                        forestStats[kNearSlots],
+                        forestStats[kNearSlots + 1],
+                        forestStats[kNearSlots + 2]);
+          }
+          ImGui::Separator();
+          ImGui::Text("Sun / Shadow");
+          ImGui::SliderFloat("Sun Elevation", &sunElevation, -5.0f, 89.0f, "%.0f deg");
+          ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
+          ImGui::SliderFloat("Shadow Distance", &shadowDistance, 20.0f, 400.0f, "%.0f m");
+          ImGui::SliderFloat("Tree Shadow Distance", &shadowDistanceFar, 100.0f, 1500.0f, "%.0f m");
+          ImGui::SliderFloat("Depth Bias", &depthBiasMeters, 0.0f, 0.3f, "%.3f m");
+          ImGui::Checkbox("Show Shadow Map", &showShadowMap);
+          if (showShadowMap) {
+            ImGui::Image(shadowMap.index(), ImVec2(256, 256));
+            ImGui::SameLine();
+            ImGui::Image(shadowMapFar.index(), ImVec2(256, 256));
+          }
+          ImGui::Separator();
+          ImGui::Text("SSAO");
+          ImGui::Checkbox("Enable SSAO", &ssaoEnabled);
+          if (ssaoEnabled) {
+            ImGui::SliderFloat("SSAO Radius", &ssaoRadius, 0.1f, 2.0f);
+            ImGui::SliderFloat("SSAO Bias", &ssaoBias, 0.001f, 0.1f, "%.3f");
+            ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
+          }
+          ImGui::Separator();
+          ImGui::Checkbox("GPU Timings", &profileGpu);
+          if (profileGpu) {
+            float total = 0.0f;
+            for (uint32_t i = 0; i != profiler.numPasses; i++) {
+              ImGui::Text("  %-16s %6.2f ms", profiler.names[i] ? profiler.names[i] : "", profiler.ms[i]);
+              total += profiler.ms[i];
+            }
+            ImGui::Text("  %-16s %6.2f ms", "Total", total);
+          }
+          ImGui::End();
+          app.drawFPS();
         }
-        ImGui::End();
-        app.drawFPS();
         app.imgui_->endFrame(buffer);
       }
       buffer.cmdEndRendering();
