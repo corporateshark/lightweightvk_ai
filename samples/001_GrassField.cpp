@@ -72,6 +72,10 @@
 //  - no pops: geometry and impostors cross-fade through complementary MSAA sample masks, the shadow casters through
 //    leaves dropping out while the impostor shadow grows; distant impostors fade out
 //  - no flicker: soft prefiltered coverage instead of an alpha test, so distant trees stay stable under motion
+//
+// Fly-by: cinematic shots after the terrain trailer of Ghost Recon Wildlands; in the sunset an old bush plane (a glTF
+// model with metallic-roughness materials, loaded with cgltf) comes out of the haze towards the camera, banking into
+// its turn, its propeller a translucent disk of motion-blurred blades
 
 #include "VulkanApp.h"
 
@@ -83,6 +87,12 @@
 #include <string>
 #include <thread>
 #include <unordered_set>
+
+#define CGLTF_IMPLEMENTATION
+#include <cgltf/cgltf.h>
+#include <glm/gtc/matrix_inverse.hpp>
+#include <glm/gtc/packing.hpp>
+#include <glm/gtc/type_ptr.hpp>
 
 constexpr float kFieldSize = 20.0f;
 constexpr uint32_t kWindTexSize = 256;
@@ -6402,6 +6412,177 @@ static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels
 // F toggles the fly-by (a plain GLFW callback: no captures)
 static bool g_flybyToggle = false;
 
+// Airplane: a glTF model with metallic-roughness materials (constant factors), flattened into one mesh in model space
+// (the nose along -Z, up along +Y, meters). The propeller's blades come last: they spin around the model's Z axis
+// through the propeller's hub and are drawn as a translucent disk of motion-blurred copies.
+const char* codeAirplaneCommon = R"(
+struct AirplaneVertex {
+  float px, py, pz;
+  uint color;    // linear base color (RGBA8)
+  float nx, ny, nz;
+  uint material; // x = metallic, y = roughness (unorm8)
+};
+layout(std430, buffer_reference) readonly buffer AirplaneVertices {
+  AirplaneVertex v[];
+};
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  AirplaneVertices vertices;
+  mat4 model;     // model -> camera-relative world (a rigid transform)
+  vec4 propeller; // xy = the hub in model space, z = the blades' angle, w = the arc they sweep over during a frame
+  uint copies;    // of the blades over that arc
+} pc;
+)";
+
+const char* codeAirplaneVS = R"(
+layout (location=0) out vec3 v_Normal;
+layout (location=1) out vec3 v_WorldPos;
+layout (location=2) out vec4 v_ShadowCoords;
+layout (location=3) flat out vec3 v_Color;
+layout (location=4) flat out vec2 v_Material;
+
+%PER_FRAME%
+%AIRPLANE_COMMON%
+
+void main() {
+  AirplaneVertex a = pc.vertices.v[gl_VertexIndex];
+  vec3 p = vec3(a.px, a.py, a.pz);
+  vec3 n = vec3(a.nx, a.ny, a.nz);
+#ifdef BLADES
+  float angle = pc.propeller.z + pc.propeller.w * (float(gl_InstanceIndex) + 0.5) / float(pc.copies);
+  mat2 r = mat2(cos(angle), sin(angle), -sin(angle), cos(angle));
+  p.xy = pc.propeller.xy + r * (p.xy - pc.propeller.xy);
+  n.xy = r * n.xy;
+#endif
+  vec3 rel = (pc.model * vec4(p, 1.0)).xyz;
+  v_Normal = mat3(pc.model) * n;
+  v_WorldPos = rel + pc.perFrame.cameraPos.xyz;
+  v_ShadowCoords = pc.perFrame.light * vec4(rel, 1.0);
+  v_Color = unpackUnorm4x8(a.color).rgb;
+  v_Material = unpackUnorm4x8(a.material).xy;
+  gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(rel, 1.0);
+}
+)";
+
+const char* codeAirplaneFS = R"(
+layout (location=0) in vec3 v_Normal;
+layout (location=1) in vec3 v_WorldPos;
+layout (location=2) in vec4 v_ShadowCoords;
+layout (location=3) flat in vec3 v_Color;
+layout (location=4) flat in vec2 v_Material;
+layout (location=0) out vec4 out_FragColor;
+
+%PER_FRAME%
+%AIRPLANE_COMMON%
+%SHADOW_FUNC%
+%AERIAL_FUNC%
+
+void main() {
+  vec3 N = normalize(gl_FrontFacing ? v_Normal : -v_Normal);
+  vec3 L = normalize(pc.perFrame.lightDir.xyz);
+  vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
+  vec3 base = v_Color;
+  float metallic = v_Material.x;
+  float roughness = max(v_Material.y, 0.1);
+  // metals: a colored specular, approximated by a scalar F0 and a tint
+  float peak = max(base.r, max(base.g, base.b));
+  float F0 = mix(0.04, peak, metallic);
+  vec3 tint = mix(vec3(1.0), base / max(peak, 1e-4), metallic);
+  // in the open air: no SSAO and no horizon, the sky light (with its ground bounce) from all around
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords);
+  vec3 color = base * (1.0 - metallic) / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N)) +
+               tint * (E * specularGGX(N, V, L, roughness, F0) + skySpecular(N, V, roughness, F0, 1.0));
+#ifdef BLADES
+  // the copies overlap: together the blades block about a third of the background, more of it towards the hub
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), 2.5 / float(pc.copies));
+#else
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
+#endif
+}
+)";
+
+struct AirplaneVertex {
+  vec3 pos;
+  uint32_t color; // linear base color, RGBA8
+  vec3 normal;
+  uint32_t material; // x = metallic, y = roughness (unorm8)
+};
+static_assert(sizeof(AirplaneVertex) == 32);
+
+struct AirplaneMesh {
+  std::vector<AirplaneVertex> vertices;
+  std::vector<uint32_t> indices;
+  uint32_t numBodyIndices = 0; // the airframe, then the propeller's blades
+  vec2 hub = vec2(0.0f);       // the propeller's axis (along Z) in model space
+};
+
+// A binary glTF: every triangle primitive of the default scene, transformed into model space. The propeller is the node
+// named "propeller": its primitives that reach out from its axis are the blades (its spinner turns unseen).
+static AirplaneMesh loadAirplane(const std::vector<uint8_t>& glb) {
+  AirplaneMesh mesh;
+  cgltf_options options = {};
+  cgltf_data* data = nullptr;
+  if (glb.empty() || cgltf_parse(&options, glb.data(), glb.size(), &data) != cgltf_result_success)
+    return mesh;
+  if (cgltf_load_buffers(&options, data, nullptr) != cgltf_result_success) {
+    cgltf_free(data);
+    return mesh;
+  }
+  std::vector<uint32_t> blades;
+  for (cgltf_size n = 0; n != data->nodes_count; n++) {
+    const cgltf_node& node = data->nodes[n];
+    if (!node.mesh)
+      continue;
+    mat4 world;
+    cgltf_node_transform_world(&node, glm::value_ptr(world));
+    const mat3 normalMatrix = glm::inverseTranspose(mat3(world));
+    const bool propeller = node.name && !strcmp(node.name, "propeller");
+    if (propeller)
+      mesh.hub = vec2(world[3]);
+    for (cgltf_size p = 0; p != node.mesh->primitives_count; p++) {
+      const cgltf_primitive& prim = node.mesh->primitives[p];
+      const cgltf_accessor* positions = nullptr;
+      const cgltf_accessor* normals = nullptr;
+      for (cgltf_size a = 0; a != prim.attributes_count; a++) {
+        if (prim.attributes[a].type == cgltf_attribute_type_position)
+          positions = prim.attributes[a].data;
+        if (prim.attributes[a].type == cgltf_attribute_type_normal)
+          normals = prim.attributes[a].data;
+      }
+      if (prim.type != cgltf_primitive_type_triangles || !positions || !normals)
+        continue;
+      vec4 baseColor(0.8f, 0.8f, 0.8f, 1.0f);
+      float metallic = 1.0f, roughness = 1.0f;
+      if (prim.material && prim.material->has_pbr_metallic_roughness) {
+        const cgltf_pbr_metallic_roughness& pbr = prim.material->pbr_metallic_roughness;
+        baseColor = glm::make_vec4(pbr.base_color_factor);
+        metallic = pbr.metallic_factor;
+        roughness = pbr.roughness_factor;
+      }
+      const uint32_t color = glm::packUnorm4x8(baseColor);
+      const uint32_t material = glm::packUnorm4x8(vec4(metallic, roughness, 0.0f, 0.0f));
+      const uint32_t first = (uint32_t)mesh.vertices.size();
+      float reach = 0.0f;
+      for (cgltf_size v = 0; v != positions->count; v++) {
+        vec3 pos, normal;
+        cgltf_accessor_read_float(positions, v, glm::value_ptr(pos), 3);
+        cgltf_accessor_read_float(normals, v, glm::value_ptr(normal), 3);
+        pos = vec3(world * vec4(pos, 1.0f));
+        mesh.vertices.push_back({pos, color, glm::normalize(normalMatrix * normal), material});
+        reach = std::max(reach, glm::length(vec2(pos) - mesh.hub));
+      }
+      std::vector<uint32_t>& out = propeller && reach > 0.5f ? blades : mesh.indices;
+      const cgltf_size count = prim.indices ? prim.indices->count : positions->count;
+      for (cgltf_size i = 0; i != count; i++)
+        out.push_back(first + (uint32_t)(prim.indices ? cgltf_accessor_read_index(prim.indices, i) : i));
+    }
+  }
+  cgltf_free(data);
+  mesh.numBodyIndices = (uint32_t)mesh.indices.size();
+  mesh.indices.insert(mesh.indices.end(), blades.begin(), blades.end());
+  return mesh;
+}
+
 static float snowFromSeason(float s) {
   return std::max(1.0f - glm::smoothstep(0.35f, 0.8f, s), glm::smoothstep(3.75f, 3.98f, s));
 }
@@ -6497,6 +6678,7 @@ VULKAN_APP_MAIN {
         {"%IMPOSTOR_FUNC%", codeImpostorFunc},
         {"%TERRAIN_LAYOUT%", codeTerrainLayout},
         {"%CROWN_FUNC%", codeCrownFunc},
+        {"%AIRPLANE_COMMON%", codeAirplaneCommon},
         {"%CONSTS%", shaderConstants.c_str()},
     };
     std::string s(src);
@@ -7558,6 +7740,66 @@ VULKAN_APP_MAIN {
       .debugName = "Pipeline: leaf",
   });
 
+  // Airplane: a Cessna 208 Caravan (CC0, Zuujis free game assets) for the fly-by
+  const AirplaneMesh airplane = loadAirplane(app.loadFile((app.folderThirdParty_ + "free-game-assets-aircraft/c208b.glb").c_str()));
+  if (airplane.indices.empty())
+    LLOGW("Cannot load the airplane (third-party/deps/src/free-game-assets-aircraft/c208b.glb)\n");
+  lvk::Holder<lvk::BufferHandle> bufAirplaneVertices = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = std::max<size_t>(airplane.vertices.size(), 1) * sizeof(AirplaneVertex),
+      .data = airplane.vertices.empty() ? nullptr : airplane.vertices.data(),
+      .debugName = "Buffer: airplane vertices",
+  });
+  lvk::Holder<lvk::BufferHandle> bufAirplaneIndices = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Index,
+      .storage = lvk::StorageType_Device,
+      .size = std::max<size_t>(airplane.indices.size(), 1) * sizeof(uint32_t),
+      .data = airplane.indices.empty() ? nullptr : airplane.indices.data(),
+      .debugName = "Buffer: airplane indices",
+  });
+  lvk::Holder<lvk::ShaderModuleHandle> smAirplaneVert = createShader(codeAirplaneVS, lvk::Stage_Vert, "Shader Module: airplane (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smAirplaneFrag = createShader(codeAirplaneFS, lvk::Stage_Frag, "Shader Module: airplane (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smBladesVert =
+      createShaderVariant("#define BLADES\n", codeAirplaneVS, lvk::Stage_Vert, "Shader Module: airplane blades (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smBladesFrag =
+      createShaderVariant("#define BLADES\n", codeAirplaneFS, lvk::Stage_Frag, "Shader Module: airplane blades (frag)");
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineAirplane = ctx->createRenderPipeline({
+      .topology = lvk::Topology_Triangle,
+      .smVert = smAirplaneVert,
+      .smFrag = smAirplaneFrag,
+      .color = {{.format = kHDRFormat}},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: airplane",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineBlades = ctx->createRenderPipeline({
+      .topology = lvk::Topology_Triangle,
+      .smVert = smBladesVert,
+      .smFrag = smBladesFrag,
+      .color = {{
+          .format = kHDRFormat,
+          .blendEnabled = true,
+          .srcRGBBlendFactor = lvk::BlendFactor_SrcAlpha,
+          .srcAlphaBlendFactor = lvk::BlendFactor_Zero,
+          .dstRGBBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha,
+          .dstAlphaBlendFactor = lvk::BlendFactor_One,
+      }},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: airplane blades",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowAirplane = ctx->createRenderPipeline({
+      .topology = lvk::Topology_Triangle,
+      .smVert = smAirplaneVert,
+      .smFrag = smShadowFrag,
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .debugName = "Pipeline: shadow airplane",
+  });
+
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowStem = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smStemVert,
@@ -7834,6 +8076,7 @@ VULKAN_APP_MAIN {
   // light and weather (dawn haze with the sun in the frame, crisp air over the ridges, backlit grass, a sunset), joined by
   // fades through black and framed by letterbox bars. A shot is a cubic Bezier path for the camera and one for its target,
   // eased at both ends; the scene parameters are interpolated along it. F toggles it, moving the camera hands it back.
+  // A shot can have an airplane fly through it along a Bezier curve of its own.
   struct FlybyShot {
     const char* name;
     float duration; // seconds
@@ -7846,6 +8089,8 @@ VULKAN_APP_MAIN {
     vec2 clouds; // coverage
     float haze, wind, ev; // aerosols, wind strength, exposure compensation
     float clearance; // the camera stays this high above the ground
+    float planeDuration = 0.0f; // an airplane flies along planePath (a Bezier curve) over this many seconds from the start
+    std::array<vec3, 4> planePath = {};
   };
   std::vector<FlybyShot> flybyShots;
   {
@@ -7882,9 +8127,13 @@ VULKAN_APP_MAIN {
     {
       const vec2 toValley = -toPeak;
       const vec2 a = peak + toPeak * 25.0f, b = peak + toValley * 30.0f;
+      // an old bush plane comes up out of the hazy valley in a lazy turn, climbs over the summit and roars past
+      const vec3 end = above(b, 4.0f), f(toValley.x, 0.0f, toValley.y), r(-toValley.y, 0.0f, toValley.x), up(0.0f, 1.0f, 0.0f);
       shot({.name = "Sunset", .duration = 12.0f, .fov = {44.0f, 40.0f}, .sunElevation = 2.0f,
             .sunAzimuth = azimuthOf(rotate(toValley, 18.0f)), .season = {2.0f, 2.0f},
-            .clouds = {0.4f, 0.4f}, .haze = 6.0f, .wind = 0.4f, .ev = 0.2f, .clearance = 3.0f},
+            .clouds = {0.4f, 0.4f}, .haze = 6.0f, .wind = 0.4f, .ev = 0.2f, .clearance = 3.0f, .planeDuration = 14.0f,
+            .planePath = {end + 470.0f * f + 60.0f * r - 12.0f * up, end + 310.0f * f + 40.0f * r - 10.0f * up,
+                          end + 150.0f * f - 40.0f * r + 2.0f * up, end - 15.0f * f - 45.0f * r + 10.0f * up}},
            line(above(a, 5.0f), above(b, 4.0f)),
            line(at(peak + toValley * 3000.0f, 0.55f * summit.y), at(peak + toValley * 3000.0f, 0.45f * summit.y)));
     }
@@ -8282,6 +8531,11 @@ VULKAN_APP_MAIN {
         stopFlyby();
     }
     float fade = 1.0f; // through black between the shots
+    struct {
+      bool visible = false;
+      float time = 0.0f; // along its path
+      vec3 pos, vel, acc;
+    } plane;
     if (flyby.active && !flybyShots.empty()) {
       flyby.time = fmodf(flyby.time, flybyLength);
       int index = 0;
@@ -8314,6 +8568,15 @@ VULKAN_APP_MAIN {
       haze = shot.haze;
       windStrength = shot.wind;
       exposureCompensation = shot.ev;
+      if (shot.planeDuration > 0.0f) {
+        // position, velocity and acceleration along the Bezier curve
+        const float T = shot.planeDuration, w = std::clamp(t / T, 0.0f, 1.0f), v = 1.0f - w;
+        const std::array<vec3, 4>& P = shot.planePath;
+        plane = {.visible = true, .time = t,
+                 .pos = v * v * v * P[0] + 3.0f * v * v * w * P[1] + 3.0f * v * w * w * P[2] + w * w * w * P[3],
+                 .vel = 3.0f * (v * v * (P[1] - P[0]) + 2.0f * v * w * (P[2] - P[1]) + w * w * (P[3] - P[2])) / T,
+                 .acc = 6.0f * (v * (P[2] - 2.0f * P[1] + P[0]) + w * (P[3] - 2.0f * P[2] + P[1])) / (T * T)};
+      }
       const float kFade = 0.9f;
       fade = std::min(glm::smoothstep(0.0f, kFade, t), glm::smoothstep(0.0f, kFade, shot.duration - t));
       flyby.time += deltaSeconds;
@@ -8343,6 +8606,43 @@ VULKAN_APP_MAIN {
         app.positioner_.setPosition(p);
     }
     const vec3 cameraPos = app.camera_.getPosition();
+
+    // the airplane: the nose along its velocity, banked into the turn (its wings carry gravity and the acceleration),
+    // rocked by a little turbulence; the model is in meters, the nose along -Z
+    mat4 planeModel(1.0f);
+    if (plane.visible && !airplane.indices.empty()) {
+      const vec3 F = glm::normalize(plane.vel);
+      const vec3 lift = vec3(0.0f, 9.81f, 0.0f) + plane.acc;
+      const float roll = glm::radians(1.5f * sinf(1.7f * plane.time) + 0.8f * sinf(4.1f * plane.time + 1.0f));
+      const vec3 level = glm::normalize(lift - F * glm::dot(lift, F));
+      const vec3 U = level * cosf(roll) + glm::cross(F, level) * sinf(roll);
+      planeModel = mat4(vec4(glm::cross(F, U), 0.0f), vec4(U, 0.0f), vec4(-F, 0.0f), vec4(plane.pos - cameraPos, 1.0f));
+    }
+    // a 3-blade propeller at ~1800 rpm: the blades smear into a disk, a frame sweeps over the arc between two blades
+    auto drawAirplane = [&](lvk::ICommandBuffer& buf, lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrame, bool blades) {
+      if (!plane.visible || airplane.indices.empty())
+        return;
+      const struct {
+        uint64_t perFrame;
+        uint64_t vertices;
+        mat4 model;
+        vec4 propeller;
+        uint32_t copies;
+      } pc = {
+          .perFrame = ctx->gpuAddress(perFrame),
+          .vertices = ctx->gpuAddress(bufAirplaneVertices),
+          .model = planeModel,
+          .propeller = vec4(airplane.hub, fmodf(currentTime * 30.0f, 1.0f) * glm::two_pi<float>(), glm::two_pi<float>() / 3.0f),
+          .copies = 48,
+      };
+      buf.cmdBindRenderPipeline(pipeline);
+      buf.cmdPushConstants(&pc, blades ? sizeof(pc) : offsetof(decltype(pc), propeller), 0); // the airframe reads no more
+      buf.cmdBindIndexBuffer(bufAirplaneIndices, lvk::IndexFormat_UI32);
+      if (blades)
+        buf.cmdDrawIndexed((uint32_t)airplane.indices.size() - airplane.numBodyIndices, pc.copies, airplane.numBodyIndices);
+      else
+        buf.cmdDrawIndexed(airplane.numBodyIndices);
+    };
 
     // camera-relative view (rotation only) and reversed-Z projection with an infinite far plane: depth = zNear / -z_view
     const mat4 viewRel = mat4(mat3(app.camera_.getViewMatrix()));
@@ -8951,6 +9251,7 @@ VULKAN_APP_MAIN {
         drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, std::min(grassRange, grassShadowRange));
         drawTrees(buffer, bufPerFrameShadow, pipelineShadowStem, pipelineShadowLeaf, 1);
         drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadow, 1);
+        drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadow, false);
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ shadowMap }, {});
@@ -9094,6 +9395,7 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
 
         // the vegetation first: the depth test then rejects the (expensive) terrain pixels it covers
+        drawAirplane(buffer, pipelineAirplane, bufPerFrame, false);
         drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf, 0);
         markPass("Trees");
         drawImpostors(buffer, pipelineImpostor, bufPerFrame, 0);
@@ -9114,6 +9416,10 @@ VULKAN_APP_MAIN {
         buffer.cmdPushConstants(skyPC);
         buffer.cmdDraw(3);
         markPass("Sky");
+
+        // the airplane's propeller disk: translucent, over everything behind it
+        buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = false});
+        drawAirplane(buffer, pipelineBlades, bufPerFrame, true);
       }
       buffer.cmdEndRendering();
     }

@@ -14,5 +14,21 @@
         "url": "https://raw.githubusercontent.com/PacktPublishing/3D-Graphics-Rendering-Cookbook/e8bf80a2f4f2f9fafc49860f4d5b201101d42af8/data/OpenSans-Light.ttf",
         "sha1": "40442c189568184b6e6c27a25d69f14d91b65039"
     }
+},
+{
+    "name": "cgltf",
+    "source": {
+        "type": "git",
+        "url": "https://github.com/jkuhlmann/cgltf.git",
+        "revision": "360db1a95480fe102ae9c69b27c5d101167ff5ba"
+    }
+},
+{
+    "name": "free-game-assets-aircraft",
+    "source": {
+        "type": "sourcefile",
+        "url": "https://raw.githubusercontent.com/zuujis-cc0/free-game-assets-aircraft/89c8edd14966e587d7dc1fbec628eabcf2a43092/models/c208b/c208b.glb",
+        "sha1": "d9964339b5e395fa4a5dde68316f0af84651dc10"
+    }
 }
 ]
