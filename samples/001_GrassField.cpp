@@ -7583,7 +7583,7 @@ VULKAN_APP_MAIN {
   };
   std::vector<CameraPreset> presets;
   {
-    presets.push_back({"Meadow", vec3(0.0f, groundHeight(0.0f, 11.0f) + 5.9f, 11.0f), vec3(0.0f, groundHeight(0.0f, 0.0f) + 5.7f, 0.0f)});
+    presets.push_back({"Meadow", vec3(0.0f, groundHeight(0.0f, 11.0f) + 6.0f, 11.0f), vec3(0.0f, groundHeight(0.0f, 0.0f) + 5.8f, 0.0f)});
     const float h0 = groundHeight(0.0f, 300.0f);
     presets.push_back({"Valley", vec3(0.0f, h0 + 60.0f, 300.0f), vec3(0.0f, h0 + 150.0f, -3000.0f)});
     // the highest summit within 7 km, looking back at the central valley
