@@ -264,6 +264,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texShadowFar;        // the far shadow cascade: the trees only (the terrain shadows itself through texTerrainShadow)
   vec4 shadowFarScale;      // shadow map coordinates -> far cascade: xyz * scale + offset; w = depth per meter
   vec4 shadowFarOffset;
+  float grassRange;         // the range of the grass blades: beyond it, the terrain alone shows the meadow
 };
 )";
 
@@ -1271,6 +1272,88 @@ vec3 rockBump(vec3 p, vec3 N, float footprint) {
   return g - N * dot(g, N);
 }
 
+// Distant vegetation: where the grass blades end, the terrain has to look like the canopy they form. A grass canopy seen
+// from afar is not a flat color: its patches show at every scale (species, moisture, flowering, grazing), its slopes are
+// lit as slopes, it changes with the view (the tips at grazing angles, the darker bases from above) and the wind runs over
+// it in waves (the blades bend and show their lighter, glossier sides: the gusts of Ghost of Tsushima's fields).
+
+// fBm whose octaves fade out one by one as they shrink below a few pixels (no aliasing, but no scale ever goes missing:
+// some octave is always close to the pixel size); in about [-1..1]
+// cheap value noise in [-1..1] (a short integer hash: the patches need no statistical quality)
+float cheapHash(ivec2 c) {
+  uint h = uint(c.x) * 0x27d4eb2du ^ uint(c.y) * 0x165667b1u;
+  h ^= h >> 15u;
+  h *= 0x2c1b3c6du;
+  h ^= h >> 12u;
+  return float(h >> 8u) * (2.0 / 16777216.0) - 1.0;
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = p - i;
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  ivec2 c = ivec2(i);
+  return mix(mix(cheapHash(c), cheapHash(c + ivec2(1, 0)), u.x), mix(cheapHash(c + ivec2(0, 1)), cheapHash(c + ivec2(1, 1)), u.x), u.y);
+}
+
+float patchNoise(vec2 p, float freq, int octaves, float footprint) {
+  float s = 0.0, norm = 0.0, amp = 1.0;
+  for (int i = 0; i != octaves; i++) {
+    float fade = 1.0 - smoothstep(0.12, 0.45, footprint * freq);
+    s += amp * fade * valueNoise(p * freq + vec2(float(i) * 7.13, float(i) * 3.71));
+    norm += amp;
+    amp *= 0.6;
+    freq *= 2.3;
+  }
+  return s / norm * 1.6;
+}
+
+// scattered bushes and clumps of young trees: at most one per cell, a disc whose edge is softened over the pixel; once it
+// is smaller than a pixel, its share of the pixel (no aliasing, and the mean coverage stays the same at every distance).
+// Only specks a few pixels wide: closer, a flat disc would read as a hole in the meadow, not as a bush (it has no height)
+float bushes(vec2 p, float kCell, vec2 radius, float density, float footprint, float pixel) {
+  vec2 cell = floor(p / kCell);
+  ivec2 c = ivec2(cell) + ivec2(int(kCell) * 7919);
+  float h0 = cheapHash(c) * 0.5 + 0.5;
+  float h1 = cheapHash(c + ivec2(1913, 7)) * 0.5 + 0.5;
+  float h2 = cheapHash(c + ivec2(31, 2741)) * 0.5 + 0.5;
+  float r = mix(radius.x, radius.y, h2 * h2);
+  vec2 center = (cell + 0.5) * kCell + (vec2(h0, h1) - 0.5) * (kCell - 2.0 * r);
+  float present = step(cheapHash(c + ivec2(523, 911)) * 0.5 + 0.5, density);
+  float meanCover = present * PI * r * r / (kCell * kCell);
+  float disc = present * (1.0 - smoothstep(r - 0.5 * footprint, r + 0.5 * footprint, distance(p, center)));
+  return mix(disc, meanCover, max(smoothstep(0.5 * r, 2.0 * r, footprint), smoothstep(1.5, 3.0, r / pixel)));
+}
+
+// tussocks and hummocks: the gentle relief of a meadow below the heightmap (its gradient, filtered by the footprint)
+vec3 meadowBump(vec2 p, vec3 N, float footprint) {
+  vec2 g = vec2(0.0);
+  float freq = 0.15;
+  float amp = 1.0;
+  for (int i = 0; i != 3; i++) {
+    float fade = 1.0 - smoothstep(0.12, 0.45, footprint * freq);
+    if (fade <= 0.0)
+      break;
+    g += amp * fade * noised(p * freq + vec2(11.0, 5.0)).yz;
+    freq *= 2.4;
+    amp *= 0.5;
+  }
+  vec3 b = vec3(g.x, 0.0, g.y);
+  return b - N * dot(b, N);
+}
+
+// the wind over the fields: the gusts the blades bend in (the wind texture) under slower, larger gust fronts traveling
+// downwind (they break the wind texture's 128 m period); 0 = calm, 1 = a strong gust
+float windGust(vec2 p) {
+  vec2 w = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.windTex], kSamplers[pc.perFrame.windSamp])), p / 128.0, 0.0).xy;
+  float strength = length(w);
+  vec2 dir = strength > 1e-3 ? w / strength : vec2(1.0, 0.0);
+  float t = pc.perFrame.time;
+  float fronts = valueNoise((p - dir * (7.0 * t)) * 0.006 + vec2(3.0, 1.0)) +
+                 0.5 * valueNoise((p - dir * (9.0 * t)) * 0.017 + vec2(1.0, 8.0));
+  return clamp(strength * 1.2 * (0.6 + 0.8 * fronts), 0.0, 1.0);
+}
+
 void main() {
   vec2 xz = v_WorldPos.xz;
   float footprint = max(length(dFdx(v_WorldPos)), length(dFdy(v_WorldPos))); // world-space size of a pixel
@@ -1308,6 +1391,21 @@ void main() {
   meadow = mix(meadow, vec3(0.21, 0.30, 0.05), 0.55 * smoothstep(0.55, 0.9, wet));
   meadow = mix(meadow, vec3(0.33, 0.33, 0.16), 0.4 * (1.0 - smoothstep(0.05, 0.35, wet)));
   meadow = mix(meadow, vec3(0.30, 0.26, 0.13), dry * 0.7);
+  // patches at every scale: denser and greener, sparser and paler, from ~400 m down to a few meters
+  float pLarge = patchNoise(xz, 0.0025, 3, footprint);
+  float pSmall = patchNoise(xz, 0.04, 4, footprint);
+  meadow *= 1.0 + 0.2 * pLarge + 0.15 * pSmall;
+  meadow = mix(meadow, vec3(0.31, 0.32, 0.12), 0.3 * smoothstep(0.2, 0.9, pLarge * 0.7 + pSmall * 0.5));
+  // flowering patches in spring and early summer: buttercups in the moist meadows, daisies, clover; at a distance a tint
+  float bloom = smoothstep(0.8, 1.2, S) * (1.0 - smoothstep(1.9, 2.4, S));
+  float flowers = bloom > 0.0 ? bloom * smoothstep(0.25, 0.8, patchNoise(xz + vec2(310.0, 77.0), 0.012, 3, footprint)) : 0.0;
+  vec3 flowerTint = mix(vec3(0.55, 0.50, 0.12), vec3(0.62, 0.60, 0.55), smoothstep(-0.3, 0.3, noised(xz * 0.004).x));
+  flowerTint = mix(flowerTint, vec3(0.45, 0.33, 0.45), 0.4 * smoothstep(0.2, 0.7, noised(xz * 0.003 + vec2(5.0)).x));
+  meadow = mix(meadow, flowerTint, 0.22 * flowers * smoothstep(0.3, 0.7, wet + 0.2));
+  // shrubs and young trees scattered along the forest edges and over the high pastures
+  float edge = smoothstep(0.02, 0.15, forest) * (1.0 - smoothstep(0.4, 0.8, forest)) + 0.35 * smoothstep(700.0, 1300.0, h);
+  float shrubs = edge > 0.0 ? edge * smoothstep(0.35, 0.75, patchNoise(xz + vec2(41.0, 9.0), 0.08, 3, footprint)) : 0.0;
+  meadow = mix(meadow, vec3(0.13, 0.17, 0.05), 0.8 * shrubs);
   // under the trees: litter and shade
   float crowns = noised(xz * 0.22).x * (1.0 - smoothstep(1.0, 4.0, footprint));
   vec3 forestFloor = mix(vec3(0.07, 0.10, 0.04), vec3(0.11, 0.12, 0.06), 0.5 + 0.3 * n0 + 0.3 * crowns);
@@ -1316,13 +1414,32 @@ void main() {
   vec3 rock = mix(vec3(0.30, 0.29, 0.27), vec3(0.48, 0.45, 0.41), 0.5 + 0.12 * strata + 0.25 * n1 + 0.15 * n2 + 0.3 * breakup);
 
   vec3 albedo = meadow;
+  // the alpine pastures are patchy too: thinner turf, scree, dwarf shrubs
+  alpine *= 1.0 + 0.2 * pLarge + 0.15 * pSmall;
+  if (h > 1200.0)
+    alpine = mix(alpine, vec3(0.15, 0.17, 0.08), 0.6 * smoothstep(0.4, 0.8, patchNoise(xz + vec2(91.0, 13.0), 0.03, 3, footprint)));
   albedo = mix(albedo, alpine, smoothstep(1450.0, 1900.0, h + 150.0 * n0 + 300.0 * breakup));
   albedo = mix(albedo, forestFloor, forest);
+  float meadowShare = (1.0 - forest);
+  // bushes: along the forest edges (the forest spreading), on the slopes and pastures above the valley, in clumps
+  float bushDensity = (0.12 + 0.6 * edge + 0.45 * smoothstep(400.0, 1000.0, h)) * smoothstep(-1.0, 0.3, pSmall + 0.5 * pLarge) *
+                      (1.0 - smoothstep(2000.0, 2300.0, h));
+  // (only where the blades end: closer, there are no bushes among them)
+  float bushFade = smoothstep(0.8, 1.0, length(v_WorldPos - pc.perFrame.cameraPos.xyz) / max(pc.perFrame.grassRange, 1.0));
+  float pixel = min(length(dFdx(v_WorldPos)), length(dFdy(v_WorldPos))); // across the view: the width of a pixel
+  float clumpDensity = 0.6 * bushDensity + 0.3 * smoothstep(0.04, 0.2, slope);
+  float bush = meadowShare * bushFade > 0.0 ? bushFade * meadowShare *
+                                                  max(bushes(xz, 16.0, vec2(1.5, 4.0), bushDensity, footprint, pixel),
+                                                      bushes(xz, 72.0, vec2(6.0, 16.0), clumpDensity, footprint, pixel))
+                                            : 0.0;
+  albedo = mix(albedo, mix(vec3(0.07, 0.10, 0.035), vec3(0.11, 0.13, 0.05), 0.5 + 0.5 * n0) * mix(1.0, 1.6, dry), bush);
   // rock on steep slopes and exposed ridges, vegetation holds on in the gullies
   float rockAmount = smoothstep(0.18, 0.42, slope + 0.12 * breakup + 0.04 * n1 - 0.25 * curvature) * (1.0 - 0.85 * forest);
   rockAmount = max(rockAmount, smoothstep(2100.0, 2500.0, h + 200.0 * breakup) * smoothstep(0.03, 0.15, slope));
   albedo = mix(albedo, rock, rockAmount);
-  N = normalize(N + 0.45 * rockAmount * rockBump(v_WorldPos, N, footprint));
+  float bumpAmount = 0.12 * (1.0 - rockAmount) * meadowShare;
+  N = normalize(N + 0.45 * rockAmount * rockBump(v_WorldPos, N, footprint) +
+                (bumpAmount > 0.0 ? bumpAmount * meadowBump(xz, N, footprint) : vec3(0.0)));
 
   // snow: seasonal cover everywhere plus the snow line on the mountains; it slides off steep rock
   float snowLine = smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup + 120.0 * n0 + 400.0 * max(curvature, 0.0));
@@ -1340,9 +1457,17 @@ void main() {
   // vegetation (the grass beyond its range, the forest floor) is lit like the grass: blades facing all directions, light
   // transmitted through the ones lit from behind; it is no mirror either
   float vegetation = (1.0 - rockAmount) * (1.0 - snowCover);
-  float diffuse = mix(max(dot(N, L), 0.0), max(0.0, (dot(N, L) + 0.4) / 1.4), vegetation);
+  // a canopy of blades: from above, the darker bases and the ground between them; at grazing angles, the tips. The wind
+  // bends them over in waves, showing their paler sides (and a sheen)
+  float grass = vegetation * meadowShare;
+  float grazing = 1.0 - clamp(dot(N, V), 0.0, 1.0);
+  float gust = grass > 0.0 ? grass * windGust(xz) : 0.0;
+  a *= mix(1.0, mix(0.8, 1.12, smoothstep(0.3, 0.95, grazing)) * (1.0 + 0.3 * gust), grass);
+  a = mix(a, a * vec3(1.05, 1.03, 0.85) + vec3(0.004, 0.004, 0.0), grass * smoothstep(0.5, 0.95, grazing)); // yellower tips
+  // (the blades stand upright on a slope: its shading is softened, though less than a flat leaf layer's would be)
+  float diffuse = mix(max(dot(N, L), 0.0), max(0.0, (dot(N, L) + 0.15) / 1.15), vegetation);
   float trans = vegetation * (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0));
-  float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25, vegetation);
+  float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25 + 0.5 * gust, vegetation);
   vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * skyIrradiance(N) * multiBounceAO(ao, a)) / PI +
                E * specular + skySpecular(N, V, roughness, 0.03, ao) * mix(1.0, 0.25, vegetation);
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
@@ -4927,8 +5052,10 @@ struct PerFrame {
   uint32_t texShadowFar;
   vec4 shadowFarScale;
   vec4 shadowFarOffset;
+  float grassRange;
+  float pad[3];
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 64);
+static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 64 + 16);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -7973,6 +8100,7 @@ VULKAN_APP_MAIN {
         .texShadowFar = shadowMapFar.index(),
         .shadowFarScale = shadowFarScale,
         .shadowFarOffset = shadowFarOffset,
+        .grassRange = grassEnabled ? grassRange : 0.0f,
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -8617,14 +8745,15 @@ VULKAN_APP_MAIN {
         buffer.cmdBindScissorRect({0, 0, width, height});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
 
-        drawTerrain(pipelineTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
-        markPass("Terrain");
-        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange);
-        markPass("Grass");
+        // the vegetation first: the depth test then rejects the (expensive) terrain pixels it covers
         drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf, 0);
         markPass("Trees");
         drawImpostors(buffer, pipelineImpostor, bufPerFrame, 0);
         markPass("Impostors");
+        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange);
+        markPass("Grass");
+        drawTerrain(pipelineTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
+        markPass("Terrain");
 
         // sky: a fullscreen triangle at depth 0, visible only where nothing else was drawn
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_GreaterEqual, .isDepthWriteEnabled = false});
