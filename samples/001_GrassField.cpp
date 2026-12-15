@@ -286,6 +286,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texShadowFar;        // the far shadow cascade: the trees only (the terrain shadows itself through texTerrainShadow)
   vec4 shadowFarScale;      // shadow map coordinates -> far cascade: xyz * scale + offset; w = depth per meter
   vec4 shadowFarOffset;
+  vec4 shadowFarFade;       // xy: the far cascade's fade box relative to its map (it follows the camera, the map is cached)
 };
 )";
 
@@ -354,6 +355,13 @@ vec3 shadowFarCoords(vec3 s) {
   return s * pc.perFrame.shadowFarScale.xyz + pc.perFrame.shadowFarOffset.xyz;
 }
 
+// the weight of the far cascade at f (its coordinates): it fades out towards the border of the box around the camera
+// now, not of its map (cached, it moves in steps), so the shadows' reach slides smoothly; the box keeps 4% inside the map
+float shadowFarWeight(vec3 f) {
+  float edge = max(abs(f.x - 0.5 - pc.perFrame.shadowFarFade.x), abs(f.y - 0.5 - pc.perFrame.shadowFarFade.y)) * 2.0;
+  return f.z > 0.0 && f.z < 1.0 ? 1.0 - smoothstep(0.85 * 0.96, 0.96, edge) : 0.0;
+}
+
 // farBias (m): the far lookup starts this far towards the sun (a crown skips its own leaves: crownSunlight() has them);
 // dzduv: the receiver's depth gradient over the near map (shadowDepthGradient()), or zero
 float shadow(vec4 s, float farBias, vec2 dzduv) {
@@ -363,7 +371,7 @@ float shadow(vec4 s, float farBias, vec2 dzduv) {
   if (wNear >= 1.0)
     return near;
   vec3 f = shadowFarCoords(s.xyz);
-  float wFar = shadowCascadeWeight(f, 0.85);
+  float wFar = shadowFarWeight(f);
   float far = 1.0;
   if (wFar > 0.0) {
     // its texels are ~13x larger: a larger bias
@@ -389,7 +397,7 @@ float shadowMapWeightNear(vec4 s) {
 // how much the shadow maps know at a point: the trees around out to the far cascade
 float shadowMapWeight(vec4 s) {
   s = s / s.w;
-  return max(shadowCascadeWeight(s.xyz, 0.8), shadowCascadeWeight(shadowFarCoords(s.xyz), 0.85));
+  return max(shadowCascadeWeight(s.xyz, 0.8), shadowFarWeight(shadowFarCoords(s.xyz)));
 }
 
 float sampleSSAO() {
@@ -5253,8 +5261,9 @@ struct PerFrame {
   uint32_t texShadowFar;
   vec4 shadowFarScale;
   vec4 shadowFarOffset;
+  vec4 shadowFarFade;
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 64);
+static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 80);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -5767,7 +5776,7 @@ struct GpuStage {
 const GpuStage kGpuStages[] = {
     {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Tree animation", "Forest"}},
     {"Lighting", ImVec4(1.0f, 0.85f, 0.3f, 1.0f), {"Terrain light", "Atmosphere LUTs", "Clouds"}},
-    {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow"}},
+    {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow near", "Shadow far"}},
     {"Depth, SSAO, Hi-Z", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO", "Hi-Z"}},
     {"Scene", ImVec4(0.4f, 0.7f, 1.0f, 1.0f), {"Trees", "Impostors", "Grass", "Terrain", "Sky"}},
     {"Post", ImVec4(0.75f, 0.6f, 1.0f, 1.0f), {"Bloom", "Post", "ImGui"}},
@@ -6957,6 +6966,7 @@ VULKAN_APP_MAIN {
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
   // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>] --airplane --no-occlusion
+  // --no-shadow-cache
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
@@ -6969,6 +6979,7 @@ VULKAN_APP_MAIN {
   bool noGrass = false;
   bool noForest = false;
   bool noOcclusion = false; // the forest without occlusion culling (for comparisons)
+  bool noShadowCache = false; // the far cascade drawn whole every frame (for comparisons)
   bool cloudsEnabled = true;
   float cloudCoverage = 0.45f;
   bool flybyAtStart = false; // the demo plays its fly-by from the start
@@ -6999,6 +7010,8 @@ VULKAN_APP_MAIN {
       noForest = true;
     else if (!strcmp(argv[i], "--no-occlusion"))
       noOcclusion = true;
+    else if (!strcmp(argv[i], "--no-shadow-cache"))
+      noShadowCache = true;
     else if (!strcmp(argv[i], "--profile"))
       logTimings = true;
     else if (!strcmp(argv[i], "--flyby"))
@@ -7745,6 +7758,24 @@ VULKAN_APP_MAIN {
       .numMipLevels = 1,
       .debugName = "Texture: shadow map (far cascade)",
   });
+  // the far cascade's impostors, cached: they stand still, so they are drawn again only when the sun, the forest or its
+  // impostors change, or when the far box has to move (see the shadow pass); every frame starts from a copy of them
+  lvk::Holder<lvk::TextureHandle> shadowMapFarCache = ctx->createTexture({
+      .type = lvk::TextureType_2D,
+      .format = lvk::Format_Z_F32,
+      .dimensions = {kShadowMapFarSize, kShadowMapFarSize},
+      .usage = lvk::TextureUsageBits_Attachment,
+      .numMipLevels = 1,
+      .debugName = "Texture: shadow map (far cascade, cached impostors)",
+  });
+  struct {
+    bool valid = false;
+    bool dirty = true; // an impostor was baked again
+    glm::dvec3 center = {}; // of the box, in light space
+    vec3 lightDir = {};
+    float halfSize = 0.0f;
+    std::array<float, 7> settings = {}; // what else the impostors drawn depend on
+  } farShadowCache;
 
   lvk::Holder<lvk::SamplerHandle> shadowSampler = ctx->createSampler({
       .wrapU = lvk::SamplerWrap_Clamp,
@@ -9158,19 +9189,24 @@ VULKAN_APP_MAIN {
     const float kShadowDepth = 8000.0f;
     const vec3 lightUp = fabsf(lightDir.y) > 0.99f ? vec3(0.0f, 0.0f, 1.0f) : vec3(0.0f, 1.0f, 0.0f);
     const mat4 lightRot = glm::lookAt(vec3(0.0f), -lightDir, lightUp);
-    auto shadowBox = [&](float halfSize, uint32_t mapSize) {
+    const glm::dmat3 lightRotD = glm::dmat3(mat3(lightRot));
+    const glm::dvec3 cameraLS = lightRotD * glm::dvec3(cameraPos);
+    // the center of a box in light space (absolute)
+    auto shadowBoxCenter = [&](float halfSize, uint32_t mapSize) {
       vec2 fwd(-viewRel[0][2], -viewRel[2][2]);
       fwd = glm::length(fwd) > 1e-3f ? glm::normalize(fwd) : vec2(0.0f);
       const double texelWorld = 2.0 * halfSize / mapSize;
-      const glm::dmat3 lr = glm::dmat3(mat3(lightRot));
-      const glm::dvec3 camLS = lr * glm::dvec3(cameraPos);
       // on the ground: the box is a column along the sunlight, centered on the camera it would land far away from it when
       // the camera flies high
       const vec2 xz = vec2(cameraPos.x, cameraPos.z) + fwd * (0.4f * halfSize);
-      glm::dvec3 centerLS = lr * glm::dvec3(xz.x, std::min(cameraPos.y, groundHeight(xz.x, xz.y)), xz.y);
+      glm::dvec3 centerLS = lightRotD * glm::dvec3(xz.x, std::min(cameraPos.y, groundHeight(xz.x, xz.y)), xz.y);
       centerLS.x = floor(centerLS.x / texelWorld) * texelWorld;
       centerLS.y = floor(centerLS.y / texelWorld) * texelWorld;
-      return glm::translate(mat4(1.0f), -vec3(centerLS - camLS)) * lightRot;
+      return centerLS;
+    };
+    // the camera-relative light view of a box
+    auto shadowBoxView = [&](const glm::dvec3& centerLS) {
+      return glm::translate(mat4(1.0f), -vec3(centerLS - cameraLS)) * lightRot;
     };
     auto shadowProj = [&](float halfSize) {
       mat4 m = glm::ortho(-halfSize, halfSize, -halfSize, halfSize, -kShadowDepth, kShadowDepth);
@@ -9179,11 +9215,23 @@ VULKAN_APP_MAIN {
       m[3][2] = 0.5f;
       return m;
     };
-    const mat4 lightViewRel = shadowBox(shadowDistance, kShadowMapSize);
+    const mat4 lightViewRel = shadowBoxView(shadowBoxCenter(shadowDistance, kShadowMapSize));
     const mat4 lightProj = shadowProj(shadowDistance);
     // the far cascade: the same orientation and depth range, so it is the near one scaled and offset
     const float farHalf = std::max(shadowDistanceFar, shadowDistance);
-    const mat4 lightViewRelFar = shadowBox(farHalf, kShadowMapFarSize);
+    // its impostors are cached: the box stays where they were drawn until it is 4% of its size away from where it would be
+    // (walking: every few seconds; at the far edge of the box the shadows end up to 16 m sooner or later)
+    const glm::dvec3 farCenter = shadowBoxCenter(farHalf, kShadowMapFarSize);
+    const bool farShadowMoved = !farShadowCache.valid || farShadowCache.lightDir != lightDir || farShadowCache.halfSize != farHalf ||
+                                glm::length(glm::dvec2(farCenter - farShadowCache.center)) > (noShadowCache ? 0.0 : 0.04 * farHalf);
+    if (farShadowMoved) {
+      farShadowCache.center = farCenter;
+      farShadowCache.lightDir = lightDir;
+      farShadowCache.halfSize = farHalf;
+    }
+    const mat4 lightViewRelFar = shadowBoxView(farShadowCache.center);
+    // the fade box: where the box would be now, relative to the map (in its coordinates)
+    const glm::dvec3 farFadeDelta = (farCenter - farShadowCache.center) / (2.0 * farHalf);
     const mat4 lightProjFar = shadowProj(farHalf);
     const glm::dmat4 nearToFar =
         glm::dmat4(scaleBias * lightProjFar * lightViewRelFar) * glm::inverse(glm::dmat4(scaleBias * lightProj * lightViewRel));
@@ -9241,6 +9289,7 @@ VULKAN_APP_MAIN {
         .texShadowFar = shadowMapFar.index(),
         .shadowFarScale = shadowFarScale,
         .shadowFarOffset = shadowFarOffset,
+        .shadowFarFade = vec4(float(farFadeDelta.x), float(farFadeDelta.y), 0.0f, 0.0f),
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -9422,6 +9471,7 @@ VULKAN_APP_MAIN {
       for (uint32_t p = 0; p != kNumForestProtos; p++) {
         if (impostorSeason[p] < -50.0f) {
           bakeImpostor(buffer, perFrame, p);
+          farShadowCache.dirty = true;
           impostorSeason[p] = season;
         }
         if (seasonDistance(season, impostorSeason[p]) > seasonDistance(season, impostorSeason[stale]))
@@ -9429,6 +9479,7 @@ VULKAN_APP_MAIN {
       }
       if (seasonDistance(season, impostorSeason[stale]) > 0.02f) {
         bakeImpostor(buffer, perFrame, stale);
+        farShadowCache.dirty = true;
         impostorSeason[stale] = season;
       }
 
@@ -9762,28 +9813,49 @@ VULKAN_APP_MAIN {
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ shadowMap }, {});
+      markPass("Shadow near");
 
       // the far cascade: the trees only, every forest tree as its impostor (their crowns shade themselves through their
-      // atlases), the field trees as geometry; and the airplane
+      // atlases), the field trees as geometry; and the airplane. The impostors stand still: they are drawn into the cache
+      // only when its box moved or what they look like changed; every frame copies them, then draws what moves (the field
+      // trees sway in the wind)
+      const std::array<float, 7> farShadowSettings = {forestEnabled ? 1.0f : 0.0f, forestDensity, forestNearRange,
+                                                      forestFadeBand, forestFarRange, season, snow};
+      if (farShadowMoved || farShadowCache.dirty || farShadowSettings != farShadowCache.settings) {
+        lvk::Framebuffer cacheFramebuffer = {
+            .depthStencil = {shadowMapFarCache},
+        };
+        buffer.cmdBeginRendering(
+            lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
+            cacheFramebuffer,
+            {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
+        buffer.cmdBindViewport({0.0f, 0.0f, (float)kShadowMapFarSize, (float)kShadowMapFarSize, 0.0f, +1.0f});
+        buffer.cmdBindScissorRect({0, 0, kShadowMapFarSize, kShadowMapFarSize});
+        buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
+        drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadowFar, 2);
+        buffer.cmdEndRendering();
+        farShadowCache.valid = true;
+        farShadowCache.dirty = false;
+        farShadowCache.settings = farShadowSettings;
+      }
+      buffer.cmdCopyImage(shadowMapFarCache, shadowMapFar, {kShadowMapFarSize, kShadowMapFarSize, 1});
       lvk::Framebuffer shadowFarFramebuffer = {
           .depthStencil = {shadowMapFar},
       };
-      buffer.cmdBeginRendering(
-          lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
-          shadowFarFramebuffer,
-          {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
+      buffer.cmdBeginRendering(lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Load, .storeOp = lvk::StoreOp_Store}},
+                               shadowFarFramebuffer,
+                               {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
       {
         buffer.cmdBindViewport({0.0f, 0.0f, (float)kShadowMapFarSize, (float)kShadowMapFarSize, 0.0f, +1.0f});
         buffer.cmdBindScissorRect({0, 0, kShadowMapFarSize, kShadowMapFarSize});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTrees(buffer, bufPerFrameShadowFar, pipelineShadowStem, pipelineShadowLeaf, 1, false);
-        drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadowFar, 2);
         drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadowFar, false); // its shadow out to the far cascade
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ shadowMapFar }, {});
     }
-    markPass("Shadow");
+    markPass("Shadow far");
 
     // 5. Depth prepass (4x, the main pass's depth), reversed-Z: the trees, the grass and the terrain, with the samples they
     // cover in the main pass (the cross-fade masks, alpha-to-coverage); the main pass shades each of their samples once,
