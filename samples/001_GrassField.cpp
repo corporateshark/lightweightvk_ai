@@ -81,6 +81,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstring>
 #include <numeric>
 #include <random>
@@ -93,6 +94,9 @@
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/type_ptr.hpp>
+#if defined(LVK_WITH_IMPLOT)
+#include <implot.h>
+#endif // LVK_WITH_IMPLOT
 
 constexpr float kFieldSize = 20.0f;
 constexpr uint32_t kWindTexSize = 256;
@@ -5509,7 +5513,148 @@ struct TerrainQuadtree {
   }
 };
 
-// GPU pass timing with timestamp queries; results are read back kSlots frames later
+// a smoothed time with its recent history, as in GPUStageTimer of the LVK samples (Bistro.h)
+struct TimeStat {
+  static constexpr uint32_t kHistory = 128;
+  double ms = 0.0;
+  float history[kHistory] = {}; // ms, the newest last
+  uint32_t numHistory = 0;
+  void add(double t) {
+    ms = numHistory ? glm::mix(ms, t, 0.25) : t;
+    std::copy(history + 1, history + kHistory, history);
+    history[kHistory - 1] = float(ms);
+    numHistory = std::min(numHistory + 1, kHistory);
+  }
+};
+
+// a row of a time window: its time with a sparkline of the history; a row with children opens into them
+struct TimeRow {
+  const char* name;
+  const TimeStat* stat;
+  ImVec4 color;
+  const TimeRow* children = nullptr;
+  uint32_t numChildren = 0;
+};
+
+// a window of times in the style of GPUStageTimer::drawWindow() of the LVK samples (Bistro.h): a table of the rows, each with a
+// sparkline (ImPlot); it starts 10 pixels off a corner of the screen and keeps that corner where it is when it resizes (a row
+// opens or closes), until it is dragged elsewhere
+struct TimeWindow {
+  const char* title;
+  ImVec2 pivot; // the corner: (0, 1) bottom left, (1, 1) bottom right
+  ImVec2 corner = {};
+  uint32_t framesDrawn = 0;
+  bool dragged = false;
+
+  void draw(const TimeRow* rows, uint32_t numRows) {
+    if (framesDrawn < 2) {
+      // an auto-resized window gets its size only on its second frame
+      framesDrawn++;
+      const ImGuiViewport* v = ImGui::GetMainViewport();
+      corner = ImVec2(v->WorkPos.x + 10.0f + pivot.x * (v->WorkSize.x - 20.0f), v->WorkPos.y + 10.0f + pivot.y * (v->WorkSize.y - 20.0f));
+    }
+    if (!dragged)
+      ImGui::SetNextWindowPos(corner, ImGuiCond_Always, pivot);
+    ImGui::SetNextWindowBgAlpha(0.8f);
+    ImGui::Begin(title,
+                 nullptr,
+                 ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing |
+                     ImGuiWindowFlags_NoNav);
+    if (ImGui::IsWindowHovered(ImGuiHoveredFlags_ChildWindows) && ImGui::IsMouseClicked(ImGuiMouseButton_Left) &&
+        !ImGui::IsAnyItemHovered())
+      dragged = true;
+    if (!ImGui::IsMouseDown(ImGuiMouseButton_Left))
+      dragged = false;
+    if (ImGui::BeginTable(title, 3)) {
+      ImGui::TableSetupColumn("Stage");
+      ImGui::TableSetupColumn("ms");
+      ImGui::TableSetupColumn("History", ImGuiTableColumnFlags_WidthFixed, 12.0f * ImGui::GetFontSize());
+      ImGui::TableHeadersRow();
+      drawRows(rows, numRows);
+      ImGui::EndTable();
+    }
+    const ImVec2 pos = ImGui::GetWindowPos(), size = ImGui::GetWindowSize();
+    corner = ImVec2(pos.x + pivot.x * size.x, pos.y + pivot.y * size.y);
+    ImGui::End();
+  }
+
+ private:
+  void drawRows(const TimeRow* rows, uint32_t numRows, bool isChild = false) {
+    // a row which opens has an arrow: the names of the others line up with its name, its children are indented under it
+    bool isTree = isChild;
+    for (uint32_t r = 0; r != numRows; r++)
+      isTree |= rows[r].numChildren != 0;
+    for (uint32_t r = 0; r != numRows; r++) {
+      const TimeRow& row = rows[r];
+      const float* values = row.stat->history + TimeStat::kHistory - row.stat->numHistory;
+      const uint32_t numValues = row.stat->numHistory;
+      ImGui::TableNextRow();
+      ImGui::TableSetColumnIndex(0);
+      bool isOpen = false;
+      if (row.numChildren) {
+        ImGui::PushStyleColor(ImGuiCol_Text, row.color);
+        isOpen = ImGui::TreeNodeEx(row.name, ImGuiTreeNodeFlags_SpanAvailWidth);
+        ImGui::PopStyleColor();
+      } else if (isTree) {
+        ImGui::PushStyleColor(ImGuiCol_Text, row.color);
+        ImGui::TreeNodeEx(row.name, ImGuiTreeNodeFlags_Leaf | ImGuiTreeNodeFlags_NoTreePushOnOpen);
+        ImGui::PopStyleColor();
+      } else {
+        ImGui::TextColored(row.color, "%s", row.name);
+      }
+      ImGui::TableSetColumnIndex(1);
+      ImGui::TextColored(row.color, "%6.2f", numValues ? values[numValues - 1] : 0.0f);
+      ImGui::TableSetColumnIndex(2);
+#if defined(LVK_WITH_IMPLOT)
+      const float sparklineHeight = ImGui::GetTextLineHeight() * 1.5f;
+      if (numValues < 2) {
+        // the window keeps its size once the sparklines appear
+        ImGui::Dummy(ImVec2(0.0f, sparklineHeight));
+      } else {
+        const float maxTime = *std::max_element(values, values + numValues);
+        ImGui::PushID(row.name);
+        ImPlot::PushStyleVar(ImPlotStyleVar_PlotPadding, ImVec2(0, 0));
+        ImPlot::SetNextAxesLimits(0, TimeStat::kHistory - 1, 0.0, std::max(1.2f * maxTime, 0.01f), ImGuiCond_Always);
+        if (ImPlot::BeginPlot("##sparkline", ImVec2(-1, sparklineHeight), ImPlotFlags_CanvasOnly)) {
+          ImPlot::SetupAxes(nullptr, nullptr, ImPlotAxisFlags_NoDecorations, ImPlotAxisFlags_NoDecorations);
+          // right-aligned: the newest measurement is always at the right edge
+          const double xstart = double(TimeStat::kHistory - numValues);
+          ImPlot::PlotShaded(
+              "##sparkline", values, numValues, 0.0, 1.0, xstart, ImPlotSpec(ImPlotProp_LineColor, row.color, ImPlotProp_FillAlpha, 0.4f));
+          ImPlot::PlotLine("##sparkline", values, numValues, 1.0, xstart, ImPlotSpec(ImPlotProp_LineColor, row.color));
+          ImPlot::EndPlot();
+        }
+        ImPlot::PopStyleVar();
+        ImGui::PopID();
+      }
+#endif // LVK_WITH_IMPLOT
+      if (isOpen) {
+        drawRows(row.children, row.numChildren, true);
+        ImGui::TreePop();
+      }
+    }
+  }
+};
+
+// the GPU passes (named by GpuProfiler::mark()) in the stages of the "GPU time" window
+struct GpuStage {
+  const char* name;
+  ImVec4 color;
+  const char* passes[5];
+};
+const GpuStage kGpuStages[] = {
+    {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Tree animation", "Forest"}},
+    {"Lighting", ImVec4(1.0f, 0.85f, 0.3f, 1.0f), {"Terrain light", "Atmosphere LUTs", "Clouds"}},
+    {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow"}},
+    {"Depth + SSAO", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO"}},
+    {"Scene", ImVec4(0.4f, 0.7f, 1.0f, 1.0f), {"Trees", "Impostors", "Grass", "Terrain", "Sky"}},
+    {"Post", ImVec4(0.75f, 0.6f, 1.0f, 1.0f), {"Bloom", "Post", "ImGui"}},
+};
+constexpr uint32_t kNumGpuStages = uint32_t(sizeof(kGpuStages) / sizeof(kGpuStages[0]));
+constexpr uint32_t kMaxGpuStagePasses = uint32_t(sizeof(kGpuStages[0].passes) / sizeof(kGpuStages[0].passes[0]));
+
+// GPU pass timing with timestamp queries; results are read back kSlots frames later. Every pass is one of kGpuStages (a pass
+// skipped in a frame, as the SSAO when it is off, takes no time)
 struct GpuProfiler {
   static constexpr uint32_t kSlots = 4;
   static constexpr uint32_t kMaxMarks = 24;
@@ -5518,25 +5663,38 @@ struct GpuProfiler {
   uint32_t slotCount[kSlots] = {};
   uint32_t numMarks = 0;
   uint64_t frame = 0;
-  // smoothed per-pass times
-  const char* names[kMaxMarks] = {};
-  float ms[kMaxMarks] = {};
-  uint32_t numPasses = 0;
+  TimeStat frameTime; // the first mark to the last
+  TimeStat stageTime[kNumGpuStages];
+  TimeStat passTime[kNumGpuStages][kMaxGpuStagePasses];
 
   void beginFrame(lvk::IContext* ctx, lvk::ICommandBuffer& buffer) {
     const uint32_t slot = frame % kSlots;
     if (const uint32_t num = slotCount[slot]) {
       uint64_t ts[kMaxMarks] = {};
       ctx->getQueryPoolResults(pool, slot * kMaxMarks, num, sizeof(uint64_t) * num, ts, sizeof(uint64_t));
-      if (num - 1 != numPasses) {
-        numPasses = num - 1;
-        std::fill(ms, ms + kMaxMarks, 0.0f);
-      }
+      const double toMs = ctx->getTimestampPeriodToMs();
+      double times[kNumGpuStages][kMaxGpuStagePasses] = {};
       for (uint32_t i = 1; i != num; i++) {
-        names[i - 1] = slotNames[slot][i];
-        const float t = float(double(ts[i] - ts[i - 1]) * ctx->getTimestampPeriodToMs());
-        ms[i - 1] = glm::mix(ms[i - 1], t, 0.05f);
+        const char* name = slotNames[slot][i];
+        bool isKnown = false;
+        for (uint32_t s = 0; s != kNumGpuStages; s++)
+          for (uint32_t p = 0; p != kMaxGpuStagePasses && kGpuStages[s].passes[p]; p++)
+            if (!strcmp(name, kGpuStages[s].passes[p])) {
+              times[s][p] += double(ts[i] - ts[i - 1]) * toMs;
+              isKnown = true;
+            }
+        LVK_ASSERT_MSG(isKnown, "a GPU pass of no stage in kGpuStages");
+        (void)isKnown;
       }
+      for (uint32_t s = 0; s != kNumGpuStages; s++) {
+        double stage = 0.0;
+        for (uint32_t p = 0; p != kMaxGpuStagePasses && kGpuStages[s].passes[p]; p++) {
+          passTime[s][p].add(times[s][p]);
+          stage += times[s][p];
+        }
+        stageTime[s].add(stage);
+      }
+      frameTime.add(double(ts[num - 1] - ts[0]) * toMs);
     }
     buffer.cmdResetQueryPool(pool, slot * kMaxMarks, kMaxMarks);
     numMarks = 0;
@@ -8058,6 +8216,18 @@ VULKAN_APP_MAIN {
 
   GpuProfiler profiler;
   profiler.pool = ctx->createQueryPool(GpuProfiler::kSlots * GpuProfiler::kMaxMarks, "Query pool: GPU passes");
+  // the CPU time of a frame: its update (the camera, the terrain node selection, everything before the commands), recording the
+  // commands and submitting them; the rest of the time from one frame to the next is waiting (for the GPU, a command buffer, a
+  // swapchain image, the display)
+  struct {
+    TimeStat frame, update, commands, submit, wait;
+  } cpuTime;
+  std::chrono::steady_clock::time_point cpuPrevFrameStart = {};
+  double cpuPrevFrameMs = 0.0;
+  using Clock = std::chrono::steady_clock;
+  auto msSince = [](Clock::time_point t) { return std::chrono::duration<double, std::milli>(Clock::now() - t).count(); };
+  TimeWindow gpuTimeWindow = {.title = "GPU time", .pivot = ImVec2(0.0f, 1.0f)};
+  TimeWindow cpuTimeWindow = {.title = "CPU time", .pivot = ImVec2(1.0f, 1.0f)};
 
   // Camera presets
   struct CameraPreset {
@@ -8551,6 +8721,13 @@ VULKAN_APP_MAIN {
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
     LVK_PROFILER_FUNCTION();
 
+    const Clock::time_point cpuFrameStart = Clock::now();
+    if (cpuPrevFrameMs > 0.0) {
+      const double intervalMs = std::chrono::duration<double, std::milli>(cpuFrameStart - cpuPrevFrameStart).count();
+      cpuTime.wait.add(std::max(intervalMs - cpuPrevFrameMs, 0.0));
+    }
+    cpuPrevFrameStart = cpuFrameStart;
+    double cpuWaitMs = 0.0; // in this frame
     const float aspectRatio = views[0].aspectRatio;
     const uint32_t width = views[0].scissorRect.width;
     const uint32_t height = views[0].scissorRect.height;
@@ -8923,7 +9100,10 @@ VULKAN_APP_MAIN {
     perFrameShadowFar.cameraPos.w = float(kShadowMapFarSize);
     perFrameShadowFar.leafLodDist = -0.12f; // the field trees: a few leaves, scaled up (the same coverage)
 
+    const double cpuUpdateMs = msSince(cpuFrameStart);
+    const Clock::time_point cpuCommandsStart = Clock::now();
     lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+    cpuWaitMs += msSince(cpuCommandsStart);
 
     // grass statistics from kGrassCounterSlots frames ago, then reuse the slot
     {
@@ -9609,10 +9789,15 @@ VULKAN_APP_MAIN {
     }
     markPass("Bloom");
 
+    // the swapchain image: waits while the GPU is behind
+    const Clock::time_point cpuSwapchainStart = Clock::now();
+    const lvk::TextureHandle swapchainTexture = ctx->getCurrentSwapchainTexture();
+    cpuWaitMs += msSince(cpuSwapchainStart);
+
     // Post (tone mapping) and the UI on top
     {
       lvk::Framebuffer framebuffer = {
-          .color = {{.texture = ctx->getCurrentSwapchainTexture()}},
+          .color = {{.texture = swapchainTexture}},
       };
       lvk::TextureHandle postSampled[] = {hdrColor, bloomUp[0]};
       buffer.cmdBeginRendering(lvk::RenderPass{.color = {{.loadOp = lvk::LoadOp_DontCare, .storeOp = lvk::StoreOp_Store}}},
@@ -9763,16 +9948,31 @@ VULKAN_APP_MAIN {
             ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
           }
           ImGui::Separator();
-          ImGui::Checkbox("GPU Timings", &profileGpu);
-          if (profileGpu) {
-            float total = 0.0f;
-            for (uint32_t i = 0; i != profiler.numPasses; i++) {
-              ImGui::Text("  %-16s %6.2f ms", profiler.names[i] ? profiler.names[i] : "", profiler.ms[i]);
-              total += profiler.ms[i];
-            }
-            ImGui::Text("  %-16s %6.2f ms", "Total", total);
-          }
+          ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
           ImGui::End();
+          if (profileGpu) {
+            // the stages of several passes open into them
+            TimeRow passRows[kNumGpuStages][kMaxGpuStagePasses] = {};
+            TimeRow gpuRows[1 + kNumGpuStages] = {{"Frame", &profiler.frameTime, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)}};
+            for (uint32_t s = 0; s != kNumGpuStages; s++) {
+              uint32_t numPasses = 0;
+              for (; numPasses != kMaxGpuStagePasses && kGpuStages[s].passes[numPasses]; numPasses++)
+                passRows[s][numPasses] = {kGpuStages[s].passes[numPasses], &profiler.passTime[s][numPasses], kGpuStages[s].color};
+              if (numPasses > 1)
+                gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color, passRows[s], numPasses};
+              else
+                gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color};
+            }
+            gpuTimeWindow.draw(gpuRows, 1 + kNumGpuStages);
+            const TimeRow cpuRows[] = {
+                {"Frame", &cpuTime.frame, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)},
+                {"Update", &cpuTime.update, ImVec4(1.0f, 0.5f, 0.2f, 1.0f)},
+                {"Commands", &cpuTime.commands, ImVec4(0.4f, 0.7f, 1.0f, 1.0f)},
+                {"Submit", &cpuTime.submit, ImVec4(0.75f, 0.6f, 1.0f, 1.0f)},
+                {"Waiting", &cpuTime.wait, ImVec4(0.6f, 0.6f, 0.6f, 1.0f)}, // the rest of the frame interval
+            };
+            cpuTimeWindow.draw(cpuRows, uint32_t(sizeof(cpuRows) / sizeof(cpuRows[0])));
+          }
           app.drawFPS();
         }
         app.imgui_->endFrame(buffer);
@@ -9783,22 +9983,27 @@ VULKAN_APP_MAIN {
     if (profiling) {
       profiler.endFrame();
       if (logTimings && profiler.frame % 120 == 0) {
-        float total = 0.0f;
         std::string line;
-        for (uint32_t i = 0; i != profiler.numPasses; i++) {
-          char buf[64];
-          snprintf(buf, sizeof(buf), "%s %.2f | ", profiler.names[i] ? profiler.names[i] : "", profiler.ms[i]);
-          line += buf;
-          total += profiler.ms[i];
-        }
+        for (uint32_t s = 0; s != kNumGpuStages; s++)
+          for (uint32_t p = 0; p != kMaxGpuStagePasses && kGpuStages[s].passes[p]; p++) {
+            char buf[64];
+            snprintf(buf, sizeof(buf), "%s %.2f | ", kGpuStages[s].passes[p], profiler.passTime[s][p].ms);
+            line += buf;
+          }
         uint32_t near[kTreeLists] = {};
         for (uint32_t i = 0; i != kNearSlots; i++)
           near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
         LLOGL(
-            "GPU ms: %stotal %.2f; terrain patches %u (shadow %u); grass blades %.2fM (depth %.2fM, shadow %.2fM); "
+            "GPU ms: %stotal %.2f; CPU ms: frame %.2f (update %.2f, commands %.2f, submit %.2f), waiting %.2f; "
+            "terrain patches %u (shadow %u); grass blades %.2fM (depth %.2fM, shadow %.2fM); "
             "forest: geometry %u (shadow %u), impostors %u (shadow %u)\n",
             line.c_str(),
-            total,
+            profiler.frameTime.ms,
+            cpuTime.frame.ms,
+            cpuTime.update.ms,
+            cpuTime.commands.ms,
+            cpuTime.submit.ms,
+            cpuTime.wait.ms,
             (uint32_t)terrainNodes.size(),
             (uint32_t)terrainNodesShadow.size(),
             grassBlades[0] * 1e-6f,
@@ -9811,7 +10016,15 @@ VULKAN_APP_MAIN {
       }
     }
 
-    ctx->submit(buffer, ctx->getCurrentSwapchainTexture());
+    const Clock::time_point cpuSubmitStart = Clock::now();
+    ctx->submit(buffer, swapchainTexture);
+    const double cpuSubmitMs = msSince(cpuSubmitStart);
+    const double cpuCommandsMs = std::chrono::duration<double, std::milli>(cpuSubmitStart - cpuCommandsStart).count() - cpuWaitMs;
+    cpuTime.update.add(cpuUpdateMs);
+    cpuTime.commands.add(cpuCommandsMs);
+    cpuTime.submit.add(cpuSubmitMs);
+    cpuPrevFrameMs = cpuUpdateMs + cpuCommandsMs + cpuSubmitMs;
+    cpuTime.frame.add(cpuPrevFrameMs);
   });
 
   VULKAN_APP_EXIT();
