@@ -2099,10 +2099,12 @@ float canopyLaiAbove(vec3 p, float lai) {
 
 // ... seen from a point of a forest tree's crown (rel = its height in the crown: 0 at the base, 1 at the top): the
 // neighbors' crowns reach about as high, so they shade the lower part of the crown and leave its top in the sun (what the
-// shadow maps draw explicitly up close)
+// shadow maps draw explicitly up close). In a closed stand the whole canopy (lai = the forest floor's) is above the base
+// of a crown, spread through its height; the crown's own sky visibility is ray cast for a tree standing alone, so its
+// lower leaves would see the sky sideways through the neighbors' crowns
 float crownLaiAbove(float lai, float cover, float rel) {
   float below = 1.0 - clamp(rel, 0.0, 1.0);
-  return lai * cover * below * below;
+  return lai * cover * below;
 }
 
 float crownLaiAbove(vec3 p, float lai, float rel) {
@@ -4153,7 +4155,7 @@ void main() {
 #endif
 
   float crownRel = (v_WorldPos.y - pc.perFrame.cameraPos.y - v_Sphere.y + v_Sphere.w) / (2.0 * v_Sphere.w);
-  float laiAbove = v_Crown.w != 0u ? crownLaiAbove(v_WorldPos, 2.0, crownRel) : canopyLaiAbove(v_WorldPos, 2.0);
+  float laiAbove = v_Crown.w != 0u ? crownLaiAbove(v_WorldPos, 4.0, crownRel) : canopyLaiAbove(v_WorldPos, 2.0);
   vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlight(laiAbove, 0.0);
   float crownAO = v_AO * mix(0.6, 1.0, h);
   // as the leaves: the shadow map up close, the crown's deep opacity map and the canopy around beyond it
@@ -4501,7 +4503,7 @@ void main() {
   vec3 a = linearAlbedo(albedo);
   vec3 aT = a * kLeafTransmission;
   float crownRel = (v_WorldPos.y - pc.perFrame.cameraPos.y - v_Sphere.y + v_Sphere.w) / (2.0 * v_Sphere.w);
-  float laiAbove = v_Crown.w != 0u ? crownLaiAbove(v_WorldPos, 2.0, crownRel) : canopyLaiAbove(v_WorldPos, 2.0);
+  float laiAbove = v_Crown.w != 0u ? crownLaiAbove(v_WorldPos, 4.0, crownRel) : canopyLaiAbove(v_WorldPos, 2.0);
   vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlight(laiAbove, 0.0); // reaching this crown
   // the crown's own leaves and the trees around: the shadow map up close; beyond it, the crown's deep opacity map (the
   // field trees: the statistics of their sky visibility) and the forest canopy around
@@ -4854,7 +4856,7 @@ void main() {
   float path;
   float self = crownSunlight(uvec4(v_Tex.x, v_Tex.z, v_SunFrame, 1u), vec4(v_Center.xyz, R), vec3(v_Inst.xy, v_Center.w), X, path);
   vec4 sc = pc.perFrame.light * vec4(X + L * (path + 0.15 * R), 1.0);
-  float laiAbove = crownLaiAbove(2.0, v_Ground.y, (X.y - v_Center.y + R) / (2.0 * R));
+  float laiAbove = crownLaiAbove(4.0, v_Ground.y, (X.y - v_Center.y + R) / (2.0 * R));
   vec3 sunOpen = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * canopySunlight(laiAbove, 0.0);
   vec3 E = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * self * shadow(sc, 0.5) * canopySunlight(laiAbove, shadowMapWeight(sc));
   float crownAO = ao;
