@@ -6250,6 +6250,36 @@ class TreeBuilder {
     // 5. clones: split the stem, rotate the clones apart and bend them back over the remaining sub-segments
     const int nextSub = st.firstSub + numSubs;
     const int remaining = res - nextSub;
+    // a fork grows out of the stem, not out of a cut: the clones start inside the stem, each flush with its surface on its
+    // own side, and the stem closes into the crotch between them (a short cone inside the clones) instead of ending open
+    const float rEnd = radiusAt(st, float(nextSub) / res);
+    const vec3 endPos = nodes.back();
+    {
+      const float capLen = 1.2f * rEnd;
+      const float arc0 = st.arc + float(numSubs) * segLen;
+      const vec3 capDir = dirs.back();
+      segments_[st.level].push_back({
+          .p0 = endPos,
+          .r0 = rEnd,
+          .p1 = endPos + capDir * capLen,
+          .r1 = 0.15f * rEnd,
+          .t0 = capDir * capLen,
+          .parent = segIds.back(),
+          .t1 = capDir * capLen,
+          .tree = treeIndex_,
+          .n0 = frames.back(),
+          .stemLength = st.length,
+          .n1 = frames.back(),
+          .level = float(st.level),
+          .arc0 = arc0,
+          .arc1 = arc0 + capLen,
+          .attachT = 1.0f,
+          .stemRadius = st.radius,
+          .ao0 = 1.0f,
+          .ao1 = 1.0f,
+          .seed = 0.5f, // (no random number: the rest of the tree stays as it was)
+      });
+    }
     const float splitAngle = glm::radians(st.level == 0 ? (sp_.forkAngle > 0.0f ? 0.5f * sp_.forkAngle : 25.0f) + rndS() * 5.0f
                                                          : L.splitAngle + rndS() * 8.0f);
     const float spin = rnd01() * 6.2831853f;
@@ -6259,10 +6289,11 @@ class TreeBuilder {
       const vec3 away = rotateAround(frames.back(), endDir, spin + 6.2831853f * float(c) / float(numStems));
       const vec3 cloneDir = glm::normalize(cosf(splitAngle) * endDir + sinf(splitAngle) * away);
       StemStart clone = st;
-      clone.pos = nodes.back();
       clone.dir = cloneDir;
       clone.right = orthonormalize(frames.back(), cloneDir);
       clone.radius = st.radius / sqrtf(float(numStems)) * 1.15f;
+      const float rClone = std::min(radiusAt(clone, float(nextSub) / res), rEnd);
+      clone.pos = endPos + away * (rEnd - rClone) - endDir * (0.6f * rEnd);
       clone.parent = segIds.back();
       clone.attachT = 1.0f;
       clone.firstSub = nextSub;
