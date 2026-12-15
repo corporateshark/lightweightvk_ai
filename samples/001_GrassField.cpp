@@ -299,16 +299,39 @@ int coverageMask(vec2 fragCoord, float from, float to, uint rotation) {
 )";
 
 // Shared GLSL: PCF shadow lookup (fragment shaders only, injected as %SHADOW_FUNC%). Two cascades around the camera: the
-// near one with everything (terrain, grass, trees: the leaves shade each other), the far one with the trees only, out to
-// several hundred meters (the terrain shadows itself through its horizon map, the grass is too small there)
+// near one with everything (terrain, grass, trees: the leaves shade each other), the far one with the trees and the airplane
+// only, out to several hundred meters (the terrain shadows itself through its horizon map, the grass is too small there)
 const char* codeShadowFunc = R"(
-float PCF3(uint tex, vec3 uvw) {
+// dzduv: the receiver's depth gradient over the map (see shadowDepthGradient()): each tap compares with the receiver's
+// plane at the tap, not with its depth at the center
+float PCF3(uint tex, vec3 uvw, vec2 dzduv) {
   float size = 1.0 / textureBindlessSize2D(tex).x;
+  // the plane is not followed exactly within a texel (the bilinear comparison): half a texel's depth more of a bias
+  uvw.z -= 0.5 * size * (abs(dzduv.x) + abs(dzduv.y));
   float shadow = 0.0;
   for (int v=-1; v<=+1; v++)
     for (int u=-1; u<=+1; u++)
-      shadow += textureBindless2DShadow(tex, pc.perFrame.sampShadow, uvw + size * vec3(u, v, 0));
+      shadow += textureBindless2DShadow(tex, pc.perFrame.sampShadow, uvw + size * vec3(u, v, dot(vec2(u, v), dzduv)));
   return shadow / 9;
+}
+
+float PCF3(uint tex, vec3 uvw) {
+  return PCF3(tex, uvw, vec2(0.0));
+}
+
+// receiver plane depth bias: the depth gradient of a surface over the near shadow map (in its texture coordinates,
+// v flipped), from the screen space derivatives of its shadow coordinates; the ground lit at a grazing angle no longer
+// shadows itself (its depth changes by ~4 texels' size across a texel with the sun 15 deg high). Call it in uniform
+// control flow (derivatives). The slope is limited to 0.5 m of depth per texel: steeper, the plane is no plane anymore.
+vec2 shadowDepthGradient(vec4 s) {
+  vec3 dx = dFdx(s.xyz / s.w);
+  vec3 dy = dFdy(s.xyz / s.w);
+  float det = dx.x * dy.y - dx.y * dy.x;
+  if (abs(det) < 1e-20)
+    return vec2(0.0);
+  vec2 g = vec2(dy.y * dx.z - dx.y * dy.z, dx.x * dy.z - dy.x * dx.z) / det;
+  float maxSlope = 0.5 * pc.perFrame.shadowFarScale.w * textureBindlessSize2D(pc.perFrame.texShadow).x;
+  return clamp(g * vec2(1.0, -1.0), -maxSlope, maxSlope);
 }
 
 // the weight of a cascade at s (post-divide coordinates in [0..1]): 1 inside, fading out towards its border
@@ -321,11 +344,12 @@ vec3 shadowFarCoords(vec3 s) {
   return s * pc.perFrame.shadowFarScale.xyz + pc.perFrame.shadowFarOffset.xyz;
 }
 
-// farBias (m): the far lookup starts this far towards the sun (a crown skips its own leaves: crownSunlight() has them)
-float shadow(vec4 s, float farBias) {
+// farBias (m): the far lookup starts this far towards the sun (a crown skips its own leaves: crownSunlight() has them);
+// dzduv: the receiver's depth gradient over the near map (shadowDepthGradient()), or zero
+float shadow(vec4 s, float farBias, vec2 dzduv) {
   s = s / s.w;
   float wNear = shadowCascadeWeight(s.xyz, 0.8);
-  float near = wNear > 0.0 ? PCF3(pc.perFrame.texShadow, vec3(s.x, 1.0 - s.y, s.z + pc.perFrame.lightDir.w)) : 1.0;
+  float near = wNear > 0.0 ? PCF3(pc.perFrame.texShadow, vec3(s.x, 1.0 - s.y, s.z + pc.perFrame.lightDir.w), dzduv) : 1.0;
   if (wNear >= 1.0)
     return near;
   vec3 f = shadowFarCoords(s.xyz);
@@ -339,8 +363,12 @@ float shadow(vec4 s, float farBias) {
   return mix(far, near, wNear);
 }
 
+float shadow(vec4 s, float farBias) {
+  return shadow(s, farBias, vec2(0.0));
+}
+
 float shadow(vec4 s) {
-  return shadow(s, 0.0);
+  return shadow(s, 0.0, vec2(0.0));
 }
 
 // how much the near cascade knows at a point (everything up close, the leaves of a crown included)
@@ -1351,6 +1379,7 @@ float windGust(vec2 p) {
 void main() {
   vec2 xz = v_WorldPos.xz;
   float footprint = max(length(dFdx(v_WorldPos)), length(dFdy(v_WorldPos))); // world-space size of a pixel
+  vec2 dzduv = shadowDepthGradient(v_ShadowCoords);
   float e = max(footprint, 0.5);
   float hL = terrainHeight(xz - vec2(e, 0.0), e);
   float hR = terrainHeight(xz + vec2(e, 0.0), e);
@@ -1430,7 +1459,7 @@ void main() {
 
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
-  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) *
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords, 0.0, dzduv) *
            canopySunlight(v_WorldPos, 4.0, shadowMapWeight(v_ShadowCoords));
   // the sky is partly hidden in the hollows and mostly under the canopy
   float ao = sampleSSAO() * mix(1.0, 0.7, clamp(curvature * 2.0, 0.0, 1.0)) * mix(1.0, 0.45, forest) * skyVisibility(v_WorldPos);
@@ -9321,7 +9350,7 @@ VULKAN_APP_MAIN {
       buffer.cmdTransitionToShaderReadOnly({ shadowMap }, {});
 
       // the far cascade: the trees only, every forest tree as its impostor (their crowns shade themselves through their
-      // atlases), the field trees as geometry
+      // atlases), the field trees as geometry; and the airplane
       lvk::Framebuffer shadowFarFramebuffer = {
           .depthStencil = {shadowMapFar},
       };
@@ -9335,6 +9364,7 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTrees(buffer, bufPerFrameShadowFar, pipelineShadowStem, pipelineShadowLeaf, 1, false);
         drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadowFar, 2);
+        drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadowFar, false); // its shadow out to the far cascade
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ shadowMapFar }, {});
