@@ -160,7 +160,8 @@ constexpr uint32_t kMaxImpostors = 1u << 20;
 constexpr uint32_t kShadowImpostorBase = kImpostorBase + kMaxImpostors;
 constexpr uint32_t kMaxShadowImpostors = 1u << 16;
 constexpr uint32_t kFarShadowImpostorBase = kShadowImpostorBase + kMaxShadowImpostors;
-constexpr uint32_t kMaxFarShadowImpostors = 1u << 17;
+// every tree in the far cascade: ~430k at its full size (1500 m) and the default density, ~500k at full density
+constexpr uint32_t kMaxFarShadowImpostors = 1u << 20;
 constexpr uint32_t kNumTreeInstances = kFarShadowImpostorBase + kMaxFarShadowImpostors;
 // near slots, impostors, shadow impostors, far shadow impostors; then the geometry trees and the impostors occlusion culled
 constexpr uint32_t kForestCounters = kNearSlots + 5;
@@ -6966,7 +6967,7 @@ VULKAN_APP_MAIN {
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
   // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>] --airplane --no-occlusion
-  // --no-shadow-cache
+  // --no-shadow-cache --tree-shadow-distance <m>
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
@@ -6979,6 +6980,7 @@ VULKAN_APP_MAIN {
   bool noGrass = false;
   bool noForest = false;
   bool noOcclusion = false; // the forest without occlusion culling (for comparisons)
+  float initialTreeShadowDistance = 0.0f; // the far cascade's half-size (0: the default)
   bool noShadowCache = false; // the far cascade drawn whole every frame (for comparisons)
   bool cloudsEnabled = true;
   float cloudCoverage = 0.45f;
@@ -7010,6 +7012,8 @@ VULKAN_APP_MAIN {
       noForest = true;
     else if (!strcmp(argv[i], "--no-occlusion"))
       noOcclusion = true;
+    else if (!strcmp(argv[i], "--tree-shadow-distance") && i + 1 < argc)
+      initialTreeShadowDistance = (float)atof(argv[++i]);
     else if (!strcmp(argv[i], "--no-shadow-cache"))
       noShadowCache = true;
     else if (!strcmp(argv[i], "--profile"))
@@ -8338,7 +8342,8 @@ VULKAN_APP_MAIN {
   float treeWind = 1.0f;
   float depthBiasMeters = 0.03f;
   float shadowDistance = 60.0f; // half-size of the shadow box around the camera
-  float shadowDistanceFar = 400.0f; // half-size of the far cascade (the trees)
+  // half-size of the far cascade (the trees)
+  float shadowDistanceFar = initialTreeShadowDistance > 0.0f ? initialTreeShadowDistance : 400.0f;
   bool showShadowMap = false;
   float ssaoRadius = 0.5f;
   float ssaoBias = 0.025f;
