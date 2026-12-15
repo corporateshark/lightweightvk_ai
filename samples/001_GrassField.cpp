@@ -1229,6 +1229,7 @@ void main() {
 
 // Terrain vertex shader: CDLOD patches (Strugar 2009), one instance per selected quadtree node, indexed grid
 const char* codeTerrainVS = R"(
+invariant gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
 layout (location=0) out vec3 v_WorldPos;
 layout (location=1) out vec4 v_ShadowCoords;
 
@@ -3353,6 +3354,9 @@ void main() {
 const char* codeGrassMesh = R"(
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 layout(triangles, max_vertices = 224, max_primitives = 160) out; // 32 blades x (7 vertices, 5 triangles)
+out gl_MeshPerVertexEXT {
+  invariant vec4 gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
+} gl_MeshVerticesEXT[];
 
 layout (location=0) out vec3 v_Color[];
 layout (location=1) out float v_AO[];
@@ -3882,6 +3886,7 @@ void main() {
 
 // Stem vertex shader: smooth cubic Hermite spline tube (Kuth et al. 2025, Sec. 3.2), drawn as a triangle list
 const char* codeStemVS = R"(
+invariant gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
 layout (location=0) out vec3 v_Normal;
 layout (location=1) out vec3 v_Tangent;
 layout (location=2) out vec3 v_WorldPos;
@@ -4011,6 +4016,10 @@ layout (location=10) flat in uvec4 v_Crown;
 layout (location=11) flat in vec4 v_Sphere;
 layout (location=12) flat in vec4 v_Frame;
 layout (location=0) out vec4 out_FragColor;
+#ifdef DEPTH_EQUAL
+// the depth prepass has the samples covered (see DEPTH_PREPASS): the equal depth test before shading
+layout (early_fragment_tests) in;
+#endif
 #ifdef IMPOSTOR_BAKE
 layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
 layout (location=2) out vec4 out_Depth;  // x = depth in the view, y = translucency, z = specular weight
@@ -4045,9 +4054,12 @@ float barkHeight(vec2 p, float period, uint species) {
 }
 
 void main() {
-#ifndef IMPOSTOR_BAKE
+#if !defined(IMPOSTOR_BAKE) && !defined(DEPTH_EQUAL)
   // cross-fading to the impostor: the samples not covered by it
   gl_SampleMask[0] = v_Fade.x < 1.0 ? coverageMask(gl_FragCoord.xy, 0.0, v_Fade.x, uint(v_Fade.y)) : -1;
+#endif
+#ifdef DEPTH_PREPASS
+  return;
 #endif
   vec3 N = normalize(v_Normal);
   vec3 T = normalize(v_Tangent);
@@ -4129,6 +4141,7 @@ void main() {
 
 // Leaf vertex shader: leaves, blossoms and fruits attached to animated stem segments
 const char* codeLeafVS = R"(
+invariant gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
 layout (location=0) out vec2 v_Local;
 layout (location=1) out vec3 v_Color;
 layout (location=2) out vec3 v_Normal;
@@ -4312,6 +4325,10 @@ layout (location=9) flat in uvec4 v_Crown;
 layout (location=10) flat in vec4 v_Sphere;
 layout (location=11) flat in vec4 v_Frame;
 layout (location=0) out vec4 out_FragColor;
+#ifdef DEPTH_EQUAL
+// the depth prepass has the samples covered (see DEPTH_PREPASS): the equal depth test before shading
+layout (early_fragment_tests) in;
+#endif
 #ifdef IMPOSTOR_BAKE
 layout (location=1) out vec4 out_Normal; // xyz = normal, w = AO
 layout (location=2) out vec4 out_Depth;  // x = depth in the view, y = translucency, z = specular weight
@@ -4336,7 +4353,7 @@ layout(push_constant) uniform constants {
 %CROWN_FUNC%
 
 void main() {
-#ifndef IMPOSTOR_BAKE
+#if !defined(IMPOSTOR_BAKE) && !defined(DEPTH_EQUAL)
   // cross-fading to the impostor: the samples not covered by it (alpha-to-coverage takes its part of these)
   gl_SampleMask[0] = v_Fade.x < 1.0 ? coverageMask(gl_FragCoord.xy, 0.0, v_Fade.x, uint(v_Fade.y)) : -1;
 #endif
@@ -4348,7 +4365,13 @@ void main() {
     // fruit: shaded sphere impostor
     float r = length(v_Local);
     float alpha = clamp((1.0 - r) / px + 0.5, 0.0, 1.0);
+#ifndef DEPTH_EQUAL
     if (alpha <= 0.0) discard;
+#endif
+#ifdef DEPTH_PREPASS
+    out_FragColor = vec4(0.0, 0.0, 0.0, alpha); // alpha-to-coverage
+    return;
+#endif
     mat4 view = pc.perFrame.view;
     vec3 camRight = vec3(view[0][0], view[1][0], view[2][0]);
     vec3 camUp = vec3(view[0][1], view[1][1], view[2][1]);
@@ -4384,7 +4407,13 @@ void main() {
     float sharp = clamp(-strand / px + 0.5, 0.0, 1.0);
     alpha = min(alpha, mix(sharp, 1.0, smoothstep(0.3, 1.0, px / sh.strand.y)));
   }
+#ifndef DEPTH_EQUAL
   if (alpha < 0.02) discard;
+#endif
+#ifdef DEPTH_PREPASS
+  out_FragColor = vec4(0.0, 0.0, 0.0, alpha); // alpha-to-coverage
+  return;
+#endif
 
   vec3 N = normalize(v_Normal);
   // leaves are not flat: they curl across their width (folded along the midrib), so the light and the sky's reflection
@@ -4466,7 +4495,7 @@ void main() {
 }
 )";
 
-// Leaf fragment shader for the shadow and depth passes: same outline test, binary coverage
+// Leaf fragment shader for the shadow maps
 const char* codeLeafShadowFS = R"(
 layout (location=0) in vec2 v_Local;
 layout (location=5) flat in uint v_Shape;
@@ -4489,19 +4518,11 @@ void main() {
     return;
   }
   LeafShape sh = pc.shapes.shapes[v_Shape];
-#ifdef SHADOW_MAP
-  // the shadow map: a few texels per leaf, an ellipse of about the same area is enough (needles as a solid shoot)
+  // a few texels per leaf: an ellipse of about the same area is enough (needles as a solid shoot)
   vec2 c = 0.5 * (sh.bbox.xy + sh.bbox.zw);
   vec2 r = 0.5 * (sh.bbox.zw - sh.bbox.xy) * (sh.lobe.w > 0.5 ? 0.75 : 0.8);
   if (dot((v_Local - c) / r, (v_Local - c) / r) > 1.0)
     discard;
-  return;
-#endif
-  vec2 q;
-  float lobeScale;
-  float sd = leafSD(sh, v_Local, q, lobeScale);
-  if (sh.lobe.w > 0.5) sd = min(sd, -strandSD(sh, q) * lobeScale);
-  if (sd < 0.0) discard;
 }
 )";
 
@@ -7705,13 +7726,19 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smTreeAnimComp =
       createShader(codeTreeAnimCompute, lvk::Stage_Comp, "Shader Module: tree animation compute");
   lvk::Holder<lvk::ShaderModuleHandle> smStemVert = createShader(codeStemVS, lvk::Stage_Vert, "Shader Module: stem (vert)");
-  lvk::Holder<lvk::ShaderModuleHandle> smStemFrag = createShader(codeStemFS, lvk::Stage_Frag, "Shader Module: stem (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smStemFrag =
+      createShaderVariant("#define DEPTH_EQUAL\n", codeStemFS, lvk::Stage_Frag, "Shader Module: stem (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafVert = createShader(codeLeafVS, lvk::Stage_Vert, "Shader Module: leaf (vert)");
-  lvk::Holder<lvk::ShaderModuleHandle> smLeafFrag = createShader(codeLeafFS, lvk::Stage_Frag, "Shader Module: leaf (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smLeafFrag =
+      createShaderVariant("#define DEPTH_EQUAL\n", codeLeafFS, lvk::Stage_Frag, "Shader Module: leaf (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafShadowFrag =
-      createShaderVariant("#define SHADOW_MAP\n", codeLeafShadowFS, lvk::Stage_Frag, "Shader Module: leaf shadow (frag)");
+      createShader(codeLeafShadowFS, lvk::Stage_Frag, "Shader Module: leaf shadow (frag)");
+  // the depth prepass (4x, the main pass's depth): the samples the stems and leaves cover, as the main pass would (the
+  // cross-fade, alpha-to-coverage); the main pass then shades them behind an equal depth test, each sample once
+  lvk::Holder<lvk::ShaderModuleHandle> smStemDepthFrag =
+      createShaderVariant("#define DEPTH_PREPASS\n", codeStemFS, lvk::Stage_Frag, "Shader Module: stem depth prepass (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafDepthFrag =
-      createShader(codeLeafShadowFS, lvk::Stage_Frag, "Shader Module: leaf depth (frag)");
+      createShaderVariant("#define DEPTH_PREPASS\n", codeLeafFS, lvk::Stage_Frag, "Shader Module: leaf depth prepass (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smStemBakeFrag =
       createShaderVariant("#define IMPOSTOR_BAKE\n", codeStemFS, lvk::Stage_Frag, "Shader Module: stem impostor bake (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafBakeFrag =
@@ -7931,13 +7958,14 @@ VULKAN_APP_MAIN {
       .debugName = "Pipeline: shadow grass",
   });
 
-  // Depth prepass pipelines (1x, for SSAO depth input — reuse shadow shader modules)
+  // Depth prepass pipelines: the main pass's depth (4x), which it then shades behind an equal depth test; resolved for the SSAO
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthTerrain = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smTerrainVert,
       .smFrag = smShadowFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
       .debugName = "Pipeline: depth prepass terrain",
   });
 
@@ -7947,6 +7975,7 @@ VULKAN_APP_MAIN {
       .smFrag = smShadowFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
       .debugName = "Pipeline: depth prepass grass",
   });
 
@@ -7969,8 +7998,7 @@ VULKAN_APP_MAIN {
       .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
-      .samplesCount = kMSAASamples,
-      .alphaToCoverage = true,
+      .samplesCount = kMSAASamples, // the coverage is the depth prepass's (alpha-to-coverage there)
       .debugName = "Pipeline: leaf",
   });
 
@@ -8055,9 +8083,10 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthStem = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smStemVert,
-      .smFrag = smShadowFrag,
+      .smFrag = smStemDepthFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_Back,
+      .samplesCount = kMSAASamples,
       .debugName = "Pipeline: depth prepass stem",
   });
 
@@ -8067,6 +8096,8 @@ VULKAN_APP_MAIN {
       .smFrag = smLeafDepthFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .alphaToCoverage = true,
       .debugName = "Pipeline: depth prepass leaf",
   });
 
@@ -9596,27 +9627,35 @@ VULKAN_APP_MAIN {
     }
     markPass("Shadow");
 
-    // 5. Depth prepass (1x, camera perspective — for SSAO), reversed-Z
-    if (ssaoEnabled) {
+    // 5. Depth prepass (4x, the main pass's depth), reversed-Z: the trees, the grass and the terrain, with the samples they
+    // cover in the main pass (the cross-fade masks, alpha-to-coverage); the main pass shades each of their samples once,
+    // behind an equal depth test, instead of every layer of leaves and blades. Its sample 0 is the SSAO's depth
+    {
       lvk::Framebuffer depthFB = {
-          .depthStencil = {ssaoDepthPrepass},
+          .depthStencil = {.texture = msaaDepth, .resolveTexture = ssaoDepthPrepass},
       };
-      buffer.cmdBeginRendering(
-          lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 0.0f}},
-          depthFB,
-          {.sampledImages = terrainTextures});
+      buffer.cmdBeginRendering(lvk::RenderPass{.color = {},
+                                               .depth = {.loadOp = lvk::LoadOp_Clear,
+                                                         .storeOp = lvk::StoreOp_Store,
+                                                         .resolveMode = lvk::ResolveMode_SampleZero,
+                                                         .clearDepth = 0.0f}},
+                               depthFB,
+                               {.sampledImages = terrainTextures});
       {
         buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
         buffer.cmdBindScissorRect({0, 0, width, height});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
-        drawTerrain(pipelineDepthTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
-        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange);
+        // the nearest first: the depth test rejects more of what is behind
         drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf, 0);
+        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange);
+        drawTerrain(pipelineDepthTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ ssaoDepthPrepass }, {});
-      markPass("Depth prepass");
+    }
+    markPass("Depth prepass");
 
+    if (ssaoEnabled) {
       // 6. SSAO compute
       {
         const struct {
@@ -9705,20 +9744,21 @@ VULKAN_APP_MAIN {
       buffer.cmdBeginRendering(
           lvk::RenderPass{
               .color = {{.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}},
-              .depth = {.loadOp = lvk::LoadOp_Clear, .clearDepth = 0.0f}},
+              .depth = {.loadOp = lvk::LoadOp_Load}}, // the depth prepass
           framebuffer,
           {.sampledImages = {mainSampled.data(), mainSampled.size()}, .buffers = mainBuffers});
       {
         buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
         buffer.cmdBindScissorRect({0, 0, width, height});
+        // what the depth prepass has not drawn: in front of it, it hides its samples from the equal depth test below
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
-
-        // the vegetation first: the depth test then rejects the (expensive) terrain pixels it covers
         drawAirplane(buffer, pipelineAirplane, bufPerFrame, false);
-        drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf, 0);
-        markPass("Trees");
         drawImpostors(buffer, pipelineImpostor, bufPerFrame, 0);
         markPass("Impostors");
+        // what it has drawn: each sample it covers is shaded once
+        buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Equal, .isDepthWriteEnabled = false});
+        drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf, 0);
+        markPass("Trees");
         drawGrass(pipelineGrass, bufPerFrame, 0, grassRange);
         markPass("Grass");
         drawTerrain(pipelineTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
