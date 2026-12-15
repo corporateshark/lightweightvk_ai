@@ -162,7 +162,8 @@ constexpr uint32_t kMaxShadowImpostors = 1u << 16;
 constexpr uint32_t kFarShadowImpostorBase = kShadowImpostorBase + kMaxShadowImpostors;
 constexpr uint32_t kMaxFarShadowImpostors = 1u << 17;
 constexpr uint32_t kNumTreeInstances = kFarShadowImpostorBase + kMaxFarShadowImpostors;
-constexpr uint32_t kForestCounters = kNearSlots + 3; // near slots, impostors, shadow impostors, far shadow impostors
+// near slots, impostors, shadow impostors, far shadow impostors; then the geometry trees and the impostors occlusion culled
+constexpr uint32_t kForestCounters = kNearSlots + 5;
 // indirect draws: per list, draw level, prototype and bucket; then the impostors and the shadow impostors
 constexpr uint32_t kForestDraws = kNearSlots * kTreeDrawLevels;
 constexpr uint32_t kFieldDraws = kForestDraws + 2; // tree draw ranges: forest, 2 unused, field trees, impostor bakes
@@ -4848,12 +4849,21 @@ layout (set = 0, binding = 1) uniform sampler   kSamplers[];
 
 layout(std430, buffer_reference) writeonly buffer TreeInstancesRW { TreeInstance instances[]; };
 layout(std430, buffer_reference) buffer ForestCounters { uint count[]; };
+layout(std430, buffer_reference) readonly buffer HiZ { float depth[]; };
+// occlusion culling against the previous frame's depth (see codeHiZCompute)
+layout(std430, buffer_reference) readonly buffer Occlusion {
+  mat4 prevViewProj; // the previous frame: its camera-relative world -> clip
+  vec4 cameraDelta;  // xyz = the camera position - the previous one
+  uvec4 screen;      // xy = the previous frame's size in pixels, z = levels of the pyramid, w = 1: culling on
+  HiZ hiz;
+};
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
   TreeInstancesRW inst;
   ForestCounters counters;
   ForestProtos protos;
+  Occlusion occlusion;
   ivec2 cellOrigin;
   uint gridSize;
   float density;
@@ -4887,6 +4897,50 @@ bool sphereVisible(mat4 m, vec3 c, float r) {
     if (dot(planes[i].xyz, c) + planes[i].w < -r * length(planes[i].xyz))
       return false;
   return true;
+}
+
+// occlusion culling (Hi-Z, Greene et al. 1993): a sphere (camera-relative) whose bounding box is behind the farthest
+// depth of the previous frame over the box's footprint there is hidden. Reprojected into the previous frame; anything
+// partly off its screen or behind its camera is visible (the culling only ever keeps what it is not sure of)
+bool sphereOccluded(vec3 c, float r) {
+  Occlusion occ = pc.occlusion;
+  if (occ.screen.w == 0u)
+    return false;
+  vec3 p = c + occ.cameraDelta.xyz;
+  vec2 lo = vec2(1e9), hi = vec2(-1e9);
+  float nearest = 0.0; // reversed-Z: the nearest corner has the greatest depth
+  for (int i = 0; i != 8; i++) {
+    vec3 corner = p + r * vec3((i & 1) != 0 ? 1.0 : -1.0, (i & 2) != 0 ? 1.0 : -1.0, (i & 4) != 0 ? 1.0 : -1.0);
+    vec4 clip = occ.prevViewProj * vec4(corner, 1.0);
+    if (clip.w <= 0.0)
+      return false;
+    vec3 ndc = clip.xyz / clip.w;
+    lo = min(lo, ndc.xy);
+    hi = max(hi, ndc.xy);
+    nearest = max(nearest, ndc.z);
+  }
+  if (any(lessThan(lo, vec2(-1.0))) || any(greaterThan(hi, vec2(1.0))))
+    return false;
+  // the footprint in pixels (v down), at the level where it spans at most 2x2 texels (a texel of level l covers 2^(l+1))
+  vec2 size = vec2(occ.screen.xy);
+  vec2 p0 = vec2(lo.x * 0.5 + 0.5, 0.5 - hi.y * 0.5) * size;
+  vec2 p1 = vec2(hi.x * 0.5 + 0.5, 0.5 - lo.y * 0.5) * size;
+  float extent = max(max(p1.x - p0.x, p1.y - p0.y), 1.0);
+  uint level = min(uint(max(ceil(log2(extent)) - 1.0, 0.0)), occ.screen.z - 1u);
+  uvec2 dim = (occ.screen.xy + 1u) / 2u;
+  uint offset = 0u;
+  for (uint l = 0u; l != level; l++) {
+    offset += dim.x * dim.y;
+    dim = (dim + 1u) / 2u;
+  }
+  float texel = float(2u << level);
+  uvec2 t0 = min(uvec2(p0 / texel), dim - 1u);
+  uvec2 t1 = min(uvec2(p1 / texel), dim - 1u);
+  float farthest = 1.0;
+  for (uint y = t0.y; y <= t1.y; y++)
+    for (uint x = t0.x; x <= t1.x; x++)
+      farthest = min(farthest, occ.hiz.depth[offset + y * dim.x + x]);
+  return nearest < farthest;
 }
 
 // d: distance to the nearest point of the bounding sphere, where the leaf LOD keeps the most leaves
@@ -5032,14 +5086,23 @@ void main() {
 
   if (!sphereVisible(pc.perFrame.proj * pc.perFrame.view, center, R))
     return;
+  bool occluded = sphereOccluded(center, R);
   // geometry up close, cross-fading into the impostor
   inst.fade = 1.0 - smoothstep(pc.nearRange - pc.fadeBand, pc.nearRange, d);
-  if (inst.fade > 0.0)
-    pushGeometry(0u, proto, d - R, inst);
+  if (inst.fade > 0.0) {
+    if (occluded)
+      atomicAdd(pc.counters.count[kNearSlots + 3u], 1u);
+    else
+      pushGeometry(0u, proto, d - R, inst);
+  }
   if (inst.fade < 1.0 && opacity > 0.0) {
-    uint i = atomicAdd(pc.counters.count[kNearSlots], 1u);
-    if (i < kMaxImpostors)
-      pc.inst.instances[kImpostorBase + i] = inst;
+    if (occluded) {
+      atomicAdd(pc.counters.count[kNearSlots + 4u], 1u);
+    } else {
+      uint i = atomicAdd(pc.counters.count[kNearSlots], 1u);
+      if (i < kMaxImpostors)
+        pc.inst.instances[kImpostorBase + i] = inst;
+    }
   }
 }
 )";
@@ -5084,6 +5147,44 @@ void main() {
   } else if (i == kForestDraws + 2u) {
     pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 2u], kMaxFarShadowImpostors), 0u, kFarShadowImpostorBase);
   }
+}
+)";
+
+// Hi-Z: the depth of a frame (reversed-Z, the farthest sample of each pixel) in a pyramid of farthest depths, for the
+// occlusion culling of the next frame (see sphereOccluded()). Level 0 is at half the resolution, each texel the farthest
+// of the 2x2 below it (rounded up: the last row and column take the edge twice); the levels follow each other in a buffer
+const char* codeHiZCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+
+layout(std430, buffer_reference) buffer HiZ { float depth[]; };
+
+layout(push_constant) uniform constants {
+  HiZ hiz;
+  uvec2 srcSize;
+  uvec2 dstSize;
+  uint srcOffset; // ~0u: the depth texture
+  uint dstOffset;
+  uint texDepth;
+  uint samp;
+} pc;
+
+void main() {
+  uvec2 xy = gl_GlobalInvocationID.xy;
+  if (any(greaterThanEqual(xy, pc.dstSize)))
+    return;
+  float farthest = 1.0;
+  for (uint j = 0u; j != 2u; j++)
+    for (uint i = 0u; i != 2u; i++) {
+      uvec2 s = min(xy * 2u + uvec2(i, j), pc.srcSize - 1u);
+      float d = pc.srcOffset == ~0u
+                    ? texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texDepth], kSamplers[pc.samp])), ivec2(s), 0).r
+                    : pc.hiz.depth[pc.srcOffset + s.y * pc.srcSize.x + s.x];
+      farthest = min(farthest, d);
+    }
+  pc.hiz.depth[pc.dstOffset + xy.y * pc.dstSize.x + xy.x] = farthest;
 }
 )";
 
@@ -5667,7 +5768,7 @@ const GpuStage kGpuStages[] = {
     {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Tree animation", "Forest"}},
     {"Lighting", ImVec4(1.0f, 0.85f, 0.3f, 1.0f), {"Terrain light", "Atmosphere LUTs", "Clouds"}},
     {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow"}},
-    {"Depth + SSAO", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO"}},
+    {"Depth, SSAO, Hi-Z", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO", "Hi-Z"}},
     {"Scene", ImVec4(0.4f, 0.7f, 1.0f, 1.0f), {"Trees", "Impostors", "Grass", "Terrain", "Sky"}},
     {"Post", ImVec4(0.75f, 0.6f, 1.0f, 1.0f), {"Bloom", "Post", "ImGui"}},
 };
@@ -6855,7 +6956,7 @@ VULKAN_APP_MAIN {
   lvk::IContext* ctx = app.ctx_.get();
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
-  // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>] --airplane
+  // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>] --airplane --no-occlusion
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
@@ -6867,6 +6968,7 @@ VULKAN_APP_MAIN {
   bool logTimings = false; // print the GPU pass timings every 120 frames
   bool noGrass = false;
   bool noForest = false;
+  bool noOcclusion = false; // the forest without occlusion culling (for comparisons)
   bool cloudsEnabled = true;
   float cloudCoverage = 0.45f;
   bool flybyAtStart = false; // the demo plays its fly-by from the start
@@ -6895,6 +6997,8 @@ VULKAN_APP_MAIN {
       noGrass = true;
     else if (!strcmp(argv[i], "--no-forest"))
       noForest = true;
+    else if (!strcmp(argv[i], "--no-occlusion"))
+      noOcclusion = true;
     else if (!strcmp(argv[i], "--profile"))
       logTimings = true;
     else if (!strcmp(argv[i], "--flyby"))
@@ -8149,6 +8253,35 @@ VULKAN_APP_MAIN {
       .smComp = smForestIndirectComp,
       .debugName = "Pipeline: forest indirect draws",
   });
+  lvk::Holder<lvk::ShaderModuleHandle> smHiZComp = createShader(codeHiZCompute, lvk::Stage_Comp, "Shader Module: Hi-Z");
+  lvk::Holder<lvk::ComputePipelineHandle> pipelineHiZ = ctx->createComputePipeline({
+      .smComp = smHiZComp,
+      .debugName = "Pipeline: Hi-Z",
+  });
+  // occlusion culling of the forest against the previous frame's depth (the main pass, resolved to the farthest sample of
+  // each pixel) as a pyramid of farthest depths; nothing to go by after a cut, a jump of the camera or a resize
+  struct OcclusionParams {
+    mat4 prevViewProj;
+    vec4 cameraDelta;
+    glm::uvec4 screen; // xy = size in pixels, z = levels, w = 1: culling on
+    uint64_t hiz;
+    uint64_t pad;
+  };
+  lvk::Holder<lvk::BufferHandle> bufOcclusion = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_Device,
+      .size = sizeof(OcclusionParams),
+      .debugName = "Buffer: occlusion",
+  });
+  lvk::Holder<lvk::BufferHandle> bufHiZ; // (recreated on resize)
+  struct HiZLevel {
+    glm::uvec2 size;
+    uint32_t offset;
+  };
+  std::vector<HiZLevel> hizLevels;
+  bool hizValid = false; // the pyramid holds the previous frame
+  bool occlusionCulling = !noOcclusion;
+  vec3 prevCameraForward(0.0f);
 
   // SSAO compute pipelines
   lvk::Holder<lvk::ComputePipelineHandle> pipelineSSAO = ctx->createComputePipeline({
@@ -8538,6 +8671,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> msaaDepth;
   // SSAO textures (recreated on resize)
   lvk::Holder<lvk::TextureHandle> ssaoDepthPrepass;
+  lvk::Holder<lvk::TextureHandle> hizDepth; // the main pass's depth, the farthest sample of each pixel
   lvk::Holder<lvk::TextureHandle> ssaoRaw;
   lvk::Holder<lvk::TextureHandle> ssaoBlurred;
   uint32_t msaaWidth = 0, msaaHeight = 0;
@@ -8814,6 +8948,31 @@ VULKAN_APP_MAIN {
           .debugName = "Texture: MSAA depth",
       });
       // SSAO textures (1x resolution)
+      hizDepth = ctx->createTexture({
+          .type = lvk::TextureType_2D,
+          .format = lvk::Format_Z_F32,
+          .dimensions = {width, height},
+          .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
+          .numMipLevels = 1,
+          .debugName = "Texture: Hi-Z depth",
+      });
+      {
+        hizLevels.clear();
+        glm::uvec2 size(width, height);
+        uint32_t offset = 0;
+        do {
+          size = (size + 1u) / 2u;
+          hizLevels.push_back({size, offset});
+          offset += size.x * size.y;
+        } while (size.x > 1 || size.y > 1);
+        bufHiZ = ctx->createBuffer({
+            .usage = lvk::BufferUsageBits_Storage,
+            .storage = lvk::StorageType_Device,
+            .size = offset * sizeof(float),
+            .debugName = "Buffer: Hi-Z",
+        });
+        hizValid = false;
+      }
       ssaoDepthPrepass = ctx->createTexture({
           .type = lvk::TextureType_2D,
           .format = lvk::Format_Z_F32,
@@ -8878,6 +9037,7 @@ VULKAN_APP_MAIN {
         flyby.shot = index;
         exposureReset = true;
         cloudHistoryValid = false;
+        hizValid = false;
       }
       const float x = std::clamp(t / shot.duration, 0.0f, 1.0f);
       const float u = glm::mix(x, x * x * (3.0f - 2.0f * x), 0.6f); // eased at both ends, still moving there
@@ -8977,6 +9137,7 @@ VULKAN_APP_MAIN {
 
     // camera-relative view (rotation only) and reversed-Z projection with an infinite far plane: depth = zNear / -z_view
     const mat4 viewRel = mat4(mat3(app.camera_.getViewMatrix()));
+    const vec3 cameraForward = -vec3(viewRel[0][2], viewRel[1][2], viewRel[2][2]);
     mat4 projMatrix = glm::perspective(fov, aspectRatio, kNearPlane, 1000.0f);
     projMatrix[2][2] = 0.0f;
     projMatrix[2][3] = -1.0f;
@@ -9286,8 +9447,18 @@ VULKAN_APP_MAIN {
       buffer.cmdFillBuffer(bufForestCounters, 0, sizeof(forestStats), 0);
       const uint32_t gridSize = 2 * uint32_t(ceilf(forestFarRange / kForestCell)) + 1;
       const float L = leafLodDist;
+      // the previous frame's depth hides what is behind it (unless the camera jumped: then there is nothing to go by)
+      const bool occlusion = occlusionCulling && hizValid && glm::distance(cameraPos, prevCameraPos) < 20.0f &&
+                             glm::dot(cameraForward, prevCameraForward) > 0.9f;
+      const OcclusionParams occlusionParams = {
+          .prevViewProj = prevViewProjRel,
+          .cameraDelta = vec4(cameraPos - prevCameraPos, 0.0f),
+          .screen = glm::uvec4(width, height, (uint32_t)hizLevels.size(), occlusion ? 1u : 0u),
+          .hiz = ctx->gpuAddress(bufHiZ),
+      };
+      buffer.cmdUpdateBuffer(bufOcclusion, occlusionParams);
       const struct {
-        uint64_t perFrame, inst, counters, protos;
+        uint64_t perFrame, inst, counters, protos, occlusion;
         glm::ivec2 cellOrigin;
         uint32_t gridSize;
         float density;
@@ -9298,6 +9469,7 @@ VULKAN_APP_MAIN {
           .inst = ctx->gpuAddress(bufTreeInstances),
           .counters = ctx->gpuAddress(bufForestCounters),
           .protos = ctx->gpuAddress(bufForestProtos),
+          .occlusion = ctx->gpuAddress(bufOcclusion),
           .cellOrigin = glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kForestCell)) - glm::ivec2(gridSize / 2),
           .gridSize = gridSize,
           .density = forestDensity,
@@ -9310,7 +9482,7 @@ VULKAN_APP_MAIN {
       buffer.cmdBindComputePipeline(pipelineForest);
       buffer.cmdPushConstants(forestPC);
       // the instances and draws of the previous frame may still be read by its draws
-      lvk::BufferHandle forestBuffers[] = {bufForestCounters, bufTreeInstances, bufPerFrame};
+      lvk::BufferHandle forestBuffers[] = {bufForestCounters, bufTreeInstances, bufPerFrame, bufOcclusion, bufHiZ};
       buffer.cmdDispatch({(gridSize + 15) / 16, (gridSize + 15) / 16, 1},
                          {.sampledImages = terrainTextures,
                           .buffers = forestBuffers,
@@ -9563,6 +9735,7 @@ VULKAN_APP_MAIN {
     }
     prevViewProjRel = viewProjRel;
     prevCameraPos = cameraPos;
+    prevCameraForward = cameraForward;
     markPass("Clouds");
 
     // 4. Shadow pass: render depth from light perspective
@@ -9700,7 +9873,7 @@ VULKAN_APP_MAIN {
     {
       lvk::Framebuffer framebuffer = {
           .color = {{.texture = msaaColor, .resolveTexture = hdrColor}},
-          .depthStencil = {msaaDepth},
+          .depthStencil = {.texture = msaaDepth, .resolveTexture = hizDepth},
       };
       lvk::TextureHandle sampled[] = {
           windTexture,
@@ -9729,7 +9902,8 @@ VULKAN_APP_MAIN {
       buffer.cmdBeginRendering(
           lvk::RenderPass{
               .color = {{.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}},
-              .depth = {.loadOp = lvk::LoadOp_Load}}, // the depth prepass
+              // the depth prepass; resolved to the farthest sample of each pixel (reversed-Z) for the Hi-Z
+              .depth = {.loadOp = lvk::LoadOp_Load, .resolveMode = lvk::ResolveMode_Min}},
           framebuffer,
           {.sampledImages = {mainSampled.data(), mainSampled.size()}, .buffers = mainBuffers});
       {
@@ -9813,6 +9987,38 @@ VULKAN_APP_MAIN {
         pass(i == kBloomLevels - 2 ? bloomDown[i + 1] : bloomUp[i + 1], bloomDown[i], bloomUp[i], i, 2u);
     }
     markPass("Bloom");
+
+    // Hi-Z of this frame's depth, for the occlusion culling of the next frame's forest
+    hizValid = false;
+    if (occlusionCulling && forestEnabled) {
+      buffer.cmdBindComputePipeline(pipelineHiZ);
+      lvk::TextureHandle hizSampled[] = {hizDepth};
+      lvk::BufferHandle hizBuffers[] = {bufHiZ};
+      for (size_t l = 0; l != hizLevels.size(); l++) {
+        const struct {
+          uint64_t hiz;
+          glm::uvec2 srcSize;
+          glm::uvec2 dstSize;
+          uint32_t srcOffset;
+          uint32_t dstOffset;
+          uint32_t texDepth;
+          uint32_t samp;
+        } hizPC = {
+            .hiz = ctx->gpuAddress(bufHiZ),
+            .srcSize = l ? hizLevels[l - 1].size : glm::uvec2(width, height),
+            .dstSize = hizLevels[l].size,
+            .srcOffset = l ? hizLevels[l - 1].offset : ~0u,
+            .dstOffset = hizLevels[l].offset,
+            .texDepth = hizDepth.index(),
+            .samp = ssaoSampler.index(),
+        };
+        buffer.cmdPushConstants(hizPC);
+        buffer.cmdDispatch({(hizPC.dstSize.x + 15) / 16, (hizPC.dstSize.y + 15) / 16, 1},
+                           {.sampledImages = hizSampled, .buffers = hizBuffers});
+      }
+      hizValid = true;
+    }
+    markPass("Hi-Z");
 
     // the swapchain image: waits while the GPU is behind
     const Clock::time_point cpuSwapchainStart = Clock::now();
@@ -9936,6 +10142,8 @@ VULKAN_APP_MAIN {
           ImGui::Separator();
           ImGui::Text("Forest");
           ImGui::Checkbox("Forest", &forestEnabled);
+          ImGui::SameLine();
+          ImGui::Checkbox("Occlusion Culling", &occlusionCulling);
           ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
           ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 800.0f, "%.0f m");
           ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
@@ -9950,6 +10158,7 @@ VULKAN_APP_MAIN {
                         forestStats[kNearSlots],
                         forestStats[kNearSlots + 1],
                         forestStats[kNearSlots + 2]);
+            ImGui::Text("Occluded: geometry trees %u, impostors %u", forestStats[kNearSlots + 3], forestStats[kNearSlots + 4]);
           }
           ImGui::Separator();
           ImGui::Text("Sun / Shadow");
@@ -10025,7 +10234,7 @@ VULKAN_APP_MAIN {
         LLOGL(
             "GPU ms: %stotal %.2f; CPU ms: frame %.2f (update %.2f, commands %.2f, submit %.2f), waiting %.2f; "
             "terrain patches %u (shadow %u); grass blades %.2fM (depth %.2fM, shadow %.2fM); "
-            "forest: geometry %u (shadow %u), impostors %u (shadow %u)\n",
+            "forest: geometry %u (shadow %u), impostors %u (shadow %u), occluded geometry %u, impostors %u\n",
             line.c_str(),
             profiler.frameTime.ms,
             cpuTime.frame.ms,
@@ -10041,7 +10250,9 @@ VULKAN_APP_MAIN {
             near[0],
             near[1],
             forestStats[kNearSlots],
-            forestStats[kNearSlots + 1]);
+            forestStats[kNearSlots + 1],
+            forestStats[kNearSlots + 3],
+            forestStats[kNearSlots + 4]);
       }
     }
 
