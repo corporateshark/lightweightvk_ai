@@ -6605,7 +6605,7 @@ VULKAN_APP_MAIN {
   lvk::IContext* ctx = app.ctx_.get();
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
-  // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>]
+  // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>] --airplane
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
@@ -6621,6 +6621,7 @@ VULKAN_APP_MAIN {
   float cloudCoverage = 0.45f;
   bool flybyAtStart = false; // the demo plays its fly-by from the start
   float flybyStartTime = 0.0f; // seconds into the fly-by (repeatable shots together with --screenshot-frame)
+  bool airplaneEnabled = false; // the airplane in the free camera too
   for (int i = 1; i < argc; i++) {
     if (!strcmp(argv[i], "--camera-preset") && i + 1 < argc)
       initialPreset = atoi(argv[++i]);
@@ -6648,6 +6649,8 @@ VULKAN_APP_MAIN {
       logTimings = true;
     else if (!strcmp(argv[i], "--flyby"))
       flybyAtStart = true;
+    else if (!strcmp(argv[i], "--airplane"))
+      airplaneEnabled = true;
     else if (!strcmp(argv[i], "--flyby-time") && i + 1 < argc) {
       flybyAtStart = true;
       flybyStartTime = (float)atof(argv[++i]);
@@ -8189,6 +8192,58 @@ VULKAN_APP_MAIN {
     bool cloudsEnabled, animateSeasons;
   } flyby;
   float fovDeg = 45.0f;
+  // the airplane in the free camera: an endless loop over the central valley, a figure eight with a wobble, flown at a
+  // steady speed; it follows the ground at a smoothed height (the hills under it and around, raised by a clearance)
+  constexpr float kFreePlaneSpeed = 45.0f; // m/s
+  constexpr int kLoopPoints = 512;
+  std::vector<vec3> freeLoop(kLoopPoints);
+  std::vector<float> freeLoopDist(kLoopPoints + 1, 0.0f); // the distance along the loop to every point
+  {
+    std::vector<float> ground(kLoopPoints), smooth(kLoopPoints);
+    for (int i = 0; i != kLoopPoints; i++) {
+      const float a = glm::two_pi<float>() * i / kLoopPoints;
+      // along the valley in front of the default camera (it looks towards -Z): the crossing ~700 m ahead, one end over it
+      const vec2 p(420.0f * sinf(2.0f * a) + 120.0f * cosf(3.0f * a), -700.0f + 800.0f * sinf(a) + 100.0f * sinf(3.0f * a + 0.7f));
+      freeLoop[i] = vec3(p.x, 0.0f, p.y);
+      ground[i] = groundHeight(p.x, p.y);
+    }
+    auto at = [](int i) { return (i % kLoopPoints + kLoopPoints) % kLoopPoints; };
+    for (int i = 0; i != kLoopPoints; i++) { // the highest ground ahead and behind (~100 m)
+      smooth[i] = ground[i];
+      for (int j = -8; j <= 8; j++)
+        smooth[i] = std::max(smooth[i], ground[at(i + j)]);
+    }
+    for (int pass = 0; pass != 3; pass++) { // then gentle climbs and descents
+      for (int i = 0; i != kLoopPoints; i++) {
+        float sum = 0.0f;
+        for (int j = -16; j <= 16; j++)
+          sum += smooth[at(i + j)];
+        ground[i] = sum / 33.0f;
+      }
+      std::swap(ground, smooth);
+    }
+    for (int i = 0; i != kLoopPoints; i++) {
+      const float a = glm::two_pi<float>() * i / kLoopPoints;
+      freeLoop[i].y = smooth[i] + 55.0f + 25.0f * sinf(2.0f * a + 1.0f);
+    }
+    for (int i = 0; i != kLoopPoints; i++)
+      freeLoopDist[i + 1] = freeLoopDist[i] + glm::distance(freeLoop[i], freeLoop[at(i + 1)]);
+  }
+  // a point on the loop at a distance along it (Catmull-Rom through the points)
+  auto freeLoopAt = [&](float d) {
+    const float length = freeLoopDist.back();
+    d = fmodf(fmodf(d, length) + length, length);
+    const int i = std::clamp(int(std::upper_bound(freeLoopDist.begin(), freeLoopDist.end(), d) - freeLoopDist.begin()) - 1, 0,
+                             kLoopPoints - 1);
+    const float t = (d - freeLoopDist[i]) / std::max(freeLoopDist[i + 1] - freeLoopDist[i], 1e-3f);
+    const vec3& p0 = freeLoop[(i + kLoopPoints - 1) % kLoopPoints];
+    const vec3& p1 = freeLoop[i];
+    const vec3& p2 = freeLoop[(i + 1) % kLoopPoints];
+    const vec3& p3 = freeLoop[(i + 2) % kLoopPoints];
+    return 0.5f * (2.0f * p1 + (p2 - p0) * t + (2.0f * p0 - 5.0f * p1 + 4.0f * p2 - p3) * t * t +
+                   (3.0f * p1 - p0 - 3.0f * p2 + p3) * t * t * t);
+  };
+  float freePlaneDistance = 0.0f;
   auto startFlyby = [&](float time) {
     flyby = {.active = true, .time = time, .letterbox = flyby.letterbox, .fov = fovDeg, .sunElevation = sunElevation,
              .sunAzimuth = sunAzimuth, .season = season, .clouds = cloudCoverage, .haze = haze, .wind = windStrength,
@@ -8536,6 +8591,14 @@ VULKAN_APP_MAIN {
       float time = 0.0f; // along its path
       vec3 pos, vel, acc;
     } plane;
+    // position, velocity and acceleration along a Bezier curve flown in T seconds
+    auto flyPlane = [&plane](const std::array<vec3, 4>& P, float T, float t) {
+      const float w = std::clamp(t / T, 0.0f, 1.0f), v = 1.0f - w;
+      plane = {.visible = true, .time = t,
+               .pos = v * v * v * P[0] + 3.0f * v * v * w * P[1] + 3.0f * v * w * w * P[2] + w * w * w * P[3],
+               .vel = 3.0f * (v * v * (P[1] - P[0]) + 2.0f * v * w * (P[2] - P[1]) + w * w * (P[3] - P[2])) / T,
+               .acc = 6.0f * (v * (P[2] - 2.0f * P[1] + P[0]) + w * (P[3] - 2.0f * P[2] + P[1])) / (T * T)};
+    };
     if (flyby.active && !flybyShots.empty()) {
       flyby.time = fmodf(flyby.time, flybyLength);
       int index = 0;
@@ -8568,18 +8631,19 @@ VULKAN_APP_MAIN {
       haze = shot.haze;
       windStrength = shot.wind;
       exposureCompensation = shot.ev;
-      if (shot.planeDuration > 0.0f) {
-        // position, velocity and acceleration along the Bezier curve
-        const float T = shot.planeDuration, w = std::clamp(t / T, 0.0f, 1.0f), v = 1.0f - w;
-        const std::array<vec3, 4>& P = shot.planePath;
-        plane = {.visible = true, .time = t,
-                 .pos = v * v * v * P[0] + 3.0f * v * v * w * P[1] + 3.0f * v * w * w * P[2] + w * w * w * P[3],
-                 .vel = 3.0f * (v * v * (P[1] - P[0]) + 2.0f * v * w * (P[2] - P[1]) + w * w * (P[3] - P[2])) / T,
-                 .acc = 6.0f * (v * (P[2] - 2.0f * P[1] + P[0]) + w * (P[3] - 2.0f * P[2] + P[1])) / (T * T)};
-      }
+      if (shot.planeDuration > 0.0f)
+        flyPlane(shot.planePath, shot.planeDuration, t);
       const float kFade = 0.9f;
       fade = std::min(glm::smoothstep(0.0f, kFade, t), glm::smoothstep(0.0f, kFade, shot.duration - t));
       flyby.time += deltaSeconds;
+    }
+    if (!flyby.active && airplaneEnabled) {
+      // velocity and acceleration from the neighbouring points (half a second ahead and behind)
+      const float d = freePlaneDistance, h = 0.5f * kFreePlaneSpeed;
+      const vec3 prev = freeLoopAt(d - h), pos = freeLoopAt(d), next = freeLoopAt(d + h);
+      plane = {.visible = true, .time = d / kFreePlaneSpeed, .pos = pos, .vel = (next - prev) / 1.0f,
+               .acc = (next - 2.0f * pos + prev) / 0.25f};
+      freePlaneDistance = fmodf(freePlaneDistance + deltaSeconds * kFreePlaneSpeed, freeLoopDist.back());
     }
     flyby.letterbox = std::clamp(flyby.letterbox + (flyby.active ? deltaSeconds : -deltaSeconds) / 0.8f, 0.0f, 1.0f);
 
@@ -9507,6 +9571,8 @@ VULKAN_APP_MAIN {
           ImGui::SameLine();
           ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
           ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
+          ImGui::SameLine();
+          ImGui::Checkbox("Airplane", &airplaneEnabled);
           for (size_t i = 0; i != presets.size(); i++) {
             if (i)
               ImGui::SameLine();
