@@ -2637,6 +2637,7 @@ layout(push_constant) uniform constants {
   uint height;
   uint texTransmittance;
   uint sampAtmosphere;
+  uint texDepth; // the depth prepass (full resolution, reversed-Z): the clouds end at the scene; ~0u = none
 } pc;
 
 %ATMOSPHERE_FUNC%
@@ -2782,6 +2783,23 @@ void main() {
     t1 = hitBase.x > 0.0 ? min(hitTop.y, hitBase.x) : hitTop.y;
   }
   t1 = min(t1, kMaxDist);
+#ifndef CLOUD_PANORAMA
+  // nothing behind the scene: the march ends at the farthest depth of the pixels this one covers (and their neighbors:
+  // the clouds are upsampled bilinearly); trees and terrain covering a pixel skip the march (under the canopy, the
+  // terrain below the cloud layer)
+  if (pc.texDepth != ~0u) {
+    ivec2 size = textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texDepth], kSamplers[pc.sampAtmosphere])), 0);
+    float farthest = 1.0;
+    for (int y = -1; y <= 2; y++)
+      for (int x = -1; x <= 2; x++)
+        farthest = min(farthest, texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texDepth], kSamplers[pc.sampAtmosphere])),
+                                            clamp(xy * 2 + ivec2(x, y), ivec2(0), size - 1), 0).r);
+    if (farthest > 0.0) {
+      vec4 w = pc.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, farthest, 1.0);
+      t1 = min(t1, length(w.xyz / w.w) * 1.05 + 20.0);
+    }
+  }
+#endif
 
   vec3 L = vec3(0.0);
   float T = 1.0;
@@ -9716,6 +9734,7 @@ VULKAN_APP_MAIN {
       vec4 cameraPos, sunDir;
       uint64_t clouds, skyLight;
       uint32_t texOut, texOutDepth, width, height, texTransmittance, sampAtmosphere;
+      uint32_t texDepth = ~0u;
     };
     if (cloudsEnabled) {
       const struct {
@@ -9825,60 +9844,6 @@ VULKAN_APP_MAIN {
     }
     markPass("Atmosphere LUTs");
 
-    // Clouds: new samples, then accumulated with the history
-    if (cloudsEnabled) {
-      const uint32_t cw = (width + 1) / 2, ch = (height + 1) / 2;
-      const CloudMarchPC cloudPC = {
-          .invViewProj = perFrame.invViewProj,
-          .cameraPos = vec4(cameraPos, float(cloudFrame++ % 1024)),
-          .sunDir = vec4(lightDir, 0.0f),
-          .clouds = ctx->gpuAddress(bufClouds),
-          .skyLight = ctx->gpuAddress(bufSkyLight),
-          .texOut = cloudNew.index(),
-          .texOutDepth = cloudNewDepth.index(),
-          .width = cw,
-          .height = ch,
-          .texTransmittance = texTransmittance.index(),
-          .sampAtmosphere = atmosphereSampler.index(),
-      };
-      lvk::TextureHandle cloudSampled[] = {texCloudShape, texCloudDetail, texTransmittance};
-      lvk::BufferHandle cloudMarchBuffers[] = {bufClouds, bufSkyLight};
-      buffer.cmdBindComputePipeline(pipelineClouds);
-      buffer.cmdPushConstants(cloudPC);
-      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
-                         {.sampledImages = cloudSampled, .storageImages = {cloudNew, cloudNewDepth}, .buffers = cloudMarchBuffers});
-      const struct {
-        mat4 prevViewProj, invViewProj;
-        vec4 cameraDelta;
-        uint32_t texNew, texNewDepth, texHistory, texHistoryDepth, texOut, texOutDepth, width, height, samp;
-      } temporalPC = {
-          .prevViewProj = prevViewProjRel,
-          .invViewProj = perFrame.invViewProj,
-          .cameraDelta = vec4(cameraPos - prevCameraPos, cloudHistoryValid ? 0.9f : 0.0f),
-          .texNew = cloudNew.index(),
-          .texNewDepth = cloudNewDepth.index(),
-          .texHistory = cloudHistory[cloudParity].index(),
-          .texHistoryDepth = cloudHistoryDepth[cloudParity].index(),
-          .texOut = cloudHistory[cloudCur].index(),
-          .texOutDepth = cloudHistoryDepth[cloudCur].index(),
-          .width = cw,
-          .height = ch,
-          .samp = atmosphereSampler.index(),
-      };
-      lvk::TextureHandle temporalSampled[] = {cloudNew, cloudNewDepth, cloudHistory[cloudParity], cloudHistoryDepth[cloudParity]};
-      buffer.cmdBindComputePipeline(pipelineCloudTemporal);
-      buffer.cmdPushConstants(temporalPC);
-      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
-                         {.sampledImages = temporalSampled, .storageImages = {cloudHistory[cloudCur], cloudHistoryDepth[cloudCur]}});
-      cloudParity = cloudCur;
-      cloudHistoryValid = true;
-    } else {
-      cloudHistoryValid = false;
-    }
-    prevViewProjRel = viewProjRel;
-    prevCameraPos = cameraPos;
-    prevCameraForward = cameraForward;
-    markPass("Clouds");
 
     // 4. Shadow pass: render depth from light perspective
     {
@@ -9975,6 +9940,62 @@ VULKAN_APP_MAIN {
       buffer.cmdTransitionToShaderReadOnly({ ssaoDepthPrepass }, {});
     }
     markPass("Depth prepass");
+
+    // Clouds: new samples, then accumulated with the history; after the depth prepass, so that the march ends at the scene
+    if (cloudsEnabled) {
+      const uint32_t cw = (width + 1) / 2, ch = (height + 1) / 2;
+      const CloudMarchPC cloudPC = {
+          .invViewProj = perFrame.invViewProj,
+          .cameraPos = vec4(cameraPos, float(cloudFrame++ % 1024)),
+          .sunDir = vec4(lightDir, 0.0f),
+          .clouds = ctx->gpuAddress(bufClouds),
+          .skyLight = ctx->gpuAddress(bufSkyLight),
+          .texOut = cloudNew.index(),
+          .texOutDepth = cloudNewDepth.index(),
+          .width = cw,
+          .height = ch,
+          .texTransmittance = texTransmittance.index(),
+          .sampAtmosphere = atmosphereSampler.index(),
+          .texDepth = ssaoDepthPrepass.index(),
+      };
+      lvk::TextureHandle cloudSampled[] = {texCloudShape, texCloudDetail, texTransmittance, ssaoDepthPrepass};
+      lvk::BufferHandle cloudMarchBuffers[] = {bufClouds, bufSkyLight};
+      buffer.cmdBindComputePipeline(pipelineClouds);
+      buffer.cmdPushConstants(cloudPC);
+      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
+                         {.sampledImages = cloudSampled, .storageImages = {cloudNew, cloudNewDepth}, .buffers = cloudMarchBuffers});
+      const struct {
+        mat4 prevViewProj, invViewProj;
+        vec4 cameraDelta;
+        uint32_t texNew, texNewDepth, texHistory, texHistoryDepth, texOut, texOutDepth, width, height, samp;
+      } temporalPC = {
+          .prevViewProj = prevViewProjRel,
+          .invViewProj = perFrame.invViewProj,
+          .cameraDelta = vec4(cameraPos - prevCameraPos, cloudHistoryValid ? 0.9f : 0.0f),
+          .texNew = cloudNew.index(),
+          .texNewDepth = cloudNewDepth.index(),
+          .texHistory = cloudHistory[cloudParity].index(),
+          .texHistoryDepth = cloudHistoryDepth[cloudParity].index(),
+          .texOut = cloudHistory[cloudCur].index(),
+          .texOutDepth = cloudHistoryDepth[cloudCur].index(),
+          .width = cw,
+          .height = ch,
+          .samp = atmosphereSampler.index(),
+      };
+      lvk::TextureHandle temporalSampled[] = {cloudNew, cloudNewDepth, cloudHistory[cloudParity], cloudHistoryDepth[cloudParity]};
+      buffer.cmdBindComputePipeline(pipelineCloudTemporal);
+      buffer.cmdPushConstants(temporalPC);
+      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
+                         {.sampledImages = temporalSampled, .storageImages = {cloudHistory[cloudCur], cloudHistoryDepth[cloudCur]}});
+      cloudParity = cloudCur;
+      cloudHistoryValid = true;
+    } else {
+      cloudHistoryValid = false;
+    }
+    prevViewProjRel = viewProjRel;
+    prevCameraPos = cameraPos;
+    prevCameraForward = cameraForward;
+    markPass("Clouds");
 
     if (ssaoEnabled) {
       // 6. SSAO compute
