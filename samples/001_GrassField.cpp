@@ -3939,7 +3939,8 @@ void main() {
     return;
   }
 
-  const uvec2 kCorner[6] = uvec2[6](uvec2(0, 0), uvec2(0, 1), uvec2(1, 0), uvec2(1, 0), uvec2(0, 1), uvec2(1, 1));
+  // counter-clockwise seen from outside (around the stem, then along it): the back faces culled are the far side
+  const uvec2 kCorner[6] = uvec2[6](uvec2(0, 0), uvec2(1, 0), uvec2(0, 1), uvec2(1, 0), uvec2(1, 1), uvec2(0, 1));
   uint quad = uint(gl_VertexIndex) / 6u;
   uint corner = uint(gl_VertexIndex) % 6u;
   uint side = quad % pc.sides + kCorner[corner].x;
