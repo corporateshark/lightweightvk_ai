@@ -3201,6 +3201,7 @@ layout(push_constant) uniform constants {
   vec2 lodDist;          // 3 -> 2 -> 1 blade segments
   float maxWidening;     // thinned out blades get wider to keep the coverage, up to this factor
   float pixelAngle;      // main camera: angle covered by a pixel (radians)
+  uvec2 camera;          // PerFrame of the main camera in the shadow pass (the shadows that fall into its view), or 0
 } pc;
 )";
 
@@ -3281,13 +3282,12 @@ taskPayloadSharedEXT GrassPayload payload;
 shared uint sNumTiles;
 shared uint sGroups[kTilesPerTask];
 
-// conservative frustum test of a camera-relative box against the current pass (camera or light)
-bool boxVisible(vec3 bmin, vec3 bmax) {
-  mat4 vp = pc.perFrame.proj * pc.perFrame.view;
+// conservative frustum test of a camera-relative box, swept by sweep, against a camera or light frustum
+bool boxVisible(mat4 vp, vec3 bmin, vec3 bmax, vec3 sweep) {
   uint outside = 63u;
-  for (int i = 0; i != 8; i++) {
+  for (int i = 0; i != 16; i++) {
     vec3 c = vec3((i & 1) != 0 ? bmax.x : bmin.x, (i & 2) != 0 ? bmax.y : bmin.y, (i & 4) != 0 ? bmax.z : bmin.z);
-    vec4 p = vp * vec4(c, 1.0);
+    vec4 p = vp * vec4(c + ((i & 8) != 0 ? sweep : vec3(0.0)), 1.0);
     uint o = 0u;
     if (p.x < -p.w) o |= 1u;
     if (p.x > p.w) o |= 2u;
@@ -3326,7 +3326,16 @@ void main() {
     vec3 bmin = vec3(o.x, hmin - 0.3, o.y) - cam;
     vec3 bmax = vec3(o.x + T, hmax + 1.3, o.y + T) - cam;
     float dMin = length(max(max(bmin, -bmax), vec3(0.0)));
-    if (coverMax > 0.0 && dMin < pc.range && boxVisible(bmin, bmax)) {
+    bool visible = coverMax > 0.0 && dMin < pc.range && boxVisible(pc.perFrame.proj * pc.perFrame.view, bmin, bmax, vec3(0.0));
+    if (visible && pc.camera != uvec2(0u)) {
+      // a shadow pass: only the tiles whose shadows can fall into the main camera's view, the tile swept away from the
+      // sun down to below its lowest point (on a slope the ground falls away further)
+      PerFrame camera = PerFrame(pc.camera);
+      vec3 L = normalize(pc.perFrame.lightDir.xyz);
+      vec3 sweep = -L * min((bmax.y - bmin.y + 2.0) / max(L.y, 0.05), 40.0);
+      visible = boxVisible(camera.proj * camera.view, bmin, bmax, sweep);
+    }
+    if (visible) {
       float maxBlades = pc.density * T * T;
       // conservative: the nearest point of the tile and the steepest view
       float cosViewMax = min(max(abs(bmin.y), abs(bmax.y)) / max(dMin, 1e-3), 1.0);
@@ -5254,6 +5263,7 @@ struct GrassPushConstants {
   vec2 lodDist;
   float maxWidening;
   float pixelAngle;
+  uint64_t camera;
 };
 
 struct PerFrame {
@@ -9449,6 +9459,7 @@ VULKAN_APP_MAIN {
           .lodDist = vec2(grassLodDist, 3.0f * grassLodDist),
           .maxWidening = grassMaxWidening,
           .pixelAngle = 2.0f / (projMatrix[1][1] * float(height)),
+          .camera = pass == 2 ? ctx->gpuAddress(bufPerFrame) : 0,
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
