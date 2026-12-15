@@ -4075,12 +4075,22 @@ layout(push_constant) uniform constants {
 %COVERAGE_FUNC%
 %CROWN_FUNC%
 
+// gradient noise at frequencies f (per bark cell) around and along a stem, seamless around it (period cells)
+float pnoiseBark(vec2 p, float period, vec2 f) {
+  float P = max(1.0, round(period * f.x));
+  return pnoise(vec2(p.x * P / period, p.y * f.y), P);
+}
+
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple
 float barkHeight(vec2 p, float period, uint species) {
   if (species == 2u) {
-    // birch: smooth papery bark with dark horizontal lenticels
-    float n = pnoise(vec2(p.x * 2.0, p.y * 9.0), period * 2.0);
-    return 1.0 - 0.85 * smoothstep(0.25, 0.42, n);
+    // birch: smooth white papery bark with dark lenticels, horizontal dashes a few centimeters long, and black patches
+    // where the papery layer cracked and peeled (rough, a decimeter or two across, ragged)
+    float dash = smoothstep(0.28, 0.42, pnoiseBark(p, period, vec2(1.2, 6.0)));
+    float n = pnoiseBark(p, period, vec2(0.4, 0.3)) + 0.5 * pnoiseBark(p + vec2(0.0, 13.7), period, vec2(1.1, 0.9)) +
+              0.25 * pnoiseBark(p + vec2(0.0, 5.3), period, vec2(3.0, 2.5));
+    float blot = smoothstep(0.26, 0.34, n);
+    return (1.0 - 0.85 * dash) * (1.0 - 0.95 * blot);
   }
   // clamped Worley (bark plates) + multiple frequencies of Perlin noise; a maple's bark is a mesh of long, narrow,
   // shallow ridges, its fissures soft and as rough as its ridges (no crisp outlines)
@@ -4130,7 +4140,7 @@ void main() {
   vec3 plate, crevice;
   if (species == 0u)      { plate = vec3(0.42, 0.36, 0.29); crevice = vec3(0.13, 0.10, 0.08); }
   else if (species == 1u) { plate = vec3(0.37, 0.34, 0.30); crevice = vec3(0.17, 0.15, 0.12); } // grey-brown
-  else if (species == 2u) { plate = vec3(0.84, 0.82, 0.77); crevice = vec3(0.12, 0.11, 0.10); }
+  else if (species == 2u) { plate = vec3(0.79, 0.77, 0.72); crevice = vec3(0.10, 0.09, 0.09); } // ~0.55 linear
   else if (species == 3u) { plate = vec3(0.38, 0.24, 0.16); crevice = vec3(0.14, 0.08, 0.06); }
   else                    { plate = vec3(0.40, 0.33, 0.27); crevice = vec3(0.17, 0.13, 0.10); }
   vec3 albedo = mix(crevice, plate, h);
