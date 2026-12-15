@@ -8403,7 +8403,7 @@ VULKAN_APP_MAIN {
     // sunset: on the summit, pushing in towards the valley, the sun on the far mountains
     {
       const vec2 toValley = -toPeak;
-      const vec2 a = peak + toPeak * 25.0f, b = peak + toValley * 30.0f;
+      const vec2 a = peak + toPeak * 25.0f, b = peak + toValley * 65.0f;
       // an old bush plane comes up out of the hazy valley in a lazy turn, climbs over the summit and roars past
       const vec3 end = above(b, 4.0f), f(toValley.x, 0.0f, toValley.y), r(-toValley.y, 0.0f, toValley.x), up(0.0f, 1.0f, 0.0f);
       shot({.name = "Sunset", .duration = 12.0f, .fov = {44.0f, 40.0f}, .sunElevation = 2.0f,
