@@ -3921,7 +3921,7 @@ layout(push_constant) uniform constants {
   Segments segs;
   SegmentAnims anims;
   Trees trees;
-  uint sides;
+  uint sides;     // 1: a shadow caster, drawn as a strip across the sunlight (see main())
   uint rings;
   TreeInstances inst;
   TreeDraws draws; // indexed by gl_DrawID
@@ -3994,6 +3994,23 @@ void main() {
 
   SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + segIndex];
   vec3 pos = instTransform(inst, animatePoint(a, s.p0, u, restPos));
+  if (pc.sides == 1u) {
+    // a shadow caster: seen from the sun, a tube is a strip as wide as it is; one quad per ring instead of a tube of
+    // them. Through its axis, so its lit side is in front of its own depth. Along the sunlight it would be a disk: it
+    // keeps a strip as wide as the tube
+    vec3 Tw = instRotate(inst, animateVector(a, u, T));
+    vec3 across = cross(Tw, normalize(pc.perFrame.lightDir.xyz));
+    across = dot(across, across) > 1e-6 ? normalize(across) : instRotate(inst, animateVector(a, u, N));
+    across *= side == 0u ? -1.0 : 1.0;
+    float rs = mix(s.r0, s.r1, u);
+    if (s.level < 0.5) {
+      // the trunk's lobes where the strip ends (the sway left out)
+      vec3 ar = instInverseRotate(inst, across);
+      float lobeFade = 1.0 - smoothstep(0.0, 0.3 * tree.extra.x, arc);
+      rs *= 1.0 + tree.params.w * sin(tree.params.z * atan(dot(ar, B), dot(ar, N))) * lobeFade;
+    }
+    pos = instTransform(inst, animatePoint(a, s.p0, u, P)) + across * rs * scale;
+  }
 
   v_Normal = instRotate(inst, animateVector(a, u, radial));
   v_Tangent = instRotate(inst, animateVector(a, u, T));
@@ -4881,6 +4898,7 @@ layout(push_constant) uniform constants {
   float fadeBand;     // cross-fade between the geometry and the impostors before nearRange
   float farRange;     // the impostors end here, fading out over the last quarter
   float shadowSwitch; // shadow casters: geometry closer than this, impostors further away
+  float shadowFloor;  // the lowest ground in the shadow box (camera-relative): the shadows end there
 } pc;
 
 %CONSTS%
@@ -4905,6 +4923,24 @@ bool sphereVisible(mat4 m, vec3 c, float r) {
   for (int i = 0; i != 5; i++)
     if (dot(planes[i].xyz, c) + planes[i].w < -r * length(planes[i].xyz))
       return false;
+  return true;
+}
+
+// a shadow caster whose shadow cannot fall into the view: the sphere swept away from the sun down to the shadow floor
+// against the side and near planes (each plane on its own: conservative)
+bool shadowVisible(mat4 m, vec3 c, float r) {
+  vec3 L = normalize(pc.perFrame.lightDir.xyz);
+  vec3 dir = -L * min(max(c.y + r - pc.shadowFloor, 0.0) / max(L.y, 0.02), 2000.0);
+  vec4 r0 = vec4(m[0][0], m[1][0], m[2][0], m[3][0]);
+  vec4 r1 = vec4(m[0][1], m[1][1], m[2][1], m[3][1]);
+  vec4 r2 = vec4(m[0][2], m[1][2], m[2][2], m[3][2]);
+  vec4 r3 = vec4(m[0][3], m[1][3], m[2][3], m[3][3]);
+  vec4 planes[5] = vec4[5](r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2);
+  for (int i = 0; i != 5; i++) {
+    float d = dot(planes[i].xyz, c) + planes[i].w;
+    if (max(d, d + dot(planes[i].xyz, dir)) < -r * length(planes[i].xyz))
+      return false;
+  }
   return true;
 }
 
@@ -5068,8 +5104,10 @@ void main() {
   // shadow casters inside the shadow box: the geometry up close, the impostors further away
   vec4 sh = pc.perFrame.light * vec4(center, 1.0);
   float rs = R * length(vec3(pc.perFrame.light[0][0], pc.perFrame.light[1][0], pc.perFrame.light[2][0]));
-  // (cross-fading in a band: the geometry drops leaves and segments, the impostor grows from its densest parts)
-  if (sh.x > -rs && sh.x < 1.0 + rs && sh.y > -rs && sh.y < 1.0 + rs) {
+  // (cross-fading in a band: the geometry drops leaves and segments, the impostor grows from its densest parts); only
+  // those whose shadows can fall into the view
+  if (sh.x > -rs && sh.x < 1.0 + rs && sh.y > -rs && sh.y < 1.0 + rs &&
+      shadowVisible(pc.perFrame.proj * pc.perFrame.view, center, R)) {
     float geometry = 1.0 - smoothstep(pc.shadowSwitch - 0.5 * pc.fadeBand, pc.shadowSwitch + 0.5 * pc.fadeBand, d);
     if (geometry > 0.0) {
       inst.fade = -geometry;
@@ -5131,6 +5169,8 @@ layout(push_constant) uniform constants {
   IndirectDraws cmds;
   uvec4 vertsPerLevel;    // stem levels
   uvec4 vertsPerLevelFar; // stem levels in the far distance buckets
+  uvec4 vertsPerLevelStrip;    // the shadow casters' stems (strips, see codeStemVS)
+  uvec4 vertsPerLevelStripFar;
   uint vertsPerLeaf;
 } pc;
 
@@ -5146,8 +5186,9 @@ void main() {
     uint list = i / (kNumForestProtos * kLodBuckets * kTreeDrawLevels);
     uint slot = (list * kNumForestProtos + proto) * kLodBuckets + bucket;
     uint n = min(pc.counters.count[slot], kMaxNearTrees);
-    uint verts = level < kMaxStemLevels ? (bucket < kFarBucket ? pc.vertsPerLevel[level] : pc.vertsPerLevelFar[level])
-                                        : pc.vertsPerLeaf;
+    uvec4 stemVerts = list == 0u ? (bucket < kFarBucket ? pc.vertsPerLevel : pc.vertsPerLevelFar)
+                                 : (bucket < kFarBucket ? pc.vertsPerLevelStrip : pc.vertsPerLevelStripFar);
+    uint verts = level < kMaxStemLevels ? stemVerts[level] : pc.vertsPerLeaf;
     pc.cmds.cmds[i] = uvec4(verts, n * pc.draws.draws[i].count, 0u, 0u);
   } else if (i == kForestDraws) {
     pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots], kMaxImpostors), 0u, kImpostorBase);
@@ -8723,13 +8764,15 @@ VULKAN_APP_MAIN {
     uint64_t perFrame, segs, anims, trees, leaves, shapes, inst, draws;
     uint32_t animStride;
   };
-  auto pushStem = [&](lvk::ICommandBuffer& buffer, uint64_t perFrame, uint32_t level, uint32_t draw, bool far = false) {
+  // strip: a shadow caster, one quad per ring (see codeStemVS)
+  auto pushStem = [&](lvk::ICommandBuffer& buffer, uint64_t perFrame, uint32_t level, uint32_t draw, bool far = false,
+                      bool strip = false) {
     const StemPushConstants pc = {
         .perFrame = perFrame,
         .segs = ctx->gpuAddress(bufTreeSegments),
         .anims = ctx->gpuAddress(bufSegmentAnims),
         .trees = ctx->gpuAddress(bufTreeInfos),
-        .sides = far ? kStemTessellationFar[level][0] : kStemTessellation[level][0],
+        .sides = strip ? 1u : far ? kStemTessellationFar[level][0] : kStemTessellation[level][0],
         .rings = far ? kStemTessellationFar[level][1] : kStemTessellation[level][1],
         .inst = ctx->gpuAddress(bufTreeInstances),
         .draws = ctx->gpuAddress(bufTreeDraws) + draw * sizeof(TreeDraw),
@@ -8751,9 +8794,9 @@ VULKAN_APP_MAIN {
     };
     buffer.cmdPushConstants(pc);
   };
-  auto stemVerts = [](uint32_t level, bool far = false) {
-    return far ? kStemTessellationFar[level][0] * kStemTessellationFar[level][1] * 6
-               : kStemTessellation[level][0] * kStemTessellation[level][1] * 6;
+  auto stemVerts = [](uint32_t level, bool far = false, bool strip = false) {
+    return (strip ? 1 : far ? kStemTessellationFar[level][0] : kStemTessellation[level][0]) *
+           (far ? kStemTessellationFar[level][1] : kStemTessellation[level][1]) * 6;
   };
 
   // Draws the field trees and a list of geometry forest trees (0 = camera, 1 = shadow casters): per stem level and for the
@@ -8767,19 +8810,20 @@ VULKAN_APP_MAIN {
     const uint64_t perFrame = ctx->gpuAddress(perFrameBuffer);
     const bool drawForest = forest && forestEnabled;
     const uint32_t kDrawsPerLevel = kNumForestProtos * kLodBuckets;
+    const bool strip = list == 1; // the shadow casters: the stems as strips across the sunlight
     buffer.cmdBindRenderPipeline(stemPipeline);
     for (uint32_t l = 0; l != kMaxStemLevels; l++) {
       if (fieldSegCount[l]) {
-        pushStem(buffer, perFrame, l, kFieldDraws + l);
-        buffer.cmdDraw(stemVerts(l), fieldSegCount[l]);
+        pushStem(buffer, perFrame, l, kFieldDraws + l, false, strip);
+        buffer.cmdDraw(stemVerts(l, false, strip), fieldSegCount[l]);
       }
       if (drawForest) {
         // the far distance buckets with a coarser tessellation
         const uint32_t draw = (list * kTreeDrawLevels + l) * kDrawsPerLevel;
         const uint32_t drawFar = draw + kFarBucket * kNumForestProtos;
-        pushStem(buffer, perFrame, l, draw);
+        pushStem(buffer, perFrame, l, draw, false, strip);
         buffer.cmdDrawIndirect(bufTreeIndirect, draw * sizeof(uint32_t) * 4, drawFar - draw, sizeof(uint32_t) * 4);
-        pushStem(buffer, perFrame, l, drawFar, true);
+        pushStem(buffer, perFrame, l, drawFar, true, strip);
         buffer.cmdDrawIndirect(
             bufTreeIndirect, drawFar * sizeof(uint32_t) * 4, (kLodBuckets - kFarBucket) * kNumForestProtos, sizeof(uint32_t) * 4);
       }
@@ -9221,6 +9265,15 @@ VULKAN_APP_MAIN {
       return m;
     };
     const mat4 lightViewRel = shadowBoxView(shadowBoxCenter(shadowDistance, kShadowMapSize));
+    // the lowest ground around the near shadow box (the shadows of the forest end there; see shadowVisible()): a grid
+    // over twice its size, with a margin for the dips between the samples
+    float shadowFloor = cameraPos.y;
+    for (int i = -4; i <= 4; i++)
+      for (int j = -4; j <= 4; j++) {
+        const vec2 xz = vec2(cameraPos.x, cameraPos.z) + vec2(float(i), float(j)) * (0.5f * shadowDistance);
+        shadowFloor = std::min(shadowFloor, groundHeight(xz.x, xz.y));
+      }
+    shadowFloor -= 10.0f;
     const mat4 lightProj = shadowProj(shadowDistance);
     // the far cascade: the same orientation and depth range, so it is the near one scaled and offset
     const float farHalf = std::max(shadowDistanceFar, shadowDistance);
@@ -9519,7 +9572,7 @@ VULKAN_APP_MAIN {
         uint32_t gridSize;
         float density;
         float leafLodDist;
-        float nearRange, fadeBand, farRange, shadowSwitch;
+        float nearRange, fadeBand, farRange, shadowSwitch, shadowFloor;
       } forestPC = {
           .perFrame = ctx->gpuAddress(bufPerFrame),
           .inst = ctx->gpuAddress(bufTreeInstances),
@@ -9534,6 +9587,7 @@ VULKAN_APP_MAIN {
           .fadeBand = forestFadeBand,
           .farRange = forestFarRange,
           .shadowSwitch = std::min(forestNearRange, shadowDistance) - 0.5f * forestFadeBand,
+          .shadowFloor = shadowFloor - cameraPos.y,
       };
       buffer.cmdBindComputePipeline(pipelineForest);
       buffer.cmdPushConstants(forestPC);
@@ -9549,6 +9603,8 @@ VULKAN_APP_MAIN {
         uint32_t pad[2];
         glm::uvec4 vertsPerLevel;
         glm::uvec4 vertsPerLevelFar;
+        glm::uvec4 vertsPerLevelStrip;
+        glm::uvec4 vertsPerLevelStripFar;
         uint32_t vertsPerLeaf;
       } indirectPC = {
           .counters = ctx->gpuAddress(bufForestCounters),
@@ -9556,6 +9612,10 @@ VULKAN_APP_MAIN {
           .cmds = ctx->gpuAddress(bufTreeIndirect),
           .vertsPerLevel = glm::uvec4(stemVerts(0), stemVerts(1), stemVerts(2), stemVerts(3)),
           .vertsPerLevelFar = glm::uvec4(stemVerts(0, true), stemVerts(1, true), stemVerts(2, true), stemVerts(3, true)),
+          .vertsPerLevelStrip =
+              glm::uvec4(stemVerts(0, false, true), stemVerts(1, false, true), stemVerts(2, false, true), stemVerts(3, false, true)),
+          .vertsPerLevelStripFar =
+              glm::uvec4(stemVerts(0, true, true), stemVerts(1, true, true), stemVerts(2, true, true), stemVerts(3, true, true)),
           .vertsPerLeaf = kLeafVerts,
       };
       buffer.cmdBindComputePipeline(pipelineForestIndirect);
