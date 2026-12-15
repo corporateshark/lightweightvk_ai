@@ -139,7 +139,12 @@ constexpr uint32_t kStemTessellationFar[kMaxStemLevels][2] = {{8, 2}, {5, 2}, {3
 constexpr uint32_t kNumForestProtos = 15; // 3 spruces, 2 birches, 2 maples, 2 oaks; 6 open-grown giants
 constexpr uint32_t kNumGiants = 6;
 constexpr uint32_t kAnimVariants = 4; // wind animations of every tree with different phases: neighbours do not sway in sync
-constexpr uint32_t kLodBuckets = 4; // distance buckets of the geometry trees: fewer leaves and stem levels further away
+// distance buckets of the geometry trees: fewer leaves and stem levels further away. Bucket b starts where the leaf LOD
+// keeps 2^-b of the leaves (see codeLeafVS); from kFarBucket on, the stems are coarser and lose their twigs
+constexpr uint32_t kLodBuckets = 6;
+constexpr uint32_t kFarBucket = 3;
+constexpr float kLeafKeepMin = 0.03f; // the leaf LOD keeps at least this much (scaled up): the last bucket (1/32)
+constexpr float kLeafLodPower = 2.0f; // the leaf LOD keeps (leafLodDist / distance)^kLeafLodPower
 constexpr uint32_t kTreeLists = 2; // geometry trees seen by the camera, geometry trees casting shadows
 constexpr uint32_t kTreeDrawLevels = kMaxStemLevels + 1; // stem levels + leaves
 constexpr uint32_t kMaxNearTrees = 1024; // per list, prototype and bucket
@@ -4220,7 +4225,7 @@ void main() {
   // continuous LOD: thin out distant leaves and scale up the remaining ones
   float dist = length(instTransform(inst, leaf.pos) - pc.perFrame.cameraPos.xyz);
   float keep = clamp(pc.perFrame.leafLodDist / max(dist, 1e-3), 0.0, 1.0);
-  keep = max(keep * keep, 0.12);
+  keep = max(pow(keep, kLeafLodPower), kLeafKeepMin);
   if (pc.perFrame.leafLodDist < 0.0)
     keep = -pc.perFrame.leafLodDist; // impostor bake: the leaf LOD of the geometry trees where they cross-fade
   float lodRnd = fract(leaf.rnd * 7.31 + 0.13);
@@ -4827,7 +4832,7 @@ layout(push_constant) uniform constants {
   ivec2 cellOrigin;
   uint gridSize;
   float density;
-  vec4 bucketEdges;   // xyz = where the distance buckets of the geometry trees start
+  float leafLodDist;  // the distance buckets of the geometry trees (see kLodBuckets)
   float nearRange;    // the geometry trees end here
   float fadeBand;     // cross-fade between the geometry and the impostors before nearRange
   float farRange;     // the impostors end here, fading out over the last quarter
@@ -4861,7 +4866,8 @@ bool sphereVisible(mat4 m, vec3 c, float r) {
 
 // d: distance to the nearest point of the bounding sphere, where the leaf LOD keeps the most leaves
 void pushGeometry(uint list, uint proto, float d, TreeInstance inst) {
-  uint bucket = uint(d >= pc.bucketEdges.x) + uint(d >= pc.bucketEdges.y) + uint(d >= pc.bucketEdges.z);
+  // the leaf LOD keeps (leafLodDist / d)^kLeafLodPower: bucket b where it keeps 2^-b .. 2^-(b+1)
+  uint bucket = d > pc.leafLodDist ? min(uint(kLeafLodPower * log2(d / pc.leafLodDist)), kLodBuckets - 1u) : 0u;
   uint slot = (list * kNumForestProtos + proto) * kLodBuckets + bucket;
   uint i = atomicAdd(pc.counters.count[slot], 1u);
   if (i < kMaxNearTrees)
@@ -5027,7 +5033,7 @@ layout(push_constant) uniform constants {
   TreeDraws draws;
   IndirectDraws cmds;
   uvec4 vertsPerLevel;    // stem levels
-  uvec4 vertsPerLevelFar; // stem levels in the last distance bucket
+  uvec4 vertsPerLevelFar; // stem levels in the far distance buckets
   uint vertsPerLeaf;
 } pc;
 
@@ -5043,7 +5049,7 @@ void main() {
     uint list = i / (kNumForestProtos * kLodBuckets * kTreeDrawLevels);
     uint slot = (list * kNumForestProtos + proto) * kLodBuckets + bucket;
     uint n = min(pc.counters.count[slot], kMaxNearTrees);
-    uint verts = level < kMaxStemLevels ? (bucket + 1u < kLodBuckets ? pc.vertsPerLevel[level] : pc.vertsPerLevelFar[level])
+    uint verts = level < kMaxStemLevels ? (bucket < kFarBucket ? pc.vertsPerLevel[level] : pc.vertsPerLevelFar[level])
                                         : pc.vertsPerLeaf;
     pc.cmds.cmds[i] = uvec4(verts, n * pc.draws.draws[i].count, 0u, 0u);
   } else if (i == kForestDraws) {
@@ -5141,7 +5147,8 @@ static std::string makeForestConstants() {
   snprintf(buf,
            sizeof(buf),
            "const uint kNumForestProtos = %uu;\nconst uint kNumGiants = %uu;\n"
-           "const uint kAnimVariants = %uu;\nconst uint kLodBuckets = %uu;\n"
+           "const uint kAnimVariants = %uu;\nconst uint kLodBuckets = %uu;\nconst uint kFarBucket = %uu;\n"
+           "const float kLeafKeepMin = %.4f;\nconst float kLeafLodPower = %.4f;\n"
            "const uint kTreeLists = %uu;\nconst uint kTreeDrawLevels = %uu;\nconst uint kMaxStemLevels = %uu;\n"
            "const uint kMaxNearTrees = %uu;\nconst uint kNearSlots = %uu;\nconst uint kImpostorBase = %uu;\n"
            "const uint kMaxImpostors = %uu;\nconst uint kShadowImpostorBase = %uu;\nconst uint kMaxShadowImpostors = %uu;\n"
@@ -5152,6 +5159,9 @@ static std::string makeForestConstants() {
            kNumGiants,
            kAnimVariants,
            kLodBuckets,
+           kFarBucket,
+           kLeafKeepMin,
+           kLeafLodPower,
            kTreeLists,
            kTreeDrawLevels,
            kMaxStemLevels,
@@ -7182,7 +7192,7 @@ VULKAN_APP_MAIN {
         return lodOrder(a) < lodOrder(b);
       });
       for (uint32_t b = 0; b != kLodBuckets; b++) {
-        // bucket b starts where the leaf LOD keeps 2^-b of the leaves (see the bucket edges)
+        // bucket b starts where the leaf LOD keeps 2^-b of the leaves (see pushGeometry())
         const float maxKeep = 1.0f / float(1u << b);
         protoLeafBucket[p][b] = uint32_t(
             std::count_if(treeLeaves.begin() + leafStart, treeLeaves.end(), [&](const TreeLeaf& l) { return lodOrder(l) < maxKeep; }));
@@ -7299,8 +7309,10 @@ VULKAN_APP_MAIN {
       for (uint32_t list = 0; list != kTreeLists; list++) {
         for (uint32_t b = 0; b != kLodBuckets; b++) {
           const uint32_t slot = (list * kNumForestProtos + p) * kLodBuckets + b;
-          // the twigs are much thinner than a texel of the shadow map and than a pixel in the last distance bucket
-          const bool skip = level == kMaxStemLevels - 1 && (list == 1 || b == kLodBuckets - 1);
+          // the twigs are much thinner than a texel of the shadow map and than a pixel in the far distance buckets; the thin
+          // branches too, one bucket further (beyond ~90 m: under a pixel wide, culled one vertex at a time otherwise)
+          const bool skip = !leaves && ((level == kMaxStemLevels - 1 && (list == 1 || b >= kFarBucket)) ||
+                                        (level == kMaxStemLevels - 2 && b > kFarBucket));
           treeDraws[((list * kTreeDrawLevels + level) * kLodBuckets + b) * kNumForestProtos + p] = {
               .first = leaves ? protoLeafFirst[p] : protoSegFirst[p][level],
               .count = leaves ? protoLeafBucket[p][b] : (skip ? 0u : protoSegCount[p][level]),
@@ -7986,7 +7998,7 @@ VULKAN_APP_MAIN {
   // forest
   bool forestEnabled = !noForest;
   float forestDensity = 0.85f; // trees per cell of full canopy cover
-  float forestNearRange = 150.0f; // geometry trees end here
+  float forestNearRange = 400.0f; // geometry trees end here (where the grass does)
   float forestFadeBand = 24.0f; // cross-fade between the geometry and the impostors
   float forestFarRange = 4000.0f; // impostors end here
   float impostorSeason[kNumForestProtos]; // season of the last bake
@@ -8406,13 +8418,14 @@ VULKAN_APP_MAIN {
         buffer.cmdDraw(stemVerts(l), fieldSegCount[l]);
       }
       if (drawForest) {
-        // the last distance bucket with a coarser tessellation
+        // the far distance buckets with a coarser tessellation
         const uint32_t draw = (list * kTreeDrawLevels + l) * kDrawsPerLevel;
-        const uint32_t drawFar = draw + (kLodBuckets - 1) * kNumForestProtos;
+        const uint32_t drawFar = draw + kFarBucket * kNumForestProtos;
         pushStem(buffer, perFrame, l, draw);
         buffer.cmdDrawIndirect(bufTreeIndirect, draw * sizeof(uint32_t) * 4, drawFar - draw, sizeof(uint32_t) * 4);
         pushStem(buffer, perFrame, l, drawFar, true);
-        buffer.cmdDrawIndirect(bufTreeIndirect, drawFar * sizeof(uint32_t) * 4, kNumForestProtos, sizeof(uint32_t) * 4);
+        buffer.cmdDrawIndirect(
+            bufTreeIndirect, drawFar * sizeof(uint32_t) * 4, (kLodBuckets - kFarBucket) * kNumForestProtos, sizeof(uint32_t) * 4);
       }
     }
     buffer.cmdBindRenderPipeline(leafPipeline);
@@ -9042,7 +9055,7 @@ VULKAN_APP_MAIN {
       };
       // the impostors show the trees as the geometry draws them at the cross-fade
       const float crossFade = std::max(forestNearRange - 0.5f * forestFadeBand, 1.0f);
-      const float keep = std::max(std::min(leafLodDist / crossFade, 1.0f) * std::min(leafLodDist / crossFade, 1.0f), 0.12f);
+      const float keep = std::max(powf(std::min(leafLodDist / crossFade, 1.0f), kLeafLodPower), kLeafKeepMin);
       if (fabsf(keep - bakeLeafKeep) > 1e-3f) {
         bakeLeafKeep = keep;
         for (float& s : impostorSeason)
@@ -9082,7 +9095,7 @@ VULKAN_APP_MAIN {
         glm::ivec2 cellOrigin;
         uint32_t gridSize;
         float density;
-        vec4 bucketEdges;
+        float leafLodDist;
         float nearRange, fadeBand, farRange, shadowSwitch;
       } forestPC = {
           .perFrame = ctx->gpuAddress(bufPerFrame),
@@ -9092,7 +9105,7 @@ VULKAN_APP_MAIN {
           .cellOrigin = glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kForestCell)) - glm::ivec2(gridSize / 2),
           .gridSize = gridSize,
           .density = forestDensity,
-          .bucketEdges = vec4(L * 1.41421356f, 2.0f * L, 2.82842712f * L, 0.0f), // where the leaf LOD keeps 1/2, 1/4, 1/8
+          .leafLodDist = L,
           .nearRange = forestNearRange,
           .fadeBand = forestFadeBand,
           .farRange = forestFarRange,
@@ -9714,7 +9727,7 @@ VULKAN_APP_MAIN {
           ImGui::Text("Forest");
           ImGui::Checkbox("Forest", &forestEnabled);
           ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
-          ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 400.0f, "%.0f m");
+          ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 800.0f, "%.0f m");
           ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
           ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
           {
