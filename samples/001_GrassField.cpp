@@ -8461,9 +8461,6 @@ VULKAN_APP_MAIN {
     float time = 0.0f;
     int shot = -1;
     float letterbox = 0.0f; // 0..1: how far the bars are in
-    // the user's settings, restored when the fly-by ends
-    float fov, sunElevation, sunAzimuth, season, clouds, haze, wind, ev;
-    bool cloudsEnabled, animateSeasons;
   } flyby;
   float fovDeg = 45.0f;
   // the airplane in the free camera: an endless loop over the central valley, a figure eight with a wobble, flown at a
@@ -8519,24 +8516,11 @@ VULKAN_APP_MAIN {
   };
   float freePlaneDistance = 0.0f;
   auto startFlyby = [&](float time) {
-    flyby = {.active = true, .time = time, .letterbox = flyby.letterbox, .fov = fovDeg, .sunElevation = sunElevation,
-             .sunAzimuth = sunAzimuth, .season = season, .clouds = cloudCoverage, .haze = haze, .wind = windStrength,
-             .ev = exposureCompensation, .cloudsEnabled = cloudsEnabled, .animateSeasons = animateSeasons};
+    flyby = {.active = true, .time = time, .letterbox = flyby.letterbox};
   };
+  // the scene stays as the fly-by's last frame left it: the camera, the sun, the season, the weather, the exposure
   auto stopFlyby = [&]() {
-    if (!flyby.active)
-      return;
     flyby.active = false;
-    fovDeg = flyby.fov;
-    sunElevation = flyby.sunElevation;
-    sunAzimuth = flyby.sunAzimuth;
-    season = flyby.season;
-    cloudCoverage = flyby.clouds;
-    haze = flyby.haze;
-    windStrength = flyby.wind;
-    exposureCompensation = flyby.ev;
-    cloudsEnabled = flyby.cloudsEnabled;
-    animateSeasons = flyby.animateSeasons;
   };
   app.addKeyCallback([](GLFWwindow*, int key, int, int action, int) {
     if (key == GLFW_KEY_F && action == GLFW_PRESS && !ImGui::GetIO().WantCaptureKeyboard)
@@ -9861,9 +9845,9 @@ VULKAN_APP_MAIN {
         buffer.cmdDraw(3);
         markPass("Post");
         app.imgui_->beginFrame(framebuffer);
-        ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
-        ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
         if (!flyby.active) {
+          ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
+          ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
           ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
           ImGui::Text("Camera");
           if (ImGui::Button("Fly-by (F)"))
@@ -9990,30 +9974,31 @@ VULKAN_APP_MAIN {
           ImGui::Separator();
           ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
           ImGui::End();
-          if (profileGpu) {
-            // the stages of several passes open into them
-            TimeRow passRows[kNumGpuStages][kMaxGpuStagePasses] = {};
-            TimeRow gpuRows[1 + kNumGpuStages] = {{"Frame", &profiler.frameTime, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)}};
-            for (uint32_t s = 0; s != kNumGpuStages; s++) {
-              uint32_t numPasses = 0;
-              for (; numPasses != kMaxGpuStagePasses && kGpuStages[s].passes[numPasses]; numPasses++)
-                passRows[s][numPasses] = {kGpuStages[s].passes[numPasses], &profiler.passTime[s][numPasses], kGpuStages[s].color};
-              if (numPasses > 1)
-                gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color, passRows[s], numPasses};
-              else
-                gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color};
-            }
-            gpuTimeWindow.draw(gpuRows, 1 + kNumGpuStages);
-            const TimeRow cpuRows[] = {
-                {"Frame", &cpuTime.frame, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)},
-                {"Update", &cpuTime.update, ImVec4(1.0f, 0.5f, 0.2f, 1.0f)},
-                {"Commands", &cpuTime.commands, ImVec4(0.4f, 0.7f, 1.0f, 1.0f)},
-                {"Submit", &cpuTime.submit, ImVec4(0.75f, 0.6f, 1.0f, 1.0f)},
-                {"Waiting", &cpuTime.wait, ImVec4(0.6f, 0.6f, 0.6f, 1.0f)}, // the rest of the frame interval
-            };
-            cpuTimeWindow.draw(cpuRows, uint32_t(sizeof(cpuRows) / sizeof(cpuRows[0])));
-          }
           app.drawFPS();
+        }
+        // the timings in the fly-by too
+        if (profileGpu) {
+          // the stages of several passes open into them
+          TimeRow passRows[kNumGpuStages][kMaxGpuStagePasses] = {};
+          TimeRow gpuRows[1 + kNumGpuStages] = {{"Frame", &profiler.frameTime, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)}};
+          for (uint32_t s = 0; s != kNumGpuStages; s++) {
+            uint32_t numPasses = 0;
+            for (; numPasses != kMaxGpuStagePasses && kGpuStages[s].passes[numPasses]; numPasses++)
+              passRows[s][numPasses] = {kGpuStages[s].passes[numPasses], &profiler.passTime[s][numPasses], kGpuStages[s].color};
+            if (numPasses > 1)
+              gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color, passRows[s], numPasses};
+            else
+              gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color};
+          }
+          gpuTimeWindow.draw(gpuRows, 1 + kNumGpuStages);
+          const TimeRow cpuRows[] = {
+              {"Frame", &cpuTime.frame, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)},
+              {"Update", &cpuTime.update, ImVec4(1.0f, 0.5f, 0.2f, 1.0f)},
+              {"Commands", &cpuTime.commands, ImVec4(0.4f, 0.7f, 1.0f, 1.0f)},
+              {"Submit", &cpuTime.submit, ImVec4(0.75f, 0.6f, 1.0f, 1.0f)},
+              {"Waiting", &cpuTime.wait, ImVec4(0.6f, 0.6f, 0.6f, 1.0f)}, // the rest of the frame interval
+          };
+          cpuTimeWindow.draw(cpuRows, uint32_t(sizeof(cpuRows) / sizeof(cpuRows[0])));
         }
         app.imgui_->endFrame(buffer);
       }
