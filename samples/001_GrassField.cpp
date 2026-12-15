@@ -128,7 +128,7 @@ constexpr uint32_t kAerialLutW = 128, kAerialLutH = 72; // aerial perspective fr
 constexpr uint32_t kAerialLutSize = 48; // depth slices
 constexpr float kAerialMaxKm = 64.0f; // aerial perspective slices are spread quadratically up to this distance
 constexpr uint32_t kShadowMapSize = 4096;
-constexpr uint32_t kShadowMapFarSize = 2048; // the far cascade: the trees out to several hundred meters
+constexpr uint32_t kShadowMapFarSize = 4096; // the far cascade: the trees out to 1.5 km
 constexpr uint32_t kNumTrees = 52;
 constexpr uint32_t kMaxStemLevels = 4;
 constexpr uint32_t kLeafVerts = 4; // quad (triangle strip)
@@ -365,9 +365,9 @@ float shadowFarWeight(vec3 f) {
 
 // farBias (m): the far lookup starts this far towards the sun (a crown skips its own leaves: crownSunlight() has them);
 // dzduv: the receiver's depth gradient over the near map (shadowDepthGradient()), or zero
-float shadow(vec4 s, float farBias, vec2 dzduv) {
+// wNear: the weight of the near cascade (shadowMapWeightNear())
+float shadow(vec4 s, float farBias, vec2 dzduv, float wNear) {
   s = s / s.w;
-  float wNear = shadowCascadeWeight(s.xyz, 0.8);
   float near = wNear > 0.0 ? PCF3(pc.perFrame.texShadow, vec3(s.x, 1.0 - s.y, s.z + pc.perFrame.lightDir.w), dzduv) : 1.0;
   if (wNear >= 1.0)
     return near;
@@ -380,6 +380,10 @@ float shadow(vec4 s, float farBias, vec2 dzduv) {
     far = mix(1.0, PCF3(pc.perFrame.texShadowFar, vec3(f.x, 1.0 - f.y, f.z + bias)), wFar);
   }
   return mix(far, near, wNear);
+}
+
+float shadow(vec4 s, float farBias, vec2 dzduv) {
+  return shadow(s, farBias, dzduv, shadowCascadeWeight(s.xyz / s.w, 0.8));
 }
 
 float shadow(vec4 s, float farBias) {
@@ -2085,9 +2089,17 @@ float skyVisibility(vec3 p, float lai) {
 }
 
 // the sunlight through the crowns of the forest around, the same turbid medium (G = 0.5) along the sun's slanted path: the
-// share of sunflecks, on average. The shadow map draws these shadows up close (its weight w), this takes over beyond.
+// mean irradiance at that depth of the canopy (what its leaves scatter around)
+float canopySunlightMean(float laiAbove) {
+  return exp(-0.5 * laiAbove / max(normalize(pc.perFrame.lightDir.xyz).y, 0.05));
+}
+
+// ... and the share of sunflecks, on average: the shadow map draws these shadows up close (its weight w), this takes over
+// beyond. The leaves are clumped into crowns with gaps between them, the sun gets through far more often than through
+// leaves spread evenly (the clumping index; 0.3 matches the shadow maps of the forest, else their edge is a bright band)
 float canopySunlight(float laiAbove, float w) {
-  return mix(exp(-0.5 * laiAbove / max(normalize(pc.perFrame.lightDir.xyz).y, 0.05)), 1.0, w);
+  const float kClumping = 0.3;
+  return mix(exp(-0.5 * kClumping * laiAbove / max(normalize(pc.perFrame.lightDir.xyz).y, 0.05)), 1.0, w);
 }
 
 // the leaf area index of the forest above p (the maps looked up once, for both the sky and the sun)
@@ -4187,7 +4199,7 @@ void main() {
 
   float crownRel = (v_WorldPos.y - pc.perFrame.cameraPos.y - v_Sphere.y + v_Sphere.w) / (2.0 * v_Sphere.w);
   float laiAbove = v_Crown.w != 0u ? crownLaiAbove(v_WorldPos, 4.0, crownRel) : canopyLaiAbove(v_WorldPos, 2.0);
-  vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlight(laiAbove, 0.0);
+  vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlightMean(laiAbove);
   float crownAO = v_AO * mix(0.6, 1.0, h);
   // as the leaves: the shadow map up close, the crown's deep opacity map and the canopy around beyond it
   float wNear = shadowMapWeightNear(v_ShadowCoords);
@@ -4375,6 +4387,7 @@ void main() {
   v_AO = leaf.ao;
   v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
   crownOut(d.instFirst + uint(gl_InstanceIndex) / d.count, inst, v_Crown, v_Sphere, v_Frame);
+  v_Frame.w = fract(leaf.rnd * 53.71 + 0.29); // the leaf's own random number (see the leaf FS)
   gl_Position = pc.perFrame.proj * view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
 )";
@@ -4535,19 +4548,35 @@ void main() {
   vec3 aT = a * kLeafTransmission;
   float crownRel = (v_WorldPos.y - pc.perFrame.cameraPos.y - v_Sphere.y + v_Sphere.w) / (2.0 * v_Sphere.w);
   float laiAbove = v_Crown.w != 0u ? crownLaiAbove(v_WorldPos, 4.0, crownRel) : canopyLaiAbove(v_WorldPos, 2.0);
-  vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlight(laiAbove, 0.0); // reaching this crown
+  vec3 sunOpen = sunIrradiance(v_WorldPos) * canopySunlightMean(laiAbove); // reaching this crown
   // the crown's own leaves and the trees around: the shadow map up close; beyond it, the crown's deep opacity map (the
   // field trees: the statistics of their sky visibility) and the forest canopy around
   // (the far cascade has the other trees: it is read from beyond this crown, along the path through it; the field trees
   // have no atlas: the far cascade has their own leaves too)
   float wNear = shadowMapWeightNear(v_ShadowCoords);
   float w = shadowMapWeight(v_ShadowCoords);
-  float crown = 1.0, crownPath = 0.0;
-  if (wNear < 1.0)
-    crown = v_Crown.w != 0u
-                ? mix(crownSunlight(v_Crown, v_Sphere, v_Frame.xyz, v_WorldPos - pc.perFrame.cameraPos.xyz, crownPath), 1.0, wNear)
-                            : mix(crownSunStatistics(v_AO), 1.0, w);
-  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords, crownPath + 0.5) * crown * canopySunlight(laiAbove, w);
+  float sunlit = 1.0;
+  if (v_Crown.w != 0u) {
+    // a long cross-fade, from halfway to the border of the map: what differences remain spread out
+    wNear = shadowCascadeWeight(v_ShadowCoords.xyz / v_ShadowCoords.w, 0.5);
+    float near = wNear > 0.0 ? shadow(v_ShadowCoords, 0.0, vec2(0.0), 1.0) : 1.0;
+    float far = 1.0;
+    if (wNear < 1.0) {
+      float path;
+      float crown = crownSunlight(v_Crown, v_Sphere, v_Frame.xyz, v_WorldPos - pc.perFrame.cameraPos.xyz, path);
+      // the share of sunlight is a mean: in the shadow map, a leaf is in a sunfleck or in the shade of the others. Each
+      // leaf gets either, with that probability (its random number), so the crowns beyond the shadow map have the same
+      // sunlit leaves and dark depths as those in it, not an even dimming (a brighter box would follow the camera)
+      crown = clamp((crown - v_Frame.w) / 0.4 + 0.5, 0.0, 1.0);
+      far = crown * shadow(v_ShadowCoords, path + 0.5, vec2(0.0), 0.0);
+    }
+    // the two whole cross-fade (blended factor by factor, their product is brighter in between: a band)
+    sunlit = mix(far, near, wNear);
+  } else {
+    float crown = wNear < 1.0 ? mix(crownSunStatistics(v_AO), 1.0, w) : 1.0;
+    sunlit = shadow(v_ShadowCoords, 0.5) * crown;
+  }
+  vec3 E = sunIrradiance(v_WorldPos) * sunlit * canopySunlight(laiAbove, w);
   float ao = sampleSSAO() * v_AO * skyVisibility(v_WorldPos) * exp(-0.8 * laiAbove);
   // the sky through the gaps, and the sunlight the leaves around scatter (onto both sides)
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + crownBounce(sunOpen, v_AO) * (a + aT);
@@ -4666,9 +4695,9 @@ float crownSunlight(uvec4 crown, vec4 sphere, vec3 frame, vec3 X, out float path
   path = max(lit - dot(x, d), 0.0);
   // the gaps (cov < 1) let the sun through
   // the leaves on the sunlit envelope shade each other too (the depth is blurred: the envelope is their mean, not the
-  // outermost leaf): the light has crossed a shell of about a quarter of the radius before it (calibrated against the
-  // shadow map of the geometry)
-  return 1.0 - clamp(cov, 0.0, 1.0) * (1.0 - exp(-frame.z * (path + 0.25 * R)));
+  // outermost leaf): the light has crossed a shell of about a quarter of the radius before it. Calibrated against the
+  // shadow map of the geometry, leaf by leaf (x1.17: the blurred opacity overestimates the shade a little)
+  return min(1.17 * (1.0 - clamp(cov, 0.0, 1.0) * (1.0 - exp(-frame.z * (path + 0.25 * R)))), 1.0);
 }
 #endif
 )";
@@ -4888,7 +4917,7 @@ void main() {
   float self = crownSunlight(uvec4(v_Tex.x, v_Tex.z, v_SunFrame, 1u), vec4(v_Center.xyz, R), vec3(v_Inst.xy, v_Center.w), X, path);
   vec4 sc = pc.perFrame.light * vec4(X + L * (path + 0.15 * R), 1.0);
   float laiAbove = crownLaiAbove(4.0, v_Ground.y, (X.y - v_Center.y + R) / (2.0 * R));
-  vec3 sunOpen = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * canopySunlight(laiAbove, 0.0);
+  vec3 sunOpen = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * canopySunlightMean(laiAbove);
   vec3 E = sunIrradiance(X + pc.perFrame.cameraPos.xyz) * self * shadow(sc, 0.5) * canopySunlight(laiAbove, shadowMapWeight(sc));
   float crownAO = ao;
   ao *= v_Ground.z * exp(-0.8 * laiAbove); // skyVisibility(), with the maps from the vertex shader
@@ -8427,7 +8456,7 @@ VULKAN_APP_MAIN {
   float depthBiasMeters = 0.03f;
   float shadowDistance = 60.0f; // half-size of the shadow box around the camera
   // half-size of the far cascade (the trees)
-  float shadowDistanceFar = initialTreeShadowDistance > 0.0f ? initialTreeShadowDistance : 400.0f;
+  float shadowDistanceFar = initialTreeShadowDistance > 0.0f ? initialTreeShadowDistance : 1500.0f;
   bool showShadowMap = false;
   float ssaoRadius = 0.5f;
   float ssaoBias = 0.025f;
