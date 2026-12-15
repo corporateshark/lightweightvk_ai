@@ -8211,6 +8211,7 @@ VULKAN_APP_MAIN {
   float cameraSpeed = 10.0f; // m/s, Shift = x10
   bool cameraClampToGround = true;
   bool profileGpu = true;
+  bool showFps = true;
 
   // Terrain buffers: one index buffer for all CDLOD patches, per-frame node lists for the camera and the shadow map
   std::vector<uint16_t> patchIndices;
@@ -9973,10 +9974,13 @@ VULKAN_APP_MAIN {
           }
           ImGui::Separator();
           ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
+          ImGui::SameLine();
+          ImGui::Checkbox("FPS", &showFps);
           ImGui::End();
-          app.drawFPS();
         }
-        // the timings in the fly-by too
+        // the FPS and the timings in the fly-by too
+        if (showFps)
+          app.drawFPS();
         if (profileGpu) {
           // the stages of several passes open into them
           TimeRow passRows[kNumGpuStages][kMaxGpuStagePasses] = {};
