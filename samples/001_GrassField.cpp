@@ -4082,12 +4082,15 @@ float barkHeight(vec2 p, float period, uint species) {
     float n = pnoise(vec2(p.x * 2.0, p.y * 9.0), period * 2.0);
     return 1.0 - 0.85 * smoothstep(0.25, 0.42, n);
   }
-  // clamped Worley (bark plates) + multiple frequencies of Perlin noise
-  vec2 stretch = species == 0u ? vec2(1.0, 0.3) : species == 3u ? vec2(1.0, 1.0) : vec2(1.0, 0.5);
-  float crack = species == 0u ? 0.25 : 0.12;
+  // clamped Worley (bark plates) + multiple frequencies of Perlin noise; a maple's bark is a mesh of long, narrow,
+  // shallow ridges, its fissures soft and as rough as its ridges (no crisp outlines)
+  vec2 stretch = species == 0u ? vec2(1.0, 0.3) : species == 3u ? vec2(1.0, 1.0) : species == 1u ? vec2(1.0, 0.3) : vec2(1.0, 0.5);
+  float crack = species == 0u ? 0.25 : species == 1u ? 0.3 : 0.12;
   vec2 w = pworley(p * stretch, period);
   float plates = smoothstep(0.0, crack, w.y - w.x);
   float rough = pfbm(p * vec2(4.0, 2.0), period * 4.0);
+  if (species == 1u)
+    return clamp(0.25 + 0.55 * plates + 0.35 * rough, 0.0, 1.0);
   return clamp(plates * (0.8 + 0.4 * rough) + 0.1 * rough, 0.0, 1.0);
 }
 
@@ -4126,7 +4129,7 @@ void main() {
 
   vec3 plate, crevice;
   if (species == 0u)      { plate = vec3(0.42, 0.36, 0.29); crevice = vec3(0.13, 0.10, 0.08); }
-  else if (species == 1u) { plate = vec3(0.48, 0.45, 0.40); crevice = vec3(0.20, 0.17, 0.14); }
+  else if (species == 1u) { plate = vec3(0.37, 0.34, 0.30); crevice = vec3(0.17, 0.15, 0.12); } // grey-brown
   else if (species == 2u) { plate = vec3(0.84, 0.82, 0.77); crevice = vec3(0.12, 0.11, 0.10); }
   else if (species == 3u) { plate = vec3(0.38, 0.24, 0.16); crevice = vec3(0.14, 0.08, 0.06); }
   else                    { plate = vec3(0.40, 0.33, 0.27); crevice = vec3(0.17, 0.13, 0.10); }
