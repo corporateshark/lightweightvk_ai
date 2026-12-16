@@ -2453,15 +2453,18 @@ void main() {
   float yMin = -1e6;
   float tOcc = 0.0;
   float t = texel;
-  for (int k = 0; k != 240 && max(abs(p.x + pc.sun.x * t), abs(p.y + pc.sun.y * t)) < kFarHalf; k++) {
-    float y = coarseHeight(p + pc.sun.xy * t, 0.04 * t) - t * pc.sun.z;
+  // the heights are not prefiltered and the steps are fine (2%): a blurred ridge is lower, and with the sun low every meter
+  // it loses moves the edge of its shadow by many (x14 at 4 deg); the shadow map draws the terrain up close, beyond it these
+  // shadows were too short (a seam along its border)
+  for (int k = 0; k != 480 && max(abs(p.x + pc.sun.x * t), abs(p.y + pc.sun.y * t)) < kFarHalf; k++) {
+    float y = coarseHeight(p + pc.sun.xy * t, 0.0) - t * pc.sun.z;
     if (y > yMin) {
       yMin = y;
       tOcc = t;
     }
     if (pc.sun.w - t * pc.sun.z < yMin)
       break; // nothing further away can rise above
-    t *= 1.04;
+    t *= 1.02;
   }
   imageStore(kTextures2DOut[pc.texOut], xy, vec4(yMin, tOcc, 0.0, 0.0));
 #endif
