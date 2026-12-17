@@ -7039,6 +7039,20 @@ static AirplaneMesh loadAirplane(const std::vector<uint8_t>& glb) {
 }
 
 // snow cover as a function of the season [0..4)
+// a compute shader and its pipeline: LightweightVK creates the pipeline when it is first bound, from the module
+struct ComputeProgram {
+  lvk::Holder<lvk::ShaderModuleHandle> module;
+  lvk::Holder<lvk::ComputePipelineHandle> pipeline;
+  operator lvk::ComputePipelineHandle() const {
+    return pipeline;
+  }
+};
+
+// workgroups of tile x tile invocations covering width x height
+static lvk::Dimensions numGroups(uint32_t width, uint32_t height, uint32_t tile) {
+  return {(width + tile - 1) / tile, (height + tile - 1) / tile, 1};
+}
+
 static float snowFromSeason(float s) {
   return std::max(1.0f - glm::smoothstep(0.35f, 0.8f, s), glm::smoothstep(3.75f, 3.98f, s));
 }
@@ -7176,6 +7190,33 @@ VULKAN_APP_MAIN {
     const std::string code = std::string(defines) + buildShader(src);
     return ctx->createShaderModule({code.c_str(), stage, debugName});
   };
+  // debugName: "Pipeline: <name>", a string literal (the pipeline keeps it until it is created)
+  auto createComputeProgram = [&](const char* src, const char* debugName, const char* defines = "") {
+    const std::string moduleName = std::string("Shader Module: ") + (strchr(debugName, ':') + 2);
+    lvk::Holder<lvk::ShaderModuleHandle> module = createShaderVariant(defines, src, lvk::Stage_Comp, moduleName.c_str());
+    lvk::Holder<lvk::ComputePipelineHandle> pipeline = ctx->createComputePipeline({.smComp = module, .debugName = debugName});
+    return ComputeProgram{.module = std::move(module), .pipeline = std::move(pipeline)};
+  };
+  // a texture the compute shaders write and the other passes sample (3D with a depth)
+  auto createStorageTexture = [ctx](lvk::Dimensions dimensions, lvk::Format format, const char* debugName) {
+    return ctx->createTexture({
+        .type = dimensions.depth > 1 ? lvk::TextureType_3D : lvk::TextureType_2D,
+        .format = format,
+        .dimensions = dimensions,
+        .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
+        .debugName = debugName,
+    });
+  };
+  // a storage buffer in device memory (data: its initial contents, or none)
+  auto createDeviceBuffer = [ctx](size_t size, const void* data, const char* debugName) {
+    return ctx->createBuffer({
+        .usage = lvk::BufferUsageBits_Storage,
+        .storage = lvk::StorageType_Device,
+        .size = size,
+        .data = data,
+        .debugName = debugName,
+    });
+  };
 
   // Terrain: generate the heightmaps and attributes on the GPU, then read the heights back for the CPU
   auto createTerrainTexture = [ctx](uint32_t size, lvk::Format format, const char* debugName) {
@@ -7205,33 +7246,18 @@ VULKAN_APP_MAIN {
   });
 
   // Atmosphere LUTs
-  auto createLut = [ctx](uint32_t w, uint32_t h, const char* debugName) {
-    return ctx->createTexture({
-        .type = lvk::TextureType_2D,
-        .format = lvk::Format_RGBA_F16,
-        .dimensions = {w, h},
-        .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-        .debugName = debugName,
-    });
-  };
-  lvk::Holder<lvk::TextureHandle> texTransmittance = createLut(kTransmittanceLutW, kTransmittanceLutH, "Texture: transmittance LUT");
-  lvk::Holder<lvk::TextureHandle> texMultiScat = createLut(kMultiScatLutSize, kMultiScatLutSize, "Texture: multiple scattering LUT");
-  lvk::Holder<lvk::TextureHandle> texSkyView = createLut(kSkyViewLutW, kSkyViewLutH, "Texture: sky-view LUT");
-  lvk::Holder<lvk::TextureHandle> texAerial = ctx->createTexture({
-      .type = lvk::TextureType_3D,
-      .format = lvk::Format_RGBA_F16,
-      .dimensions = {kAerialLutW, kAerialLutH, kAerialLutSize},
-      .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-      .debugName = "Texture: aerial perspective LUT",
-  });
-  lvk::Holder<lvk::TextureHandle> texAerialT = ctx->createTexture({
-      .type = lvk::TextureType_3D,
-      .format = lvk::Format_RGBA_F16,
-      .dimensions = {kAerialLutW, kAerialLutH, kAerialLutSize},
-      .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-      .debugName = "Texture: aerial perspective transmittance LUT",
-  });
-  lvk::Holder<lvk::TextureHandle> texSkyShadow = createLut(kAerialLutW, kAerialLutH, "Texture: sky shadows");
+  lvk::Holder<lvk::TextureHandle> texTransmittance =
+      createStorageTexture({kTransmittanceLutW, kTransmittanceLutH}, lvk::Format_RGBA_F16, "Texture: transmittance LUT");
+  lvk::Holder<lvk::TextureHandle> texMultiScat =
+      createStorageTexture({kMultiScatLutSize, kMultiScatLutSize}, lvk::Format_RGBA_F16, "Texture: multiple scattering LUT");
+  lvk::Holder<lvk::TextureHandle> texSkyView =
+      createStorageTexture({kSkyViewLutW, kSkyViewLutH}, lvk::Format_RGBA_F16, "Texture: sky-view LUT");
+  lvk::Holder<lvk::TextureHandle> texAerial =
+      createStorageTexture({kAerialLutW, kAerialLutH, kAerialLutSize}, lvk::Format_RGBA_F16, "Texture: aerial perspective LUT");
+  lvk::Holder<lvk::TextureHandle> texAerialT = createStorageTexture(
+      {kAerialLutW, kAerialLutH, kAerialLutSize}, lvk::Format_RGBA_F16, "Texture: aerial perspective transmittance LUT");
+  lvk::Holder<lvk::TextureHandle> texSkyShadow =
+      createStorageTexture({kAerialLutW, kAerialLutH}, lvk::Format_RGBA_F16, "Texture: sky shadows");
   lvk::Holder<lvk::SamplerHandle> atmosphereSampler = ctx->createSampler({
       .wrapU = lvk::SamplerWrap_Clamp,
       .wrapV = lvk::SamplerWrap_Clamp,
@@ -7239,41 +7265,21 @@ VULKAN_APP_MAIN {
       .debugName = "Sampler: atmosphere",
   });
 
-  lvk::Holder<lvk::ShaderModuleHandle> smTransmittance =
-      createShader(codeTransmittanceLutCompute, lvk::Stage_Comp, "Shader Module: transmittance LUT");
-  lvk::Holder<lvk::ShaderModuleHandle> smMultiScat =
-      createShader(codeMultiScatLutCompute, lvk::Stage_Comp, "Shader Module: multiple scattering LUT");
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineTransmittance =
-      ctx->createComputePipeline({.smComp = smTransmittance, .debugName = "Pipeline: transmittance LUT"});
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineMultiScat =
-      ctx->createComputePipeline({.smComp = smMultiScat, .debugName = "Pipeline: multiple scattering LUT"});
+  const ComputeProgram pipelineTransmittance = createComputeProgram(codeTransmittanceLutCompute, "Pipeline: transmittance LUT");
+  const ComputeProgram pipelineMultiScat = createComputeProgram(codeMultiScatLutCompute, "Pipeline: multiple scattering LUT");
 
   Heightfield heightfield;
   TerrainQuadtree quadtree;
   {
     const double t0 = glfwGetTime();
-    lvk::Holder<lvk::ShaderModuleHandle> smErode =
-        createShader(codeTerrainErodeCompute, lvk::Stage_Comp, "Shader Module: terrain erosion");
-    lvk::Holder<lvk::ShaderModuleHandle> smGen = createShader(codeTerrainGenCompute, lvk::Stage_Comp, "Shader Module: terrain generator");
-    lvk::Holder<lvk::ComputePipelineHandle> pipelineErode =
-        ctx->createComputePipeline({.smComp = smErode, .debugName = "Pipeline: terrain erosion"});
-    lvk::Holder<lvk::ShaderModuleHandle> smAttrib =
-        createShader(codeTerrainAttribCompute, lvk::Stage_Comp, "Shader Module: terrain attributes");
-    lvk::Holder<lvk::ComputePipelineHandle> pipelineGen =
-        ctx->createComputePipeline({.smComp = smGen, .debugName = "Pipeline: terrain gen"});
-    lvk::Holder<lvk::ComputePipelineHandle> pipelineAttrib =
-        ctx->createComputePipeline({.smComp = smAttrib, .debugName = "Pipeline: terrain attributes"});
+    const ComputeProgram pipelineErode = createComputeProgram(codeTerrainErodeCompute, "Pipeline: terrain erosion");
+    const ComputeProgram pipelineGen = createComputeProgram(codeTerrainGenCompute, "Pipeline: terrain gen");
+    const ComputeProgram pipelineAttrib = createComputeProgram(codeTerrainAttribCompute, "Pipeline: terrain attributes");
 
     // 1. the macro relief: uplift and erosion over the far extent (ping-pong; in batches, so no submission runs for long)
     lvk::Holder<lvk::TextureHandle> texMacro[2];
     for (uint32_t i = 0; i != 2; i++)
-      texMacro[i] = ctx->createTexture({
-          .type = lvk::TextureType_2D,
-          .format = lvk::Format_RGBA_F32,
-          .dimensions = {kMacroSize, kMacroSize},
-          .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-          .debugName = "Texture: macro relief",
-      });
+      texMacro[i] = createStorageTexture({kMacroSize, kMacroSize}, lvk::Format_RGBA_F32, "Texture: macro relief");
     for (uint32_t step = 0; step <= kErosionSteps;) {
       lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
       buffer.cmdBindComputePipeline(pipelineErode);
@@ -7286,7 +7292,7 @@ VULKAN_APP_MAIN {
         } erodePC = {vec2(-kFarHalf), 2.0f * kFarHalf / kMacroSize, kMacroSize, src.index(), dst.index(), step == 0 ? 1u : 0u};
         lvk::TextureHandle images[] = {src, dst};
         buffer.cmdPushConstants(erodePC);
-        buffer.cmdDispatch({(kMacroSize + 15) / 16, (kMacroSize + 15) / 16, 1}, {.storageImages = images});
+        buffer.cmdDispatch(numGroups(kMacroSize, kMacroSize, 16), {.storageImages = images});
       }
       ctx->wait(ctx->submit(buffer));
     }
@@ -7319,7 +7325,7 @@ VULKAN_APP_MAIN {
         lvk::TextureHandle sampledImages[] = {macro};
         buffer.cmdBindComputePipeline(pipelineGen);
         buffer.cmdPushConstants(genPC);
-        buffer.cmdDispatch({(m.size + 15) / 16, (m.size + 15) / 16, 1}, {.sampledImages = sampledImages, .storageImages = {m.height}});
+        buffer.cmdDispatch(numGroups(m.size, m.size, 16), {.sampledImages = sampledImages, .storageImages = {m.height}});
       }
       ctx->wait(ctx->submit(buffer));
     }
@@ -7375,7 +7381,7 @@ VULKAN_APP_MAIN {
       lvk::TextureHandle storageImages[] = {m.attrib, m.eco};
       buffer.cmdBindComputePipeline(pipelineAttrib);
       buffer.cmdPushConstants(attribPC);
-      buffer.cmdDispatch({(m.size + 15) / 16, (m.size + 15) / 16, 1}, {.sampledImages = sampledImages, .storageImages = storageImages});
+      buffer.cmdDispatch(numGroups(m.size, m.size, 16), {.sampledImages = sampledImages, .storageImages = storageImages});
       buffer.cmdGenerateMipmap(m.height);
       buffer.cmdGenerateMipmap(m.attrib);
       buffer.cmdGenerateMipmap(m.eco);
@@ -7644,44 +7650,20 @@ VULKAN_APP_MAIN {
 
   LLOGL("Trees: %u, stem segments: %u, leaves/blossoms/fruits: %u\n", (uint32_t)treeInfos.size(), totalSegments, totalLeaves);
 
-  lvk::Holder<lvk::BufferHandle> bufTreeSegments = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = treeSegments.size() * sizeof(TreeSegment),
-      .data = treeSegments.data(),
-      .debugName = "Buffer: tree segments",
-  });
+  lvk::Holder<lvk::BufferHandle> bufTreeSegments =
+      createDeviceBuffer(treeSegments.size() * sizeof(TreeSegment), treeSegments.data(), "Buffer: tree segments");
 
-  lvk::Holder<lvk::BufferHandle> bufSegmentAnims = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = treeSegments.size() * sizeof(SegmentAnim) * (kAnimVariants + 1),
-      .debugName = "Buffer: tree segment animation",
-  });
+  lvk::Holder<lvk::BufferHandle> bufSegmentAnims =
+      createDeviceBuffer(treeSegments.size() * sizeof(SegmentAnim) * (kAnimVariants + 1), nullptr, "Buffer: tree segment animation");
 
-  lvk::Holder<lvk::BufferHandle> bufTreeInfos = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = treeInfos.size() * sizeof(TreeInfo),
-      .data = treeInfos.data(),
-      .debugName = "Buffer: tree infos",
-  });
+  lvk::Holder<lvk::BufferHandle> bufTreeInfos =
+      createDeviceBuffer(treeInfos.size() * sizeof(TreeInfo), treeInfos.data(), "Buffer: tree infos");
 
-  lvk::Holder<lvk::BufferHandle> bufLeaves = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = treeLeaves.size() * sizeof(TreeLeaf),
-      .data = treeLeaves.data(),
-      .debugName = "Buffer: tree leaves",
-  });
+  lvk::Holder<lvk::BufferHandle> bufLeaves =
+      createDeviceBuffer(treeLeaves.size() * sizeof(TreeLeaf), treeLeaves.data(), "Buffer: tree leaves");
 
-  lvk::Holder<lvk::BufferHandle> bufLeafShapes = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = leafShapes.size() * sizeof(LeafShape),
-      .data = leafShapes.data(),
-      .debugName = "Buffer: leaf shapes",
-  });
+  lvk::Holder<lvk::BufferHandle> bufLeafShapes =
+      createDeviceBuffer(leafShapes.size() * sizeof(LeafShape), leafShapes.data(), "Buffer: leaf shapes");
 
   // Forest: tree instances, draw ranges, per-frame counters and indirect draws, prototypes and their impostor atlases
   std::vector<TreeInstance> initialInstances(kNumTreeInstances);
@@ -7689,13 +7671,8 @@ VULKAN_APP_MAIN {
       .posScale = vec4(0.0f, 0.0f, 0.0f, 1.0f), .rot = vec2(1.0f, 0.0f), .fade = 1.0f, .bits = 255u << 24};
   initialInstances[kBakeInstance] = initialInstances[kIdentityInstance];
   initialInstances[kBakeInstance].bits |= kAnimVariants << 8; // the zero animation slot
-  lvk::Holder<lvk::BufferHandle> bufTreeInstances = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = initialInstances.size() * sizeof(TreeInstance),
-      .data = initialInstances.data(),
-      .debugName = "Buffer: tree instances",
-  });
+  lvk::Holder<lvk::BufferHandle> bufTreeInstances =
+      createDeviceBuffer(initialInstances.size() * sizeof(TreeInstance), initialInstances.data(), "Buffer: tree instances");
   initialInstances = {};
   std::vector<TreeDraw> treeDraws(kBakeDraws + kNumForestProtos * kTreeDrawLevels);
   for (uint32_t level = 0; level != kTreeDrawLevels; level++) {
@@ -7727,13 +7704,8 @@ VULKAN_APP_MAIN {
         .instFirst = kIdentityInstance,
     };
   }
-  lvk::Holder<lvk::BufferHandle> bufTreeDraws = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = treeDraws.size() * sizeof(TreeDraw),
-      .data = treeDraws.data(),
-      .debugName = "Buffer: tree draws",
-  });
+  lvk::Holder<lvk::BufferHandle> bufTreeDraws =
+      createDeviceBuffer(treeDraws.size() * sizeof(TreeDraw), treeDraws.data(), "Buffer: tree draws");
   uint32_t forestStats[kForestCounters] = {}; // read back from a previous frame
   lvk::Holder<lvk::BufferHandle> bufForestCounters = ctx->createBuffer({
       .usage = lvk::BufferUsageBits_Storage,
@@ -7748,12 +7720,8 @@ VULKAN_APP_MAIN {
       .size = kIndirectStride * (kForestDraws + 3),
       .debugName = "Buffer: forest indirect draws",
   });
-  lvk::Holder<lvk::BufferHandle> bufBakePerFrame = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = kBakeViewStride * kImpostorFrames * kImpostorFrames,
-      .debugName = "Buffer: impostor bake views",
-  });
+  lvk::Holder<lvk::BufferHandle> bufBakePerFrame =
+      createDeviceBuffer(kBakeViewStride * kImpostorFrames * kImpostorFrames, nullptr, "Buffer: impostor bake views");
 
   // impostor atlases: albedo + coverage, normal + AO, depth + translucency (premultiplied by the coverage, so the mips
   // average them correctly); baked row by row through 4x MSAA scratch targets
@@ -7804,13 +7772,7 @@ VULKAN_APP_MAIN {
       .usage = lvk::TextureUsageBits_Attachment,
       .debugName = "Texture: impostor bake depth (MSAA)",
   });
-  lvk::Holder<lvk::BufferHandle> bufForestProtos = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = sizeof(forestProtos),
-      .data = forestProtos,
-      .debugName = "Buffer: forest prototypes",
-  });
+  lvk::Holder<lvk::BufferHandle> bufForestProtos = createDeviceBuffer(sizeof(forestProtos), forestProtos, "Buffer: forest prototypes");
   lvk::Holder<lvk::SamplerHandle> impostorSampler = ctx->createSampler({
       .mipMap = lvk::SamplerMip_Linear,
       .wrapU = lvk::SamplerWrap_Clamp,
@@ -7826,13 +7788,7 @@ VULKAN_APP_MAIN {
   });
 
   // Wind displacement texture (256x256 RGBA16F storage image)
-  lvk::Holder<lvk::TextureHandle> windTexture = ctx->createTexture({
-      .type = lvk::TextureType_2D,
-      .format = lvk::Format_RGBA_F16,
-      .dimensions = {kWindTexSize, kWindTexSize},
-      .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-      .debugName = "Texture: wind",
-  });
+  lvk::Holder<lvk::TextureHandle> windTexture = createStorageTexture({kWindTexSize, kWindTexSize}, lvk::Format_RGBA_F16, "Texture: wind");
 
   lvk::Holder<lvk::SamplerHandle> windSampler = ctx->createSampler({
       .wrapU = lvk::SamplerWrap_Repeat,
@@ -7927,33 +7883,17 @@ VULKAN_APP_MAIN {
   });
 
   // Shader modules
-  lvk::Holder<lvk::ShaderModuleHandle> smWindComp = createShader(codeWindCompute, lvk::Stage_Comp, "Shader Module: wind compute");
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainVert = createShader(codeTerrainVS, lvk::Stage_Vert, "Shader Module: terrain (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainFrag = createShader(codeTerrainFS, lvk::Stage_Frag, "Shader Module: terrain (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smFullscreenVert = createShader(codeFullscreenVS, lvk::Stage_Vert, "Shader Module: fullscreen (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyFrag = createShader(codeSkyFS, lvk::Stage_Frag, "Shader Module: sky (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smPostFrag = createShader(codePostFS, lvk::Stage_Frag, "Shader Module: post (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smBloomComp = createShader(codeBloomCompute, lvk::Stage_Comp, "Shader Module: bloom");
-  lvk::Holder<lvk::ShaderModuleHandle> smExposureComp = createShader(codeExposureCompute, lvk::Stage_Comp, "Shader Module: exposure");
-  lvk::Holder<lvk::ShaderModuleHandle> smSkyLightComp = createShader(codeSkyLightCompute, lvk::Stage_Comp, "Shader Module: sky light");
-  lvk::Holder<lvk::ShaderModuleHandle> smTerrainShadowComp =
-      createShader(codeTerrainLightCompute, lvk::Stage_Comp, "Shader Module: terrain shadows");
-  lvk::Holder<lvk::ShaderModuleHandle> smSkyVisibilityComp =
-      createShaderVariant("#define SKY_VISIBILITY\n", codeTerrainLightCompute, lvk::Stage_Comp, "Shader Module: sky visibility");
-  lvk::Holder<lvk::ShaderModuleHandle> smSkyViewComp = createShader(codeSkyViewLutCompute, lvk::Stage_Comp, "Shader Module: sky-view LUT");
-  lvk::Holder<lvk::ShaderModuleHandle> smAerialComp =
-      createShader(codeAerialLutCompute, lvk::Stage_Comp, "Shader Module: aerial perspective LUT");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassTask = createShader(codeGrassTask, lvk::Stage_Task, "Shader Module: grass (task)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassMesh = createShader(codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassFrag = createShader(codeGrassFS, lvk::Stage_Frag, "Shader Module: grass (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smDepthOnlyFrag = createShader(codeDepthOnlyFS, lvk::Stage_Frag, "Shader Module: depth only (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smSSAOComp = createShader(codeSSAOCompute, lvk::Stage_Comp, "Shader Module: SSAO compute");
-  lvk::Holder<lvk::ShaderModuleHandle> smSSAOBlurComp =
-      createShader(codeSSAOBlurCompute, lvk::Stage_Comp, "Shader Module: SSAO blur compute");
 
   // Tree shader modules
-  lvk::Holder<lvk::ShaderModuleHandle> smTreeAnimComp =
-      createShader(codeTreeAnimCompute, lvk::Stage_Comp, "Shader Module: tree animation compute");
   lvk::Holder<lvk::ShaderModuleHandle> smStemVert = createShader(codeStemVS, lvk::Stage_Vert, "Shader Module: stem (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smStemFrag =
       createShaderVariant("#define DEPTH_EQUAL\n", codeStemFS, lvk::Stage_Frag, "Shader Module: stem (frag)");
@@ -7976,34 +7916,16 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smImpostorFrag = createShader(codeImpostorFS, lvk::Stage_Frag, "Shader Module: impostor (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smImpostorShadowFrag =
       createShaderVariant("#define SHADOW_PASS\n", codeImpostorFS, lvk::Stage_Frag, "Shader Module: impostor shadow (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smForestComp = createShader(codeForestCompute, lvk::Stage_Comp, "Shader Module: forest");
-  lvk::Holder<lvk::ShaderModuleHandle> smForestIndirectComp =
-      createShader(codeForestIndirectCompute, lvk::Stage_Comp, "Shader Module: forest indirect draws");
 
   // Pipelines
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineWind = ctx->createComputePipeline({
-      .smComp = smWindComp,
-      .debugName = "Pipeline: wind compute",
-  });
+  const ComputeProgram pipelineWind = createComputeProgram(codeWindCompute, "Pipeline: wind compute");
 
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineTreeAnim = ctx->createComputePipeline({
-      .smComp = smTreeAnimComp,
-      .debugName = "Pipeline: tree animation compute",
-  });
+  const ComputeProgram pipelineTreeAnim = createComputeProgram(codeTreeAnimCompute, "Pipeline: tree animation compute");
 
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineSkyView = ctx->createComputePipeline({
-      .smComp = smSkyViewComp,
-      .debugName = "Pipeline: sky-view LUT",
-  });
+  const ComputeProgram pipelineSkyView = createComputeProgram(codeSkyViewLutCompute, "Pipeline: sky-view LUT");
 
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineAerial = ctx->createComputePipeline({
-      .smComp = smAerialComp,
-      .debugName = "Pipeline: aerial perspective LUT",
-  });
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineSkyLight = ctx->createComputePipeline({
-      .smComp = smSkyLightComp,
-      .debugName = "Pipeline: sky light",
-  });
+  const ComputeProgram pipelineAerial = createComputeProgram(codeAerialLutCompute, "Pipeline: aerial perspective LUT");
+  const ComputeProgram pipelineSkyLight = createComputeProgram(codeSkyLightCompute, "Pipeline: sky light");
   lvk::Holder<lvk::RenderPipelineHandle> pipelinePost = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smFullscreenVert,
@@ -8012,101 +7934,49 @@ VULKAN_APP_MAIN {
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: post",
   });
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineTerrainShadow = ctx->createComputePipeline({
-      .smComp = smTerrainShadowComp,
-      .debugName = "Pipeline: terrain shadows",
-  });
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineSkyVisibility = ctx->createComputePipeline({
-      .smComp = smSkyVisibilityComp,
-      .debugName = "Pipeline: sky visibility",
-  });
+  const ComputeProgram pipelineTerrainShadow = createComputeProgram(codeTerrainLightCompute, "Pipeline: terrain shadows");
+  const ComputeProgram pipelineSkyVisibility =
+      createComputeProgram(codeTerrainLightCompute, "Pipeline: sky visibility", "#define SKY_VISIBILITY\n");
   // the light on the landscape: the near map at 8 m, the far one at 64 m
   constexpr uint32_t kTerrainLightSize = 2048, kTerrainLightSizeFar = 1024;
-  auto createTerrainLight = [ctx](uint32_t size, lvk::Format format, const char* debugName) {
-    return ctx->createTexture({
-        .type = lvk::TextureType_2D,
-        .format = format,
-        .dimensions = {size, size},
-        .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-        .debugName = debugName,
-    });
-  };
-  lvk::Holder<lvk::TextureHandle> texTerrainShadow = createTerrainLight(kTerrainLightSize, lvk::Format_RG_F32, "Texture: terrain shadows");
+  lvk::Holder<lvk::TextureHandle> texTerrainShadow =
+      createStorageTexture({kTerrainLightSize, kTerrainLightSize}, lvk::Format_RG_F32, "Texture: terrain shadows");
   lvk::Holder<lvk::TextureHandle> texTerrainShadowFar =
-      createTerrainLight(kTerrainLightSizeFar, lvk::Format_RG_F32, "Texture: terrain shadows (far)");
-  lvk::Holder<lvk::TextureHandle> texSkyVisibility = createTerrainLight(kTerrainLightSize, lvk::Format_R_UN8, "Texture: sky visibility");
+      createStorageTexture({kTerrainLightSizeFar, kTerrainLightSizeFar}, lvk::Format_RG_F32, "Texture: terrain shadows (far)");
+  lvk::Holder<lvk::TextureHandle> texSkyVisibility =
+      createStorageTexture({kTerrainLightSize, kTerrainLightSize}, lvk::Format_R_UN8, "Texture: sky visibility");
   lvk::Holder<lvk::TextureHandle> texSkyVisibilityFar =
-      createTerrainLight(kTerrainLightSizeFar, lvk::Format_R_UN8, "Texture: sky visibility (far)");
+      createStorageTexture({kTerrainLightSizeFar, kTerrainLightSizeFar}, lvk::Format_R_UN8, "Texture: sky visibility (far)");
   vec3 terrainShadowSun(0.0f); // the sun direction of the terrain shadows
   bool skyVisibilityReady = false;
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineBloom = ctx->createComputePipeline({
-      .smComp = smBloomComp,
-      .debugName = "Pipeline: bloom",
-  });
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineExposure = ctx->createComputePipeline({
-      .smComp = smExposureComp,
-      .debugName = "Pipeline: exposure",
-  });
+  const ComputeProgram pipelineBloom = createComputeProgram(codeBloomCompute, "Pipeline: bloom");
+  const ComputeProgram pipelineExposure = createComputeProgram(codeExposureCompute, "Pipeline: exposure");
   // the sky light and the exposure
   const vec4 initialSkyLight[10] = {{}, {}, {}, {}, {}, {}, {}, {}, {}, vec4(6.0f, 0.0f, 0.0f, 0.0f)};
-  lvk::Holder<lvk::BufferHandle> bufSkyLight = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = sizeof(initialSkyLight),
-      .data = initialSkyLight,
-      .debugName = "Buffer: sky light",
-  });
+  lvk::Holder<lvk::BufferHandle> bufSkyLight = createDeviceBuffer(sizeof(initialSkyLight), initialSkyLight, "Buffer: sky light");
   bool exposureReset = true;
 
   // Clouds: the noise volumes (generated once), the cloud shadow map around the camera, the clouds seen by the camera at
   // half resolution (new samples and the accumulated history, recreated on resize)
   constexpr uint32_t kCloudShapeSize = 128, kCloudDetailSize = 32, kCloudShadowSize = 512;
   constexpr float kCloudShadowHalf = 32000.0f;
-  auto createNoiseVolume = [ctx](uint32_t size, const char* debugName) {
-    return ctx->createTexture({
-        .type = lvk::TextureType_3D,
-        .format = lvk::Format_RGBA_UN8,
-        .dimensions = {size, size, size},
-        .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-        .debugName = debugName,
-    });
-  };
-  lvk::Holder<lvk::TextureHandle> texCloudShape = createNoiseVolume(kCloudShapeSize, "Texture: cloud shape noise");
-  lvk::Holder<lvk::TextureHandle> texCloudDetail = createNoiseVolume(kCloudDetailSize, "Texture: cloud detail noise");
-  lvk::Holder<lvk::TextureHandle> texCloudShadow = createTerrainLight(kCloudShadowSize, lvk::Format_R_F16, "Texture: cloud shadows");
+  lvk::Holder<lvk::TextureHandle> texCloudShape =
+      createStorageTexture({kCloudShapeSize, kCloudShapeSize, kCloudShapeSize}, lvk::Format_RGBA_UN8, "Texture: cloud shape noise");
+  lvk::Holder<lvk::TextureHandle> texCloudDetail =
+      createStorageTexture({kCloudDetailSize, kCloudDetailSize, kCloudDetailSize}, lvk::Format_RGBA_UN8, "Texture: cloud detail noise");
+  lvk::Holder<lvk::TextureHandle> texCloudShadow =
+      createStorageTexture({kCloudShadowSize, kCloudShadowSize}, lvk::Format_R_F16, "Texture: cloud shadows");
   lvk::Holder<lvk::SamplerHandle> cloudSampler = ctx->createSampler({.debugName = "Sampler: cloud noise"});
-  lvk::Holder<lvk::BufferHandle> bufClouds = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = sizeof(CloudParams),
-      .debugName = "Buffer: clouds",
-  });
-  lvk::Holder<lvk::ShaderModuleHandle> smCloudNoise = createShader(codeCloudNoiseCompute, lvk::Stage_Comp, "Shader Module: cloud noise");
-  lvk::Holder<lvk::ShaderModuleHandle> smCloudShadow =
-      createShader(codeCloudShadowCompute, lvk::Stage_Comp, "Shader Module: cloud shadows");
-  lvk::Holder<lvk::ShaderModuleHandle> smClouds = createShader(codeCloudCompute, lvk::Stage_Comp, "Shader Module: clouds");
-  lvk::Holder<lvk::ShaderModuleHandle> smCloudPanorama =
-      createShaderVariant("#define CLOUD_PANORAMA\n", codeCloudCompute, lvk::Stage_Comp, "Shader Module: cloud panorama");
-  lvk::Holder<lvk::ShaderModuleHandle> smCloudTemporal =
-      createShader(codeCloudTemporalCompute, lvk::Stage_Comp, "Shader Module: cloud accumulation");
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudNoise =
-      ctx->createComputePipeline({.smComp = smCloudNoise, .debugName = "Pipeline: cloud noise"});
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudShadow =
-      ctx->createComputePipeline({.smComp = smCloudShadow, .debugName = "Pipeline: cloud shadows"});
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineClouds =
-      ctx->createComputePipeline({.smComp = smClouds, .debugName = "Pipeline: clouds"});
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudPanorama =
-      ctx->createComputePipeline({.smComp = smCloudPanorama, .debugName = "Pipeline: cloud panorama"});
+  lvk::Holder<lvk::BufferHandle> bufClouds = createDeviceBuffer(sizeof(CloudParams), nullptr, "Buffer: clouds");
+  const ComputeProgram pipelineCloudNoise = createComputeProgram(codeCloudNoiseCompute, "Pipeline: cloud noise");
+  const ComputeProgram pipelineCloudShadow = createComputeProgram(codeCloudShadowCompute, "Pipeline: cloud shadows");
+  const ComputeProgram pipelineClouds = createComputeProgram(codeCloudCompute, "Pipeline: clouds");
+  const ComputeProgram pipelineCloudPanorama =
+      createComputeProgram(codeCloudCompute, "Pipeline: cloud panorama", "#define CLOUD_PANORAMA\n");
   constexpr uint32_t kCloudPanoramaW = 64, kCloudPanoramaH = 32;
-  lvk::Holder<lvk::TextureHandle> texCloudPanorama = ctx->createTexture({
-      .type = lvk::TextureType_2D,
-      .format = lvk::Format_RGBA_F16,
-      .dimensions = {kCloudPanoramaW, kCloudPanoramaH},
-      .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-      .debugName = "Texture: cloud panorama",
-  });
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineCloudTemporal =
-      ctx->createComputePipeline({.smComp = smCloudTemporal, .debugName = "Pipeline: cloud accumulation"});
+  lvk::Holder<lvk::TextureHandle> texCloudPanorama =
+      createStorageTexture({kCloudPanoramaW, kCloudPanoramaH}, lvk::Format_RGBA_F16, "Texture: cloud panorama");
+  const ComputeProgram pipelineCloudTemporal = createComputeProgram(codeCloudTemporalCompute, "Pipeline: cloud accumulation");
   {
     const double t0 = glfwGetTime();
     lvk::ICommandBuffer& buf = ctx->acquireCommandBuffer();
@@ -8235,13 +8105,10 @@ VULKAN_APP_MAIN {
   const AirplaneMesh airplane = loadAirplane(app.loadFile((app.folderThirdParty_ + "free-game-assets-aircraft/c208b.glb").c_str()));
   if (airplane.indices.empty())
     LLOGW("Cannot load the airplane (third-party/deps/src/free-game-assets-aircraft/c208b.glb)\n");
-  lvk::Holder<lvk::BufferHandle> bufAirplaneVertices = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = std::max<size_t>(airplane.vertices.size(), 1) * sizeof(AirplaneVertex),
-      .data = airplane.vertices.empty() ? nullptr : airplane.vertices.data(),
-      .debugName = "Buffer: airplane vertices",
-  });
+  lvk::Holder<lvk::BufferHandle> bufAirplaneVertices =
+      createDeviceBuffer(std::max<size_t>(airplane.vertices.size(), 1) * sizeof(AirplaneVertex),
+                         airplane.vertices.empty() ? nullptr : airplane.vertices.data(),
+                         "Buffer: airplane vertices");
   lvk::Holder<lvk::BufferHandle> bufAirplaneIndices = ctx->createBuffer({
       .usage = lvk::BufferUsageBits_Index,
       .storage = lvk::StorageType_Device,
@@ -8370,19 +8237,9 @@ VULKAN_APP_MAIN {
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: shadow impostor",
   });
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineForest = ctx->createComputePipeline({
-      .smComp = smForestComp,
-      .debugName = "Pipeline: forest",
-  });
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineForestIndirect = ctx->createComputePipeline({
-      .smComp = smForestIndirectComp,
-      .debugName = "Pipeline: forest indirect draws",
-  });
-  lvk::Holder<lvk::ShaderModuleHandle> smHiZComp = createShader(codeHiZCompute, lvk::Stage_Comp, "Shader Module: Hi-Z");
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineHiZ = ctx->createComputePipeline({
-      .smComp = smHiZComp,
-      .debugName = "Pipeline: Hi-Z",
-  });
+  const ComputeProgram pipelineForest = createComputeProgram(codeForestCompute, "Pipeline: forest");
+  const ComputeProgram pipelineForestIndirect = createComputeProgram(codeForestIndirectCompute, "Pipeline: forest indirect draws");
+  const ComputeProgram pipelineHiZ = createComputeProgram(codeHiZCompute, "Pipeline: Hi-Z");
   // occlusion culling of the forest against the previous frame's depth (the main pass, resolved to the farthest sample of
   // each pixel) as a pyramid of farthest depths; nothing to go by after a cut, a jump of the camera or a resize
   struct OcclusionParams {
@@ -8392,12 +8249,7 @@ VULKAN_APP_MAIN {
     uint64_t hiz;
     uint64_t pad;
   };
-  lvk::Holder<lvk::BufferHandle> bufOcclusion = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = sizeof(OcclusionParams),
-      .debugName = "Buffer: occlusion",
-  });
+  lvk::Holder<lvk::BufferHandle> bufOcclusion = createDeviceBuffer(sizeof(OcclusionParams), nullptr, "Buffer: occlusion");
   lvk::Holder<lvk::BufferHandle> bufHiZ; // (recreated on resize)
   struct HiZLevel {
     glm::uvec2 size;
@@ -8409,15 +8261,9 @@ VULKAN_APP_MAIN {
   vec3 prevCameraForward(0.0f);
 
   // SSAO compute pipelines
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineSSAO = ctx->createComputePipeline({
-      .smComp = smSSAOComp,
-      .debugName = "Pipeline: SSAO",
-  });
+  const ComputeProgram pipelineSSAO = createComputeProgram(codeSSAOCompute, "Pipeline: SSAO");
 
-  lvk::Holder<lvk::ComputePipelineHandle> pipelineSSAOBlur = ctx->createComputePipeline({
-      .smComp = smSSAOBlurComp,
-      .debugName = "Pipeline: SSAO blur",
-  });
+  const ComputeProgram pipelineSSAOBlur = createComputeProgram(codeSSAOBlurCompute, "Pipeline: SSAO blur");
 
   // Light/shadow constants
   const mat4 scaleBias = mat4(0.5, 0, 0, 0, 0, 0.5, 0, 0, 0, 0, 1, 0, 0.5, 0.5, 0, 1);
@@ -8489,18 +8335,10 @@ VULKAN_APP_MAIN {
       .data = patchIndices.data(),
       .debugName = "Buffer: terrain patch indices",
   });
-  lvk::Holder<lvk::BufferHandle> bufTerrainNodes = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = kMaxTerrainNodes * sizeof(TerrainNode),
-      .debugName = "Buffer: terrain nodes (camera)",
-  });
-  lvk::Holder<lvk::BufferHandle> bufTerrainNodesShadow = ctx->createBuffer({
-      .usage = lvk::BufferUsageBits_Storage,
-      .storage = lvk::StorageType_Device,
-      .size = kMaxTerrainNodes * sizeof(TerrainNode),
-      .debugName = "Buffer: terrain nodes (shadow)",
-  });
+  lvk::Holder<lvk::BufferHandle> bufTerrainNodes =
+      createDeviceBuffer(kMaxTerrainNodes * sizeof(TerrainNode), nullptr, "Buffer: terrain nodes (camera)");
+  lvk::Holder<lvk::BufferHandle> bufTerrainNodesShadow =
+      createDeviceBuffer(kMaxTerrainNodes * sizeof(TerrainNode), nullptr, "Buffer: terrain nodes (shadow)");
   std::vector<TerrainNode> terrainNodes, terrainNodesShadow;
   terrainNodes.reserve(kMaxTerrainNodes);
   terrainNodesShadow.reserve(kMaxTerrainNodes);
@@ -9098,39 +8936,18 @@ VULKAN_APP_MAIN {
       });
       {
         const lvk::Dimensions dim = {(width + 1) / 2, (height + 1) / 2};
-        auto createCloudTexture = [&](lvk::Format format, const char* debugName) {
-          return ctx->createTexture({
-              .type = lvk::TextureType_2D,
-              .format = format,
-              .dimensions = dim,
-              .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-              .debugName = debugName,
-          });
-        };
-        cloudNew = createCloudTexture(lvk::Format_RGBA_F16, "Texture: clouds");
-        cloudNewDepth = createCloudTexture(lvk::Format_R_F16, "Texture: cloud distance");
+        cloudNew = createStorageTexture(dim, lvk::Format_RGBA_F16, "Texture: clouds");
+        cloudNewDepth = createStorageTexture(dim, lvk::Format_R_F16, "Texture: cloud distance");
         for (uint32_t i = 0; i != 2; i++) {
-          cloudHistory[i] = createCloudTexture(lvk::Format_RGBA_F16, "Texture: clouds (accumulated)");
-          cloudHistoryDepth[i] = createCloudTexture(lvk::Format_R_F16, "Texture: cloud distance (accumulated)");
+          cloudHistory[i] = createStorageTexture(dim, lvk::Format_RGBA_F16, "Texture: clouds (accumulated)");
+          cloudHistoryDepth[i] = createStorageTexture(dim, lvk::Format_R_F16, "Texture: cloud distance (accumulated)");
         }
         cloudHistoryValid = false;
       }
       for (uint32_t i = 0; i != kBloomLevels; i++) {
         const lvk::Dimensions dim = {std::max(width >> (i + 1), 1u), std::max(height >> (i + 1), 1u)};
-        bloomDown[i] = ctx->createTexture({
-            .type = lvk::TextureType_2D,
-            .format = lvk::Format_RGBA_F16,
-            .dimensions = dim,
-            .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-            .debugName = "Texture: bloom (down)",
-        });
-        bloomUp[i] = ctx->createTexture({
-            .type = lvk::TextureType_2D,
-            .format = lvk::Format_RGBA_F16,
-            .dimensions = dim,
-            .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-            .debugName = "Texture: bloom (up)",
-        });
+        bloomDown[i] = createStorageTexture(dim, lvk::Format_RGBA_F16, "Texture: bloom (down)");
+        bloomUp[i] = createStorageTexture(dim, lvk::Format_RGBA_F16, "Texture: bloom (up)");
       }
       msaaColor = ctx->createTexture({
           .type = lvk::TextureType_2D,
@@ -9167,12 +8984,7 @@ VULKAN_APP_MAIN {
           hizLevels.push_back({size, offset});
           offset += size.x * size.y;
         } while (size.x > 1 || size.y > 1);
-        bufHiZ = ctx->createBuffer({
-            .usage = lvk::BufferUsageBits_Storage,
-            .storage = lvk::StorageType_Device,
-            .size = offset * sizeof(float),
-            .debugName = "Buffer: Hi-Z",
-        });
+        bufHiZ = createDeviceBuffer(offset * sizeof(float), nullptr, "Buffer: Hi-Z");
         hizValid = false;
       }
       ssaoDepthPrepass = ctx->createTexture({
@@ -9183,20 +8995,8 @@ VULKAN_APP_MAIN {
           .numMipLevels = 1,
           .debugName = "Texture: SSAO depth prepass",
       });
-      ssaoRaw = ctx->createTexture({
-          .type = lvk::TextureType_2D,
-          .format = lvk::Format_RGBA_F16,
-          .dimensions = {width, height},
-          .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-          .debugName = "Texture: SSAO raw",
-      });
-      ssaoBlurred = ctx->createTexture({
-          .type = lvk::TextureType_2D,
-          .format = lvk::Format_RGBA_F16,
-          .dimensions = {width, height},
-          .usage = lvk::TextureUsageBits_Storage | lvk::TextureUsageBits_Sampled,
-          .debugName = "Texture: SSAO blurred",
-      });
+      ssaoRaw = createStorageTexture({width, height}, lvk::Format_RGBA_F16, "Texture: SSAO raw");
+      ssaoBlurred = createStorageTexture({width, height}, lvk::Format_RGBA_F16, "Texture: SSAO blurred");
     }
 
     // the fly-by: F toggles it; moving the camera (the keys, or the mouse outside the UI) hands the camera back
@@ -9594,7 +9394,7 @@ VULKAN_APP_MAIN {
       };
       buffer.cmdBindComputePipeline(pipelineWind);
       buffer.cmdPushConstants(windParams);
-      buffer.cmdDispatch({(kWindTexSize + 15) / 16, (kWindTexSize + 15) / 16, 1}, {.storageImages = {lvk::TextureHandle(windTexture)}});
+      buffer.cmdDispatch(numGroups(kWindTexSize, kWindTexSize, 16), {.storageImages = {lvk::TextureHandle(windTexture)}});
     }
     markPass("Wind");
 
@@ -9714,7 +9514,7 @@ VULKAN_APP_MAIN {
       buffer.cmdPushConstants(forestPC);
       // the instances and draws of the previous frame may still be read by its draws
       lvk::BufferHandle forestBuffers[] = {bufForestCounters, bufTreeInstances, bufPerFrame, bufOcclusion, bufHiZ};
-      buffer.cmdDispatch({(gridSize + 15) / 16, (gridSize + 15) / 16, 1},
+      buffer.cmdDispatch(numGroups(gridSize, gridSize, 16),
                          {.sampledImages = terrainTextures,
                           .buffers = forestBuffers,
                           .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer |
@@ -9766,7 +9566,7 @@ VULKAN_APP_MAIN {
         pc.size = size;
         pc.extent = extent;
         buffer.cmdPushConstants(pc);
-        buffer.cmdDispatch({(size + 15) / 16, (size + 15) / 16, 1}, {.sampledImages = heights, .storageImages = {out}});
+        buffer.cmdDispatch(numGroups(size, size, 16), {.sampledImages = heights, .storageImages = {out}});
       };
       if (!skyVisibilityReady) {
         buffer.cmdBindComputePipeline(pipelineSkyVisibility);
@@ -9793,14 +9593,14 @@ VULKAN_APP_MAIN {
       } transmittancePC = {texTransmittance.index(), kTransmittanceLutW, kTransmittanceLutH, haze};
       buffer.cmdBindComputePipeline(pipelineTransmittance);
       buffer.cmdPushConstants(transmittancePC);
-      buffer.cmdDispatch({(kTransmittanceLutW + 15) / 16, (kTransmittanceLutH + 15) / 16, 1}, {.storageImages = {texTransmittance}});
+      buffer.cmdDispatch(numGroups(kTransmittanceLutW, kTransmittanceLutH, 16), {.storageImages = {texTransmittance}});
       const struct {
         uint32_t texOut, size, texTransmittance, samp;
         float haze;
       } multiScatPC = {texMultiScat.index(), kMultiScatLutSize, texTransmittance.index(), atmosphereSampler.index(), haze};
       buffer.cmdBindComputePipeline(pipelineMultiScat);
       buffer.cmdPushConstants(multiScatPC);
-      buffer.cmdDispatch({(kMultiScatLutSize + 7) / 8, (kMultiScatLutSize + 7) / 8, 1},
+      buffer.cmdDispatch(numGroups(kMultiScatLutSize, kMultiScatLutSize, 8),
                          {.sampledImages = {texTransmittance}, .storageImages = {texMultiScat}});
     }
     lvk::BufferHandle cloudBuffers[] = {bufClouds};
@@ -9840,7 +9640,7 @@ VULKAN_APP_MAIN {
                  haze};
       buffer.cmdBindComputePipeline(pipelineSkyView);
       buffer.cmdPushConstants(skyPC);
-      buffer.cmdDispatch({(kSkyViewLutW + 15) / 16, (kSkyViewLutH + 15) / 16, 1}, {.sampledImages = luts, .storageImages = {texSkyView}});
+      buffer.cmdDispatch(numGroups(kSkyViewLutW, kSkyViewLutH, 16), {.sampledImages = luts, .storageImages = {texSkyView}});
       const struct {
         mat4 invViewProj;
         vec4 sunDir, cameraPos;
@@ -9869,7 +9669,7 @@ VULKAN_APP_MAIN {
       lvk::TextureHandle aerialSampled[] = {texTransmittance, texMultiScat, texTerrainShadow, texTerrainShadowFar, texCloudShadow};
       buffer.cmdBindComputePipeline(pipelineAerial);
       buffer.cmdPushConstants(aerialPC);
-      buffer.cmdDispatch({(kAerialLutW + 7) / 8, (kAerialLutH + 7) / 8, 1},
+      buffer.cmdDispatch(numGroups(kAerialLutW, kAerialLutH, 8),
                          {.sampledImages = aerialSampled, .storageImages = {texAerial, texAerialT, texSkyShadow}, .buffers = cloudBuffers});
       // the clouds all around for the sky light (lit by the previous frame's sky light)
       if (cloudsEnabled) {
@@ -9933,8 +9733,6 @@ VULKAN_APP_MAIN {
           shadowFramebuffer,
           {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
       {
-        buffer.cmdBindViewport({0.0f, 0.0f, (float)kShadowMapSize, (float)kShadowMapSize, 0.0f, +1.0f});
-        buffer.cmdBindScissorRect({0, 0, kShadowMapSize, kShadowMapSize});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTerrain(pipelineShadowTerrain, bufPerFrameShadow, bufTerrainNodesShadow, (uint32_t)terrainNodesShadow.size());
         drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, std::min(grassRange, grassShadowRange));
@@ -9960,8 +9758,6 @@ VULKAN_APP_MAIN {
             lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
             cacheFramebuffer,
             {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
-        buffer.cmdBindViewport({0.0f, 0.0f, (float)kShadowMapFarSize, (float)kShadowMapFarSize, 0.0f, +1.0f});
-        buffer.cmdBindScissorRect({0, 0, kShadowMapFarSize, kShadowMapFarSize});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadowFar, 2);
         buffer.cmdEndRendering();
@@ -9977,8 +9773,6 @@ VULKAN_APP_MAIN {
                                shadowFarFramebuffer,
                                {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
       {
-        buffer.cmdBindViewport({0.0f, 0.0f, (float)kShadowMapFarSize, (float)kShadowMapFarSize, 0.0f, +1.0f});
-        buffer.cmdBindScissorRect({0, 0, kShadowMapFarSize, kShadowMapFarSize});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTrees(buffer, bufPerFrameShadowFar, pipelineShadowStem, pipelineShadowLeaf, 1, false);
         drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadowFar, false); // its shadow out to the far cascade
@@ -10003,8 +9797,6 @@ VULKAN_APP_MAIN {
                                depthFB,
                                {.sampledImages = terrainTextures});
       {
-        buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
-        buffer.cmdBindScissorRect({0, 0, width, height});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
         // the nearest first: the depth test rejects more of what is behind
         drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf, 0);
@@ -10037,7 +9829,7 @@ VULKAN_APP_MAIN {
       lvk::BufferHandle cloudMarchBuffers[] = {bufClouds, bufSkyLight};
       buffer.cmdBindComputePipeline(pipelineClouds);
       buffer.cmdPushConstants(cloudPC);
-      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
+      buffer.cmdDispatch(numGroups(cw, ch, 8),
                          {.sampledImages = cloudSampled, .storageImages = {cloudNew, cloudNewDepth}, .buffers = cloudMarchBuffers});
       const struct {
         mat4 prevViewProj, invViewProj;
@@ -10060,7 +9852,7 @@ VULKAN_APP_MAIN {
       lvk::TextureHandle temporalSampled[] = {cloudNew, cloudNewDepth, cloudHistory[cloudParity], cloudHistoryDepth[cloudParity]};
       buffer.cmdBindComputePipeline(pipelineCloudTemporal);
       buffer.cmdPushConstants(temporalPC);
-      buffer.cmdDispatch({(cw + 7) / 8, (ch + 7) / 8, 1},
+      buffer.cmdDispatch(numGroups(cw, ch, 8),
                          {.sampledImages = temporalSampled, .storageImages = {cloudHistory[cloudCur], cloudHistoryDepth[cloudCur]}});
       cloudParity = cloudCur;
       cloudHistoryValid = true;
@@ -10102,7 +9894,7 @@ VULKAN_APP_MAIN {
         };
         buffer.cmdBindComputePipeline(pipelineSSAO);
         buffer.cmdPushConstants(ssaoPC);
-        buffer.cmdDispatch({(width + 15) / 16, (height + 15) / 16, 1});
+        buffer.cmdDispatch(numGroups(width, height, 16));
       }
 
       // 7. SSAO blur (reads ssaoRaw as sampled texture, writes ssaoBlurred as storage)
@@ -10123,7 +9915,7 @@ VULKAN_APP_MAIN {
         };
         buffer.cmdBindComputePipeline(pipelineSSAOBlur);
         buffer.cmdPushConstants(blurPC);
-        buffer.cmdDispatch({(width + 15) / 16, (height + 15) / 16, 1});
+        buffer.cmdDispatch(numGroups(width, height, 16));
       }
       markPass("SSAO");
     }
@@ -10166,8 +9958,6 @@ VULKAN_APP_MAIN {
           framebuffer,
           {.sampledImages = {mainSampled.data(), mainSampled.size()}, .buffers = mainBuffers});
       {
-        buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
-        buffer.cmdBindScissorRect({0, 0, width, height});
         // what the depth prepass has not drawn: in front of it, it hides its samples from the equal depth test below
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
         drawAirplane(buffer, pipelineAirplane, bufPerFrame, false);
@@ -10237,7 +10027,7 @@ VULKAN_APP_MAIN {
         } bloomPC = {in.index(), add.index(), out.index(), atmosphereSampler.index(), w, h, mode};
         buffer.cmdPushConstants(bloomPC);
         lvk::TextureHandle sampled[] = {in, add.valid() ? add : in};
-        buffer.cmdDispatch({(w + 7) / 8, (h + 7) / 8, 1}, {.sampledImages = sampled, .storageImages = {out}});
+        buffer.cmdDispatch(numGroups(w, h, 8), {.sampledImages = sampled, .storageImages = {out}});
       };
       buffer.cmdBindComputePipeline(pipelineBloom);
       for (uint32_t i = 0; i != kBloomLevels; i++)
@@ -10272,8 +10062,7 @@ VULKAN_APP_MAIN {
             .samp = ssaoSampler.index(),
         };
         buffer.cmdPushConstants(hizPC);
-        buffer.cmdDispatch({(hizPC.dstSize.x + 15) / 16, (hizPC.dstSize.y + 15) / 16, 1},
-                           {.sampledImages = hizSampled, .buffers = hizBuffers});
+        buffer.cmdDispatch(numGroups(hizPC.dstSize.x, hizPC.dstSize.y, 16), {.sampledImages = hizSampled, .buffers = hizBuffers});
       }
       hizValid = true;
     }
@@ -10294,10 +10083,7 @@ VULKAN_APP_MAIN {
                                framebuffer,
                                {.sampledImages = postSampled});
       {
-        buffer.cmdBindViewport({0.0f, 0.0f, (float)width, (float)height, 0.0f, +1.0f});
-        buffer.cmdBindScissorRect({0, 0, width, height});
         buffer.cmdBindRenderPipeline(pipelinePost);
-        buffer.cmdBindDepthState({});
         const struct {
           uint32_t texHDR, samp, texBloom;
           float bloom, fade, letterbox;
