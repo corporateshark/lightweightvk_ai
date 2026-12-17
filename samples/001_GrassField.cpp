@@ -2669,6 +2669,8 @@ layout(push_constant) uniform constants {
   uint texTransmittance;
   uint sampAtmosphere;
   uint texDepth; // the depth prepass (full resolution, reversed-Z): the clouds end at the scene; ~0u = none
+  int phaseX;    // the pixel of every 2x2 marched this frame (not in the panorama)
+  int phaseY;
 } pc;
 
 %ATMOSPHERE_FUNC%
@@ -2777,9 +2779,18 @@ vec4 cirrus(Clouds c, vec3 ro, vec3 rd, vec3 sunDir, vec3 skyAbove, vec3 skyBelo
 }
 
 void main() {
+#ifdef CLOUD_PANORAMA
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 outXY = xy;
   if (xy.x >= int(pc.width) || xy.y >= int(pc.height))
     return;
+#else
+  // a quarter of the pixels each frame, one of every 2x2 (the temporal pass fills in the others from the history)
+  ivec2 outXY = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(outXY, imageSize(kTextures2DOut[pc.texOut]))))
+    return;
+  ivec2 xy = min(outXY * 2 + ivec2(pc.phaseX, pc.phaseY), ivec2(pc.width, pc.height) - 1);
+#endif
   Clouds c = pc.clouds;
   vec2 uv = (vec2(xy) + 0.5) / vec2(pc.width, pc.height);
 #ifdef CLOUD_PANORAMA
@@ -2926,16 +2937,17 @@ void main() {
       T *= ci.a;
     }
   }
-  imageStore(kTextures2DOut[pc.texOut], xy, vec4(L, T));
+  imageStore(kTextures2DOut[pc.texOut], outXY, vec4(L, T));
 #ifndef CLOUD_PANORAMA
   float depth = T < 0.999 ? tSum / (1.0 - T) : (t1 > t0 ? 0.5 * (t0 + t1) : 50000.0);
-  imageStore(kTextures2DOutR[pc.texOutDepth], xy, vec4(depth * 0.001));
+  imageStore(kTextures2DOutR[pc.texOutDepth], outXY, vec4(depth * 0.001));
 #endif
 }
 )";
 
-// Clouds: temporal accumulation. The new samples (jittered every frame) blend with the history reprojected at the
-// clouds' distance, clamped to the neighborhood of the new samples
+// Clouds: temporal accumulation. The new samples (jittered every frame, one for every 2x2 pixels, each pixel in turn) blend
+// with the history reprojected at the clouds' distance, clamped to the neighborhood of the new samples; the pixels without a
+// new sample keep the clamped history (or, without one, the new samples upsampled)
 const char* codeCloudTemporalCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
@@ -2947,7 +2959,7 @@ layout(push_constant) uniform constants {
   mat4 prevViewProj; // the previous frame: camera-relative world -> clip
   mat4 invViewProj;  // this frame: clip -> camera-relative world
   vec4 cameraDelta;  // xyz = camera position - the previous one, w = weight of the history (0 = none)
-  uint texNew;
+  uint texNew;       // a quarter of the pixels: the new sample of every 2x2
   uint texNewDepth;
   uint texHistory;
   uint texHistoryDepth;
@@ -2956,36 +2968,73 @@ layout(push_constant) uniform constants {
   uint width;
   uint height;
   uint samp;
+  int phaseX; // the pixel of every 2x2 marched this frame
+  int phaseY;
 } pc;
+
+vec4 fetchNew(uint tex, ivec2 q) {
+  return texelFetch(nonuniformEXT(sampler2D(kTextures2D[tex], kSamplers[pc.samp])), q, 0);
+}
+
+// the history resampled with a Catmull-Rom filter in 5 bilinear taps (a bilinear one blurs the clouds a little more every frame
+// a pixel keeps its history)
+vec4 sampleHistory(vec2 uv) {
+  vec2 size = vec2(textureBindlessSize2D(pc.texHistory));
+  vec2 pos = uv * size;
+  vec2 center = floor(pos - 0.5) + 0.5;
+  vec2 f = pos - center;
+  vec2 w0 = f * (-0.5 + f * (1.0 - 0.5 * f));
+  vec2 w1 = 1.0 + f * f * (-2.5 + 1.5 * f);
+  vec2 w2 = f * (0.5 + f * (2.0 - 1.5 * f));
+  vec2 w3 = f * f * (-0.5 + 0.5 * f);
+  vec2 w12 = w1 + w2;
+  vec2 uv0 = (center - 1.0) / size;
+  vec2 uv12 = (center + w2 / w12) / size;
+  vec2 uv3 = (center + 2.0) / size;
+  vec4 sum = textureBindless2DLod(pc.texHistory, pc.samp, vec2(uv12.x, uv0.y), 0.0) * (w12.x * w0.y) +
+             textureBindless2DLod(pc.texHistory, pc.samp, vec2(uv0.x, uv12.y), 0.0) * (w0.x * w12.y) +
+             textureBindless2DLod(pc.texHistory, pc.samp, uv12, 0.0) * (w12.x * w12.y) +
+             textureBindless2DLod(pc.texHistory, pc.samp, vec2(uv3.x, uv12.y), 0.0) * (w3.x * w12.y) +
+             textureBindless2DLod(pc.texHistory, pc.samp, vec2(uv12.x, uv3.y), 0.0) * (w12.x * w3.y);
+  return sum / (w12.x * w0.y + w0.x * w12.y + w12.x * w12.y + w3.x * w12.y + w12.x * w3.y);
+}
 
 void main() {
   ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
   if (xy.x >= int(pc.width) || xy.y >= int(pc.height))
     return;
-  vec4 cur = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texNew], kSamplers[pc.samp])), xy, 0);
-  float depth = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texNewDepth], kSamplers[pc.samp])), xy, 0).r;
-  vec4 lo = cur, hi = cur;
-  for (int y = -1; y <= 1; y++)
-    for (int x = -1; x <= 1; x++) {
-      vec4 n = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texNew], kSamplers[pc.samp])),
-                          clamp(xy + ivec2(x, y), ivec2(0), ivec2(pc.width - 1, pc.height - 1)), 0);
+  ivec2 phase = ivec2(pc.phaseX, pc.phaseY);
+  ivec2 newSize = textureBindlessSize2D(pc.texNew);
+  // the new sample nearest to this pixel (the samples are at 2 * q + phase)
+  ivec2 q = clamp((xy - phase + 1) >> 1, ivec2(0), newSize - 1);
+  bool isFresh = all(equal(q * 2 + phase, xy));
+  // the history is clamped to the new samples around the pixel: the 3x3 around a new one, the 2x2 between them elsewhere
+  vec2 newUv = (vec2(xy - phase) * 0.5 + 0.5) / vec2(newSize);
+  ivec2 first = isFresh ? q - 1 : ivec2(floor(newUv * vec2(newSize) - 0.5));
+  int span = isFresh ? 3 : 2;
+  vec4 lo = vec4(1e9), hi = vec4(-1e9);
+  for (int y = 0; y != span; y++)
+    for (int x = 0; x != span; x++) {
+      vec4 n = fetchNew(pc.texNew, clamp(first + ivec2(x, y), ivec2(0), newSize - 1));
       lo = min(lo, n);
       hi = max(hi, n);
     }
+  vec4 cur = isFresh ? fetchNew(pc.texNew, q) : textureBindless2DLod(pc.texNew, pc.samp, newUv, 0.0);
+  float depth = isFresh ? fetchNew(pc.texNewDepth, q).r : textureBindless2DLod(pc.texNewDepth, pc.samp, newUv, 0.0).r;
   vec4 result = cur;
   float resultDepth = depth;
   if (pc.cameraDelta.w > 0.0) {
     vec2 uv = (vec2(xy) + 0.5) / vec2(pc.width, pc.height);
-    vec4 q = pc.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
-    vec3 pos = normalize(q.xyz / q.w) * (depth * 1000.0) + pc.cameraDelta.xyz;
+    vec4 dir = pc.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, 1.0, 1.0);
+    vec3 pos = normalize(dir.xyz / dir.w) * (depth * 1000.0) + pc.cameraDelta.xyz;
     vec4 clip = pc.prevViewProj * vec4(pos, 1.0);
     if (clip.w > 0.0) {
       vec2 prev = vec2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
       if (all(greaterThanEqual(prev, vec2(0.0))) && all(lessThanEqual(prev, vec2(1.0)))) {
-        vec4 h = textureBindless2DLod(pc.texHistory, pc.samp, prev, 0.0);
+        vec4 h = clamp(sampleHistory(prev), lo, hi);
         float hd = textureBindless2DLod(pc.texHistoryDepth, pc.samp, prev, 0.0).r;
-        result = mix(cur, clamp(h, lo, hi), pc.cameraDelta.w);
-        resultDepth = mix(depth, hd, pc.cameraDelta.w);
+        result = isFresh ? mix(cur, h, pc.cameraDelta.w) : h;
+        resultDepth = isFresh ? mix(depth, hd, pc.cameraDelta.w) : hd;
       }
     }
   }
@@ -9138,8 +9187,9 @@ VULKAN_APP_MAIN {
       });
       {
         const lvk::Dimensions dim = {(width + 1) / 2, (height + 1) / 2};
-        cloudNew = createStorageTexture(dim, lvk::Format_RGBA_F16, "Texture: clouds");
-        cloudNewDepth = createStorageTexture(dim, lvk::Format_R_F16, "Texture: cloud distance");
+        const lvk::Dimensions dimNew = {(dim.width + 1) / 2, (dim.height + 1) / 2}; // one of every 2x2 marched each frame
+        cloudNew = createStorageTexture(dimNew, lvk::Format_RGBA_F16, "Texture: clouds");
+        cloudNewDepth = createStorageTexture(dimNew, lvk::Format_R_F16, "Texture: cloud distance");
         for (uint32_t i = 0; i != 2; i++) {
           cloudHistory[i] = createStorageTexture(dim, lvk::Format_RGBA_F16, "Texture: clouds (accumulated)");
           cloudHistoryDepth[i] = createStorageTexture(dim, lvk::Format_R_F16, "Texture: cloud distance (accumulated)");
@@ -9812,6 +9862,7 @@ VULKAN_APP_MAIN {
       uint64_t clouds, skyLight;
       uint32_t texOut, texOutDepth, width, height, texTransmittance, sampAtmosphere;
       uint32_t texDepth = ~0u;
+      int32_t phaseX = 0, phaseY = 0;
     };
     if (cloudsEnabled) {
       const struct {
@@ -10013,6 +10064,9 @@ VULKAN_APP_MAIN {
     // Clouds: new samples, then accumulated with the history; after the depth prepass, so that the march ends at the scene
     if (cloudsEnabled) {
       const uint32_t cw = (width + 1) / 2, ch = (height + 1) / 2;
+      // the pixel of every 2x2 marched this frame: all four in turn, diagonally first
+      const glm::ivec2 kPhases[] = {glm::ivec2(0, 0), glm::ivec2(1, 1), glm::ivec2(1, 0), glm::ivec2(0, 1)};
+      const glm::ivec2 phase = kPhases[cloudFrame % 4];
       const CloudMarchPC cloudPC = {
           .invViewProj = perFrame.invViewProj,
           .cameraPos = vec4(cameraPos, float(cloudFrame++ % 1024)),
@@ -10026,21 +10080,24 @@ VULKAN_APP_MAIN {
           .texTransmittance = texTransmittance.index(),
           .sampAtmosphere = atmosphereSampler.index(),
           .texDepth = ssaoDepthPrepass.index(),
+          .phaseX = phase.x,
+          .phaseY = phase.y,
       };
       lvk::TextureHandle cloudSampled[] = {texCloudShape, texCloudDetail, texTransmittance, ssaoDepthPrepass};
       lvk::BufferHandle cloudMarchBuffers[] = {bufClouds, bufSkyLight};
       buffer.cmdBindComputePipeline(pipelineClouds);
       buffer.cmdPushConstants(cloudPC);
-      buffer.cmdDispatch(numGroups(cw, ch, 8),
+      buffer.cmdDispatch(numGroups((cw + 1) / 2, (ch + 1) / 2, 8),
                          {.sampledImages = cloudSampled, .storageImages = {cloudNew, cloudNewDepth}, .buffers = cloudMarchBuffers});
       const struct {
         mat4 prevViewProj, invViewProj;
         vec4 cameraDelta;
         uint32_t texNew, texNewDepth, texHistory, texHistoryDepth, texOut, texOutDepth, width, height, samp;
+        int32_t phaseX, phaseY;
       } temporalPC = {
           .prevViewProj = prevViewProjRel,
           .invViewProj = perFrame.invViewProj,
-          .cameraDelta = vec4(cameraPos - prevCameraPos, cloudHistoryValid ? 0.9f : 0.0f),
+          .cameraDelta = vec4(cameraPos - prevCameraPos, cloudHistoryValid ? 0.8f : 0.0f),
           .texNew = cloudNew.index(),
           .texNewDepth = cloudNewDepth.index(),
           .texHistory = cloudHistory[cloudParity].index(),
@@ -10050,6 +10107,8 @@ VULKAN_APP_MAIN {
           .width = cw,
           .height = ch,
           .samp = atmosphereSampler.index(),
+          .phaseX = phase.x,
+          .phaseY = phase.y,
       };
       lvk::TextureHandle temporalSampled[] = {cloudNew, cloudNewDepth, cloudHistory[cloudParity], cloudHistoryDepth[cloudParity]};
       buffer.cmdBindComputePipeline(pipelineCloudTemporal);
