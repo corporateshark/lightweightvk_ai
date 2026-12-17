@@ -410,14 +410,47 @@ float sampleSSAO() {
 }
 )";
 
+// Shared GLSL: the main pass resolves exposed radiance compressed to [0..1) (Reinhard on the max channel), so the MSAA
+// resolve averages perceptually; the passes after it decode it (injected as %RESOLVE_FUNC%)
+const char* codeResolveFunc = R"(
+#ifndef RESOLVE_FUNC_GLSL
+#define RESOLVE_FUNC_GLSL
+vec3 encodeResolved(vec3 x) {
+  return x / (1.0 + max(x.r, max(x.g, x.b)));
+}
+
+vec3 decodeResolved(vec3 y) {
+  return y / max(1.0 - max(y.r, max(y.g, y.b)), 1e-3);
+}
+#endif
+)";
+
+// Shared GLSL: the bindless textures and samplers, with LightweightVK's helpers, for the stages other than fragment
+// shaders (LightweightVK declares them in fragment shaders itself; injected as %BINDLESS%)
+const char* codeBindless = R"(
+#ifndef BINDLESS_GLSL
+#define BINDLESS_GLSL
+layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
+layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+
+vec4 textureBindless2DLod(uint textureid, uint samplerid, vec2 uv, float lod) {
+  return textureLod(nonuniformEXT(sampler2D(kTextures2D[textureid], kSamplers[samplerid])), uv, lod);
+}
+
+ivec2 textureBindlessSize2D(uint textureid) {
+  return textureSize(nonuniformEXT(sampler2D(kTextures2D[textureid], kSamplers[0])), 0); // any sampler (0: the default)
+}
+#endif
+)";
+
 // Shared GLSL: wind texture lookup for vertex/compute shaders (injected as %WIND_FUNC%)
 const char* codeWindFunc = R"(
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 
 vec2 sampleWind(PerFrame pf, vec2 xz) {
   vec2 uv = xz / 128.0; // the wind texture is periodic and tiles the world every 128 m
-  return textureLod(nonuniformEXT(sampler2D(kTextures2D[pf.windTex], kSamplers[pf.windSamp])), uv, 0.0).xy;
+  return textureBindless2DLod(pf.windTex, pf.windSamp, uv, 0.0).xy;
 }
 )";
 
@@ -830,8 +863,37 @@ float fbmValue(vec2 p, int octaves) {
 #endif
 )";
 
+// Shared GLSL: the maps of the terrain, near and far (injected as %TERRAIN_MAP%); needs %CONSTS% and kTextures2D[],
+// kSamplers[] (fragment shaders) or %BINDLESS%
+const char* codeTerrainMap = R"(
+#ifndef TERRAIN_MAP_GLSL
+#define TERRAIN_MAP_GLSL
+// 0 = near map, 1 = far map
+float terrainFarBlend(vec2 p) {
+  return smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, max(abs(p.x), abs(p.y)));
+}
+
+// the mip levels of the near and far maps for a footprint (m)
+vec2 terrainLod(float footprint) {
+  return max(log2(footprint / vec2(kNearTexel, kFarTexel)), 0.0);
+}
+
+// the near map covers the world, the far map the far heightfield around it
+vec4 terrainMap(uint texNear, uint texFar, uint samp, vec2 p, vec2 lod) {
+  float t = terrainFarBlend(p);
+  vec4 a = vec4(0.0);
+  if (t < 1.0)
+    a = textureBindless2DLod(texNear, samp, p / (2.0 * kWorldHalf) + 0.5, lod.x);
+  if (t > 0.0)
+    a = mix(a, textureBindless2DLod(texFar, samp, p / (2.0 * kFarHalf) + 0.5, lod.y), t);
+  return a;
+}
+#endif
+)";
+
 // Shared GLSL: terrain sampling (injected as %TERRAIN_FUNC%); needs %CONSTS%, %HASH_FUNC%, kTextures2D[], kSamplers[] and pc.perFrame
 const char* codeTerrainFunc = R"(
+%TERRAIN_MAP%
 // procedural detail below the heightmap resolution (wavelengths 16, 8 and 4 m), faded out where the mesh is too coarse
 float terrainDetail(vec2 p, float spacing) {
   float h = 0.0;
@@ -847,7 +909,7 @@ float terrainDetail(vec2 p, float spacing) {
 }
 
 float heightTexel(uint tex, vec2 uv, float mip) {
-  return textureLod(nonuniformEXT(sampler2D(kTextures2D[tex], kSamplers[pc.perFrame.sampTerrain])), uv, mip).r;
+  return textureBindless2DLod(tex, pc.perFrame.sampTerrain, uv, mip).r;
 }
 
 // cubic B-spline filtering from 4 bilinear taps at an integer mip level
@@ -878,11 +940,6 @@ float heightMap(uint tex, vec2 uv, float mip, float size) {
   return h;
 }
 
-// 0 = near heightmap, 1 = far heightmap
-float terrainFarBlend(vec2 p) {
-  return smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, max(abs(p.x), abs(p.y)));
-}
-
 // terrain height for a mesh with the given vertex spacing: coarser meshes see smoother (prefiltered) heights
 float terrainHeight(vec2 p, float spacing) {
   float t = terrainFarBlend(p);
@@ -895,15 +952,7 @@ float terrainHeight(vec2 p, float spacing) {
 }
 
 vec4 terrainSample(uint texNear, uint texFar, vec2 p, float footprint) {
-  float t = terrainFarBlend(p);
-  vec4 a = vec4(0.0);
-  if (t < 1.0)
-    a = textureLod(nonuniformEXT(sampler2D(kTextures2D[texNear], kSamplers[pc.perFrame.sampTerrain])),
-                   p / (2.0 * kWorldHalf) + 0.5, max(log2(footprint / kNearTexel), 0.0));
-  if (t > 0.0)
-    a = mix(a, textureLod(nonuniformEXT(sampler2D(kTextures2D[texFar], kSamplers[pc.perFrame.sampTerrain])),
-                          p / (2.0 * kFarHalf) + 0.5, max(log2(footprint / kFarTexel), 0.0)), t);
-  return a;
+  return terrainMap(texNear, texFar, pc.perFrame.sampTerrain, p, terrainLod(footprint));
 }
 
 // r = curvature (0.5 = flat, > 0.5 = concave), g = canopy cover, b = rock breakup, a = tan(slope) / 4
@@ -1035,7 +1084,7 @@ void main() {
 const char* codeTerrainGenCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
+%BINDLESS%
 layout (set = 0, binding = 2, r32f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -1144,8 +1193,7 @@ void main() {
 const char* codeTerrainAttribCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba8) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -1245,8 +1293,7 @@ invariant gl_Position; // the depth prepass and the main pass get the same depth
 layout (location=0) out vec3 v_WorldPos;
 layout (location=1) out vec4 v_ShadowCoords;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 
 %PER_FRAME%
 
@@ -1389,7 +1436,7 @@ vec3 meadowBump(vec2 p, vec3 N, float footprint) {
 // the wind over the fields: the gusts the blades bend in (the wind texture) under slower, larger gust fronts traveling
 // downwind (they break the wind texture's 128 m period); 0 = calm, 1 = a strong gust
 float windGust(vec2 p) {
-  vec2 w = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.windTex], kSamplers[pc.perFrame.windSamp])), p / 128.0, 0.0).xy;
+  vec2 w = textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, p / 128.0, 0.0).xy;
   float strength = length(w);
   vec2 dir = strength > 1e-3 ? w / strength : vec2(1.0, 0.0);
   float t = pc.perFrame.time;
@@ -1569,7 +1616,7 @@ float miePhase(float c) {
 }
 
 vec3 sampleLut(uint tex, uint samp, vec2 uv) {
-  return textureLod(nonuniformEXT(sampler2D(kTextures2D[tex], kSamplers[samp])), uv, 0.0).rgb;
+  return textureBindless2DLod(tex, samp, uv, 0.0).rgb;
 }
 
 // transmittance LUT parameterization (Bruneton 2017)
@@ -1652,8 +1699,7 @@ float cameraRadius(vec3 cameraPos) {
 const char* codeTransmittanceLutCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -1691,8 +1737,7 @@ void main() {
 const char* codeMultiScatLutCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -1769,8 +1814,7 @@ void main() {
 const char* codeSkyViewLutCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -1828,9 +1872,7 @@ void main() {
 const char* codeAerialLutCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
-layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform image3D kTextures3DInOut[];
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
@@ -1859,20 +1901,14 @@ layout(push_constant) uniform constants {
 %CONSTS%
 %ATMOSPHERE_FUNC%
 %CLOUD_FUNC%
+%TERRAIN_MAP%
 
 // see terrainShadow(): softer, the froxels are large
 float sunVisibility(vec3 p) {
   float d = max(abs(p.x), abs(p.z));
   if (d > kFarHalf)
     return 1.0;
-  float b = smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, d);
-  vec2 s = vec2(0.0);
-  if (b < 1.0)
-    s = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texTerrainShadow], kSamplers[pc.sampTerrain])),
-                   p.xz / (2.0 * kWorldHalf) + 0.5, 0.0).rg;
-  if (b > 0.0)
-    s = mix(s, textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texTerrainShadowFar], kSamplers[pc.sampTerrain])),
-                          p.xz / (2.0 * kFarHalf) + 0.5, 0.0).rg, b);
+  vec2 s = terrainMap(pc.texTerrainShadow, pc.texTerrainShadowFar, pc.sampTerrain, p.xz, vec2(0.0)).rg;
   float w = 5.0 + 0.0047 * s.y;
   return smoothstep(-w, w, p.y - s.x);
 }
@@ -1984,6 +2020,11 @@ float cloudShape(Clouds c, vec3 p, float h, vec2 weather) {
 // the mean erosion of cloudDetail(): the density without the detail, density() and verticalDepth()
 const float kCloudErosion = 0.2;
 
+// the shape after the erosion, without the detail noise: the coarse density [0..1]
+float erodedShape(float shape) {
+  return clamp((shape - kCloudErosion) * 6.0 / (1.0 - kCloudErosion), 0.0, 1.0);
+}
+
 // the shape eroded by the billows and the detail noise: the density [0..1]. Rising thermals pile up as puffs (cauliflower):
 // round billows of 150-500 m on the tops and the flanks (cellular noise: 1 at the puffs' centers), with finer puffs on
 // them; the base is flat and ragged instead (the inverted noise: wisps)
@@ -2008,7 +2049,7 @@ float cloudShadow(Clouds c, vec3 p, vec3 sunDir) {
     return 1.0;
   vec3 q = p + sunDir * (max(c.layer.x - p.y, 0.0) / max(sunDir.y, 0.02));
   vec2 uv = (q.xz - c.shadow.xy) / (2.0 * c.shadow.z) + 0.5;
-  float tau = textureLod(nonuniformEXT(sampler2D(kTextures2D[c.texShadow], kSamplers[c.sampClamp])), uv, 0.0).r;
+  float tau = textureBindless2DLod(c.texShadow, c.sampClamp, uv, 0.0).r;
   tau *= clamp((c.layer.y - p.y) / (c.layer.y - c.layer.x), 0.0, 1.0);
   tau *= 1.0 - smoothstep(0.45, 0.5, max(abs(uv.x - 0.5), abs(uv.y - 0.5)));
   return exp(-tau);
@@ -2020,16 +2061,10 @@ float cloudShadow(Clouds c, vec3 p, vec3 sunDir) {
 const char* codeLandscapeFunc = R"(
 #ifndef LANDSCAPE_FUNC_GLSL
 #define LANDSCAPE_FUNC_GLSL
-// a map of the landscape: the near map covers the world, the far map the far heightfield around it
+%TERRAIN_MAP%
+// a map of the landscape, full resolution
 vec4 landscapeMap(uint texNear, uint texFar, vec2 p) {
-  float t = smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, max(abs(p.x), abs(p.y)));
-  vec4 a = vec4(0.0);
-  if (t < 1.0)
-    a = textureLod(nonuniformEXT(sampler2D(kTextures2D[texNear], kSamplers[pc.perFrame.sampTerrain])), p / (2.0 * kWorldHalf) + 0.5, 0.0);
-  if (t > 0.0)
-    a = mix(a, textureLod(nonuniformEXT(sampler2D(kTextures2D[texFar], kSamplers[pc.perFrame.sampTerrain])),
-                          p / (2.0 * kFarHalf) + 0.5, 0.0), t);
-  return a;
+  return terrainMap(texNear, texFar, pc.perFrame.sampTerrain, p, vec2(0.0));
 }
 #endif
 )";
@@ -2045,6 +2080,7 @@ const char* codeAerialFunc = R"(
 %CONSTS%
 %ATMOSPHERE_FUNC%
 %CLOUD_FUNC%
+%RESOLVE_FUNC%
 
 // the diffuse transmittance of a leaf relative to its diffuse reflectance (the albedo): PROSPECT / LOPEX spectra in
 // linear sRGB give a transmittance of (0.079, 0.119, 0.000) for a diffuse reflectance of ~(0.06, 0.1, 0.015) (the
@@ -2080,10 +2116,15 @@ float canopyAbove(float lai, float cover, float heightAboveGround) {
   return lai * cover * (1.0 - smoothstep(4.0, 20.0, heightAboveGround));
 }
 
-float skyVisibility(vec3 p, float lai) {
+// the leaf area index of the forest above p (the maps looked up once, for both the sky and the sun)
+float canopyLaiAbove(vec3 p, float lai) {
   float ground = landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r;
   float cover = landscapeMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, p.xz).g;
-  return skyVisibility(p) * exp(-0.8 * canopyAbove(lai, cover, p.y - ground));
+  return canopyAbove(lai, cover, p.y - ground);
+}
+
+float skyVisibility(vec3 p, float lai) {
+  return skyVisibility(p) * exp(-0.8 * canopyLaiAbove(p, lai));
 }
 
 // the sunlight through the crowns of the forest around, the same turbid medium (G = 0.5) along the sun's slanted path: the
@@ -2098,13 +2139,6 @@ float canopySunlightMean(float laiAbove) {
 float canopySunlight(float laiAbove, float w) {
   const float kClumping = 0.3;
   return mix(exp(-0.5 * kClumping * laiAbove / max(normalize(pc.perFrame.lightDir.xyz).y, 0.05)), 1.0, w);
-}
-
-// the leaf area index of the forest above p (the maps looked up once, for both the sky and the sun)
-float canopyLaiAbove(vec3 p, float lai) {
-  float ground = landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r;
-  float cover = landscapeMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, p.xz).g;
-  return canopyAbove(lai, cover, p.y - ground);
 }
 
 // ... seen from a point of a forest tree's crown (rel = its height in the crown: 0 at the base, 1 at the top): the
@@ -2145,16 +2179,14 @@ float crownSunStatistics(float crownAO) {
 float canopySunlight(vec3 p, float lai, float w) {
   if (w >= 1.0)
     return 1.0;
-  float ground = landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r;
-  float cover = landscapeMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, p.xz).g;
-  return canopySunlight(canopyAbove(lai, cover, p.y - ground), w);
+  return canopySunlight(canopyLaiAbove(p, lai), w);
 }
 
 // sunlight reaching a point (irradiance on a surface facing the sun): gone once the sun sets behind the planet or the
 // mountains
 vec3 sunIrradiance(vec3 worldPos) {
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
-  float r = kRb + max(worldPos.y * 0.001, 0.002);
+  float r = cameraRadius(worldPos);
   float horizon = -sqrt(max(1.0 - kRb * kRb / (r * r), 0.0));
   vec3 T = sampleLut(pc.perFrame.texTransmittance, pc.perFrame.sampAtmosphere, transmittanceUv(r, L.y));
   Clouds clouds = pc.perFrame.clouds;
@@ -2263,8 +2295,7 @@ vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
   // the landscape stays below the cloud base: the clouds are between the camera and the surface only from above
   if (pc.perFrame.cameraPos.y > pc.perFrame.clouds.layer.x)
     x = cloudsInFront(x, uv);
-  x *= pc.perFrame.skyLight.exposure.x;
-  return x / (1.0 + max(x.r, max(x.g, x.b)));
+  return encodeResolved(x * pc.perFrame.skyLight.exposure.x);
 }
 #endif // AERIAL_FUNC_GLSL
 )";
@@ -2274,8 +2305,7 @@ vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
 const char* codeSkyLightCompute = R"(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 
 layout(std430, buffer_reference) writeonly buffer SkyLightOut {
   vec4 sh[9];
@@ -2339,7 +2369,7 @@ void main() {
     vec3 L = sampleLut(pc.texSkyView, pc.samp, skyViewUv(ground, d.y, dot(dH, sunH), r));
     if (pc.texClouds != ~0u && !ground) {
       vec2 uv = vec2(atan(d.z, d.x) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI);
-      vec4 cloud = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texClouds], kSamplers[pc.samp])), uv, 0.0);
+      vec4 cloud = textureBindless2DLod(pc.texClouds, pc.samp, uv, 0.0);
       L = L * cloud.a + cloud.rgb;
     }
     float y[9];
@@ -2392,8 +2422,7 @@ void main() {
 const char* codeTerrainLightCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 #ifdef SKY_VISIBILITY
 layout (set = 0, binding = 2, r8) uniform writeonly image2D kTextures2DOut[];
 #else
@@ -2411,18 +2440,11 @@ layout(push_constant) uniform constants {
 } pc;
 
 %CONSTS%
+%TERRAIN_MAP%
 
 // bilinear heights, prefiltered to the footprint
 float coarseHeight(vec2 p, float footprint) {
-  float t = smoothstep(kWorldHalf - kTerrainBlendWidth, kWorldHalf - 16.0 * kNearTexel, max(abs(p.x), abs(p.y)));
-  float h = 0.0;
-  if (t < 1.0)
-    h = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHeight], kSamplers[pc.samp])), p / (2.0 * kWorldHalf) + 0.5,
-                   max(log2(footprint / kNearTexel), 0.0)).r;
-  if (t > 0.0)
-    h = mix(h, textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHeightFar], kSamplers[pc.samp])), p / (2.0 * kFarHalf) + 0.5,
-                          max(log2(footprint / kFarTexel), 0.0)).r, t);
-  return h;
+  return terrainMap(pc.texHeight, pc.texHeightFar, pc.samp, p, terrainLod(footprint)).r;
 }
 
 void main() {
@@ -2573,9 +2595,7 @@ void main() {
 const char* codeCloudShadowCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, r16f) uniform writeonly image2D kTextures2DOut[];
 
 %CLOUD_PARAMS%
@@ -2629,9 +2649,7 @@ void main() {
 const char* codeCloudCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 0) uniform texture3D kTextures3D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform writeonly image2D kTextures2DOut[];
 layout (set = 0, binding = 2, r16f) uniform writeonly image2D kTextures2DOutR[];
 
@@ -2682,7 +2700,7 @@ float density(Clouds c, vec3 p, float thickness, bool detail) {
   float shape = cloudShape(c, p, h, cloudWeather(c, p.xz));
   if (shape <= 0.0)
     return 0.0;
-  return detail ? cloudDetail(c, p, h, shape) : clamp((shape - kCloudErosion) * 6.0 / (1.0 - kCloudErosion), 0.0, 1.0);
+  return detail ? cloudDetail(c, p, h, shape) : erodedShape(shape);
 }
 
 // the optical depth of the cloud straight up (dir = 1) or down (dir = -1) from p, out to 880 m (coarse; finer close by:
@@ -2695,7 +2713,7 @@ float verticalDepth(Clouds c, vec3 p, float thickness, float dir) {
   for (int i = 0; i != 4; i++) {
     vec3 q = p + vec3(0.0, kOffset[i] * dir, 0.0);
     float shape = cloudShape(c, q, (q.y - c.layer.x) / thickness, weather);
-    d += clamp((shape - kCloudErosion) * 6.0 / (1.0 - kCloudErosion), 0.0, 1.0) * kLength[i];
+    d += erodedShape(shape) * kLength[i];
   }
   return d * c.layer.w;
 }
@@ -2800,7 +2818,7 @@ void main() {
   // the clouds are upsampled bilinearly); trees and terrain covering a pixel skip the march (under the canopy, the
   // terrain below the cloud layer)
   if (pc.texDepth != ~0u) {
-    ivec2 size = textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texDepth], kSamplers[pc.sampAtmosphere])), 0);
+    ivec2 size = textureBindlessSize2D(pc.texDepth);
     float farthest = 1.0;
     for (int y = -1; y <= 2; y++)
       for (int x = -1; x <= 2; x++)
@@ -2921,8 +2939,7 @@ void main() {
 const char* codeCloudTemporalCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform writeonly image2D kTextures2DOut[];
 layout (set = 0, binding = 2, r16f) uniform writeonly image2D kTextures2DOutR[];
 
@@ -2965,8 +2982,8 @@ void main() {
     if (clip.w > 0.0) {
       vec2 prev = vec2(clip.x / clip.w * 0.5 + 0.5, 0.5 - clip.y / clip.w * 0.5);
       if (all(greaterThanEqual(prev, vec2(0.0))) && all(lessThanEqual(prev, vec2(1.0)))) {
-        vec4 h = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHistory], kSamplers[pc.samp])), prev, 0.0);
-        float hd = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texHistoryDepth], kSamplers[pc.samp])), prev, 0.0).r;
+        vec4 h = textureBindless2DLod(pc.texHistory, pc.samp, prev, 0.0);
+        float hd = textureBindless2DLod(pc.texHistoryDepth, pc.samp, prev, 0.0).r;
         result = mix(cur, clamp(h, lo, hi), pc.cameraDelta.w);
         resultDepth = mix(depth, hd, pc.cameraDelta.w);
       }
@@ -2982,16 +2999,12 @@ void main() {
 const char* codeExposureCompute = R"(
 layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
-
-layout(std430, buffer_reference) buffer ExposureState {
-  vec4 sh[9];
-  vec4 exposure;
-};
+%BINDLESS%
+%SKY_LIGHT%
+%RESOLVE_FUNC%
 
 layout(push_constant) uniform constants {
-  ExposureState state;
+  SkyLight state;
   uint texHDR;
   uint samp;
   float dt;
@@ -3005,7 +3018,7 @@ shared float sWeight[256];
 
 void main() {
   uint t = gl_LocalInvocationID.x;
-  ivec2 size = textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), 0);
+  ivec2 size = textureBindlessSize2D(pc.texHDR);
   float current = pc.state.exposure.x;
   float sumLog = 0.0;
   float sumWeight = 0.0;
@@ -3013,7 +3026,7 @@ void main() {
   for (uint i = t; i < kW * kH; i += 256u) {
     vec2 uv = (vec2(i % kW, i / kW) + 0.5) / vec2(kW, kH);
     vec3 y = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), ivec2(uv * vec2(size)), 0).rgb;
-    vec3 x = y / max(1.0 - max(y.r, max(y.g, y.b)), 1e-3);
+    vec3 x = decodeResolved(y);
     float lum = dot(x, vec3(0.2126, 0.7152, 0.0722)) / current;
     float w = 1.0 - 0.6 * smoothstep(0.1, 0.7, length((uv - 0.5) * vec2(1.6, 1.0)));
     sumLog += w * log2(clamp(lum, 1e-5, 10.0));
@@ -3045,8 +3058,8 @@ void main() {
 const char* codeBloomCompute = R"(
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
+%RESOLVE_FUNC%
 layout (set = 0, binding = 2, rgba16f) uniform writeonly image2D kTextures2DOut[];
 
 layout(push_constant) uniform constants {
@@ -3060,9 +3073,9 @@ layout(push_constant) uniform constants {
 } pc;
 
 vec3 tap(vec2 uv) {
-  vec3 c = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.samp])), uv, 0.0).rgb;
+  vec3 c = textureBindless2DLod(pc.texIn, pc.samp, uv, 0.0).rgb;
   if (pc.mode == 0u)
-    c = c / max(1.0 - max(c.r, max(c.g, c.b)), 1e-3);
+    c = decodeResolved(c);
   return c;
 }
 
@@ -3077,13 +3090,13 @@ void main() {
   vec2 uv = (vec2(xy) + 0.5) / vec2(pc.width, pc.height);
   vec3 c;
   if (pc.mode == 2u) {
-    vec2 d = 1.0 / vec2(textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.samp])), 0));
+    vec2 d = 1.0 / vec2(textureBindlessSize2D(pc.texIn));
     c = (tap(uv + vec2(-d.x, -d.y)) + 2.0 * tap(uv + vec2(0.0, -d.y)) + tap(uv + vec2(d.x, -d.y)) +
          2.0 * tap(uv + vec2(-d.x, 0.0)) + 4.0 * tap(uv) + 2.0 * tap(uv + vec2(d.x, 0.0)) +
          tap(uv + vec2(-d.x, d.y)) + 2.0 * tap(uv + vec2(0.0, d.y)) + tap(uv + vec2(d.x, d.y))) / 16.0;
     c += texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texAdd], kSamplers[pc.samp])), xy, 0).rgb;
   } else {
-    vec2 d = 1.0 / vec2(textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.samp])), 0));
+    vec2 d = 1.0 / vec2(textureBindlessSize2D(pc.texIn));
     vec3 a = tap(uv + d * vec2(-2.0, -2.0)), b = tap(uv + d * vec2(0.0, -2.0)), e = tap(uv + d * vec2(2.0, -2.0));
     vec3 f = tap(uv + d * vec2(-2.0, 0.0)), g = tap(uv), h = tap(uv + d * vec2(2.0, 0.0));
     vec3 i = tap(uv + d * vec2(-2.0, 2.0)), j = tap(uv + d * vec2(0.0, 2.0)), k = tap(uv + d * vec2(2.0, 2.0));
@@ -3108,7 +3121,8 @@ void main() {
 const char* codePostFS = R"(
 layout (location=0) out vec4 out_FragColor;
 
-const uint kBloomLevels = %BLOOM_LEVELS%;
+%CONSTS%
+%RESOLVE_FUNC%
 
 layout(push_constant) uniform constants {
   uint texHDR;
@@ -3149,9 +3163,9 @@ vec3 encodeSRGB(vec3 c) {
 
 void main() {
   vec3 y = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), ivec2(gl_FragCoord.xy), 0).rgb;
-  vec3 x = y / max(1.0 - max(y.r, max(y.g, y.b)), 1e-3);
-  vec2 uv = gl_FragCoord.xy / vec2(textureSize(nonuniformEXT(sampler2D(kTextures2D[pc.texHDR], kSamplers[pc.samp])), 0));
-  vec3 glow = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.texBloom], kSamplers[pc.samp])), uv, 0.0).rgb / float(kBloomLevels);
+  vec3 x = decodeResolved(y);
+  vec2 uv = gl_FragCoord.xy / vec2(textureBindlessSize2D(pc.texHDR));
+  vec3 glow = textureBindless2DLod(pc.texBloom, pc.samp, uv, 0.0).rgb / float(kBloomLevels);
   x = mix(x, glow, pc.bloom);
   vec3 c = encodeSRGB(clamp(agx(x), 0.0, 1.0) * pc.fade);
   float bar = abs(uv.y - 0.5) > 0.5 - pc.letterbox ? 0.0 : 1.0;
@@ -3213,8 +3227,7 @@ void main() {
     }
   }
   L = cloudsInFront(L, gl_FragCoord.xy * pc.perFrame.viewport.zw);
-  vec3 x = L * pc.perFrame.skyLight.exposure.x;
-  out_FragColor = vec4(x / (1.0 + max(x.r, max(x.g, x.b))), 1.0);
+  out_FragColor = vec4(encodeResolved(L * pc.perFrame.skyLight.exposure.x), 1.0);
 }
 )";
 
@@ -3259,15 +3272,13 @@ struct GrassPayload {
 
 // x = how much grass grows here [0..1], y = blade height multiplier
 vec2 grassCover(vec2 p, float h) {
-  vec4 a = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texAttrib], kSamplers[pc.perFrame.sampTerrain])),
-                      p / (2.0 * kWorldHalf) + 0.5, 0.0);
+  vec4 a = textureBindless2DLod(pc.perFrame.texAttrib, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0);
   float curvature = a.r * 2.0 - 1.0;
   float forest = a.g;
   float breakup = a.b - 0.5;
   float tanSlope = a.a * 4.0;
   float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
-  float wet = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texEco], kSamplers[pc.perFrame.sampTerrain])),
-                         p / (2.0 * kWorldHalf) + 0.5, 0.0).r;
+  float wet = textureBindless2DLod(pc.perFrame.texEco, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0).r;
   // no grass on rock (same rule as the terrain material, slightly earlier), above the alpine zone and the snow line
   float cover = 1.0 - smoothstep(0.12, 0.34, slope + 0.12 * breakup - 0.25 * curvature);
   float alpine = smoothstep(1450.0, 1900.0, h + 300.0 * breakup);
@@ -3299,8 +3310,7 @@ float grassKeep(float d, float cosView) {
 const char* codeGrassTask = R"(
 layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 
 %PER_FRAME%
 %GRASS_PC%
@@ -3690,8 +3700,7 @@ void main() {}
 const char* codeSSAOCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -3817,8 +3826,7 @@ void main() {
 const char* codeSSAOBlurCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -3969,20 +3977,7 @@ layout(push_constant) uniform constants {
   uint animStride; // segments per animation variant
 } pc;
 
-// the crown's self-shadowing beyond the shadow map (see crownSunlight()): the forest instances use their prototype's
-// impostor atlases; the field trees and the bake have none
-void crownOut(uint instIndex, TreeInstance inst, out uvec4 crown, out vec4 sphere, out vec4 frame) {
-  crown = uvec4(0u);
-  sphere = vec4(0.0, 0.0, 0.0, 1.0);
-  frame = vec4(1.0, 0.0, 0.0, 0.0);
-  if (instIndex >= kNearSlots * kMaxNearTrees)
-    return;
-  ForestProto proto = ForestProtos(pc.perFrame.forestProtos).protos[instProto(inst)];
-  float scale = inst.posScale.w;
-  crown = uvec4(proto.tex.x, proto.tex.z, impostorSunFrame(instInverseRotate(inst, normalize(pc.perFrame.lightDir.xyz))), 1u);
-  sphere = vec4(instTransform(inst, proto.sphere.xyz) - pc.perFrame.cameraPos.xyz, proto.sphere.w * scale);
-  frame = vec4(inst.rot, uintBitsToFloat(proto.tex.w) / scale, 0.0);
-}
+%CROWN_OUT%
 
 void main() {
   TreeDraw d = pc.draws.draws[gl_DrawID];
@@ -4259,20 +4254,7 @@ layout(push_constant) uniform constants {
   uint animStride; // segments per animation variant
 } pc;
 
-// the crown's self-shadowing beyond the shadow map (see crownSunlight()): the forest instances use their prototype's
-// impostor atlases; the field trees and the bake have none
-void crownOut(uint instIndex, TreeInstance inst, out uvec4 crown, out vec4 sphere, out vec4 frame) {
-  crown = uvec4(0u);
-  sphere = vec4(0.0, 0.0, 0.0, 1.0);
-  frame = vec4(1.0, 0.0, 0.0, 0.0);
-  if (instIndex >= kNearSlots * kMaxNearTrees)
-    return;
-  ForestProto proto = ForestProtos(pc.perFrame.forestProtos).protos[instProto(inst)];
-  float scale = inst.posScale.w;
-  crown = uvec4(proto.tex.x, proto.tex.z, impostorSunFrame(instInverseRotate(inst, normalize(pc.perFrame.lightDir.xyz))), 1u);
-  sphere = vec4(instTransform(inst, proto.sphere.xyz) - pc.perFrame.cameraPos.xyz, proto.sphere.w * scale);
-  frame = vec4(inst.rot, uintBitsToFloat(proto.tex.w) / scale, 0.0);
-}
+%CROWN_OUT%
 
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple. The summer colors are measured green leaves: PROSPECT /
 // LOPEX spectra through the CIE observer give a linear sRGB reflectance of ~(0.08, 0.12, 0.04), of which ~0.02 at every
@@ -4629,6 +4611,25 @@ void main() {
 }
 )";
 
+// Shared GLSL: the crown of a tree instance for its vertices (injected as %CROWN_OUT%, after the push constants; needs
+// %TREE_COMMON%, %IMPOSTOR_FUNC% and pc.perFrame)
+const char* codeCrownOut = R"(
+// the crown's self-shadowing beyond the shadow map (see crownSunlight()): the forest instances use their prototype's
+// impostor atlases; the field trees and the bake have none
+void crownOut(uint instIndex, TreeInstance inst, out uvec4 crown, out vec4 sphere, out vec4 frame) {
+  crown = uvec4(0u);
+  sphere = vec4(0.0, 0.0, 0.0, 1.0);
+  frame = vec4(1.0, 0.0, 0.0, 0.0);
+  if (instIndex >= kNearSlots * kMaxNearTrees)
+    return;
+  ForestProto proto = ForestProtos(pc.perFrame.forestProtos).protos[instProto(inst)];
+  float scale = inst.posScale.w;
+  crown = uvec4(proto.tex.x, proto.tex.z, impostorSunFrame(instInverseRotate(inst, normalize(pc.perFrame.lightDir.xyz))), 1u);
+  sphere = vec4(instTransform(inst, proto.sphere.xyz) - pc.perFrame.cameraPos.xyz, proto.sphere.w * scale);
+  frame = vec4(inst.rot, uintBitsToFloat(proto.tex.w) / scale, 0.0);
+}
+)";
+
 // Shared GLSL: hemi-octahedral impostor views (injected as %IMPOSTOR_FUNC%; needs %CONSTS%); mirrored by the C++ baking
 // code
 const char* codeImpostorFunc = R"(
@@ -4694,8 +4695,8 @@ float crownSunlight(uvec4 crown, vec4 sphere, vec3 frame, vec3 X, out float path
   float border = 2.5 / float(kImpostorFrameRes);
   vec2 t = (cell + clamp(uv, border, 1.0 - border)) / float(n);
   uint samp = pc.perFrame.sampImpostor;
-  float cov = textureLod(nonuniformEXT(sampler2D(kTextures2D[crown.x], kSamplers[samp])), t, 2.0).a;
-  float dep = textureLod(nonuniformEXT(sampler2D(kTextures2D[crown.y], kSamplers[samp])), t, 2.0).x;
+  float cov = textureBindless2DLod(crown.x, samp, t, 2.0).a;
+  float dep = textureBindless2DLod(crown.y, samp, t, 2.0).x;
   float lit = (0.5 - dep / max(cov, 1.0 / 255.0)) * 2.0 * R; // the sunlit leaves along d, from the center
   path = max(lit - dot(x, d), 0.0);
   // the gaps (cov < 1) let the sun through
@@ -4723,8 +4724,7 @@ layout (location=8) flat out vec4 v_Center;   // xyz = camera-relative center of
 layout (location=9) flat out uint v_SunFrame; // the view closest to the sun
 layout (location=10) flat out vec3 v_Ground;  // under the tree: x = height of the ground, y = canopy cover, z = sky visibility
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 
 %PER_FRAME%
 %TREE_COMMON%
@@ -4943,8 +4943,7 @@ void main() {
 const char* codeForestCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 
 %PER_FRAME%
 %TREE_COMMON%
@@ -5290,8 +5289,7 @@ void main() {
 const char* codeHiZCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
-layout (set = 0, binding = 0) uniform texture2D kTextures2D[];
-layout (set = 0, binding = 1) uniform sampler   kSamplers[];
+%BINDLESS%
 
 layout(std430, buffer_reference) buffer HiZ { float depth[]; };
 
@@ -5402,68 +5400,54 @@ static_assert(sizeof(CloudParams) == 96);
 // the impostor bake keeps an array of them: buffer references need 16-byte alignment
 constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
 
-static std::string makeForestConstants() {
-  char buf[1024];
-  snprintf(buf,
-           sizeof(buf),
-           "const uint kNumForestProtos = %uu;\nconst uint kNumGiants = %uu;\n"
-           "const uint kAnimVariants = %uu;\nconst uint kLodBuckets = %uu;\nconst uint kFarBucket = %uu;\n"
-           "const float kLeafKeepMin = %.4f;\nconst float kLeafLodPower = %.4f;\n"
-           "const uint kTreeLists = %uu;\nconst uint kTreeDrawLevels = %uu;\nconst uint kMaxStemLevels = %uu;\n"
-           "const uint kMaxNearTrees = %uu;\nconst uint kNearSlots = %uu;\nconst uint kImpostorBase = %uu;\n"
-           "const uint kMaxImpostors = %uu;\nconst uint kShadowImpostorBase = %uu;\nconst uint kMaxShadowImpostors = %uu;\n"
-           "const uint kFarShadowImpostorBase = %uu;\nconst uint kMaxFarShadowImpostors = %uu;\n"
-           "const uint kForestDraws = %uu;\nconst float kForestCell = %.1f;\nconst uint kImpostorFrames = %uu;\n"
-           "const uint kImpostorFrameRes = %uu;\n",
-           kNumForestProtos,
-           kNumGiants,
-           kAnimVariants,
-           kLodBuckets,
-           kFarBucket,
-           kLeafKeepMin,
-           kLeafLodPower,
-           kTreeLists,
-           kTreeDrawLevels,
-           kMaxStemLevels,
-           kMaxNearTrees,
-           kNearSlots,
-           kImpostorBase,
-           kMaxImpostors,
-           kShadowImpostorBase,
-           kMaxShadowImpostors,
-           kFarShadowImpostorBase,
-           kMaxFarShadowImpostors,
-           kForestDraws,
-           kForestCell,
-           kImpostorFrames,
-           kImpostorFrameRes);
-  return buf;
-}
-
-// GLSL constants shared by the terrain and atmosphere shaders (injected as %CONSTS%)
+// GLSL constants shared by the shaders (injected as %CONSTS%); the floats round-trip exactly
 static std::string makeShaderConstants() {
-  char buf[2048];
-  snprintf(buf,
-           sizeof(buf),
-           "#ifndef CONSTS_GLSL\n#define CONSTS_GLSL\n"
-           "const float kWorldHalf = %.1f;\nconst float kFarHalf = %.1f;\n"
-           "const uint kHeightmapSize = %uu;\nconst uint kFarHeightmapSize = %uu;\n"
-           "const float kNearTexel = %.4f;\nconst float kFarTexel = %.4f;\nconst float kTerrainBlendWidth = %.1f;\n"
-           "const int kPatchQuads = %u;\nconst float kLeafNodeSize = %.1f;\n"
-           "const float kAerialMaxKm = %.1f;\nconst uint kAerialLutSize = %uu;\n%s#endif\n",
-           kWorldHalf,
-           kFarHalf,
-           kHeightmapSize,
-           kFarHeightmapSize,
-           2.0f * kWorldHalf / kHeightmapSize,
-           2.0f * kFarHalf / kFarHeightmapSize,
-           kTerrainBlendWidth,
-           kPatchQuads,
-           kLeafNodeSize,
-           kAerialMaxKm,
-           kAerialLutSize,
-           makeForestConstants().c_str());
-  return buf;
+  std::string s = "#ifndef CONSTS_GLSL\n#define CONSTS_GLSL\n";
+  auto addUint = [&s](const char* name, uint32_t value) {
+    s += std::string("const uint ") + name + " = " + std::to_string(value) + "u;\n";
+  };
+  auto addFloat = [&s](const char* name, float value) {
+    char buf[64];
+    snprintf(buf, sizeof(buf), "const float %s = %.9g;\n", name, value);
+    s += buf;
+    if (!strpbrk(strchr(buf, '='), ".e"))
+      s.insert(s.size() - 2, ".0");
+  };
+  addFloat("kWorldHalf", kWorldHalf);
+  addFloat("kFarHalf", kFarHalf);
+  addUint("kHeightmapSize", kHeightmapSize);
+  addUint("kFarHeightmapSize", kFarHeightmapSize);
+  addFloat("kNearTexel", 2.0f * kWorldHalf / kHeightmapSize);
+  addFloat("kFarTexel", 2.0f * kFarHalf / kFarHeightmapSize);
+  addFloat("kTerrainBlendWidth", kTerrainBlendWidth);
+  s += "const int kPatchQuads = " + std::to_string(kPatchQuads) + ";\n";
+  addFloat("kLeafNodeSize", kLeafNodeSize);
+  addFloat("kAerialMaxKm", kAerialMaxKm);
+  addUint("kAerialLutSize", kAerialLutSize);
+  addUint("kBloomLevels", kBloomLevels);
+  addUint("kNumForestProtos", kNumForestProtos);
+  addUint("kNumGiants", kNumGiants);
+  addUint("kAnimVariants", kAnimVariants);
+  addUint("kLodBuckets", kLodBuckets);
+  addUint("kFarBucket", kFarBucket);
+  addFloat("kLeafKeepMin", kLeafKeepMin);
+  addFloat("kLeafLodPower", kLeafLodPower);
+  addUint("kTreeLists", kTreeLists);
+  addUint("kTreeDrawLevels", kTreeDrawLevels);
+  addUint("kMaxStemLevels", kMaxStemLevels);
+  addUint("kMaxNearTrees", kMaxNearTrees);
+  addUint("kNearSlots", kNearSlots);
+  addUint("kImpostorBase", kImpostorBase);
+  addUint("kMaxImpostors", kMaxImpostors);
+  addUint("kShadowImpostorBase", kShadowImpostorBase);
+  addUint("kMaxShadowImpostors", kMaxShadowImpostors);
+  addUint("kFarShadowImpostorBase", kFarShadowImpostorBase);
+  addUint("kMaxFarShadowImpostors", kMaxFarShadowImpostors);
+  addUint("kForestDraws", kForestDraws);
+  addFloat("kForestCell", kForestCell);
+  addUint("kImpostorFrames", kImpostorFrames);
+  addUint("kImpostorFrameRes", kImpostorFrameRes);
+  return s + "#endif\n";
 }
 
 // CPU mirror of the GLSL hash and value noise in codeHashFunc (bit-exact hashes)
@@ -7143,7 +7127,10 @@ VULKAN_APP_MAIN {
   const std::string shaderConstants = makeShaderConstants();
   auto buildShader = [&shaderConstants](const char* src) -> std::string {
     const std::pair<const char*, const char*> snippets[] = {
+        {"%BINDLESS%", codeBindless},
+        {"%RESOLVE_FUNC%", codeResolveFunc},
         {"%PER_FRAME%", codePerFrame},
+        {"%TERRAIN_MAP%", codeTerrainMap},
         {"%TERRAIN_FUNC%", codeTerrainFunc},
         {"%SHADOW_FUNC%", codeShadowFunc},
         {"%WIND_FUNC%", codeWindFunc},
@@ -7163,6 +7150,7 @@ VULKAN_APP_MAIN {
         {"%IMPOSTOR_FUNC%", codeImpostorFunc},
         {"%TERRAIN_LAYOUT%", codeTerrainLayout},
         {"%CROWN_FUNC%", codeCrownFunc},
+        {"%CROWN_OUT%", codeCrownOut},
         {"%AIRPLANE_COMMON%", codeAirplaneCommon},
         {"%CONSTS%", shaderConstants.c_str()},
     };
@@ -7944,12 +7932,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainFrag = createShader(codeTerrainFS, lvk::Stage_Frag, "Shader Module: terrain (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smFullscreenVert = createShader(codeFullscreenVS, lvk::Stage_Vert, "Shader Module: fullscreen (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyFrag = createShader(codeSkyFS, lvk::Stage_Frag, "Shader Module: sky (frag)");
-  const std::string postFS = [] {
-    std::string code = codePostFS;
-    code.replace(code.find("%BLOOM_LEVELS%"), strlen("%BLOOM_LEVELS%"), std::to_string(kBloomLevels) + "u");
-    return code;
-  }();
-  lvk::Holder<lvk::ShaderModuleHandle> smPostFrag = createShader(postFS.c_str(), lvk::Stage_Frag, "Shader Module: post (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smPostFrag = createShader(codePostFS, lvk::Stage_Frag, "Shader Module: post (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smBloomComp = createShader(codeBloomCompute, lvk::Stage_Comp, "Shader Module: bloom");
   lvk::Holder<lvk::ShaderModuleHandle> smExposureComp = createShader(codeExposureCompute, lvk::Stage_Comp, "Shader Module: exposure");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyLightComp = createShader(codeSkyLightCompute, lvk::Stage_Comp, "Shader Module: sky light");
