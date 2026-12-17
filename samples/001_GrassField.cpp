@@ -494,8 +494,32 @@ float pnoise(vec2 p, float period) {
              mix(dot(g01, f - vec2(0.0, 1.0)), dot(g11, f - vec2(1.0, 1.0)), u.x), u.y);
 }
 
-float pfbm(vec2 p, float period) {
-  return 0.5 * pnoise(p, period) + 0.25 * pnoise(p * 2.0, period * 2.0) + 0.125 * pnoise(p * 4.0, period * 4.0);
+// pnoise() and its gradient: x = the value, yz = the derivatives (Quilez, "gradient noise derivatives")
+vec3 pnoiseD(vec2 p, float period) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  vec2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+  vec2 du = 30.0 * f * f * (f * (f - 2.0) + 1.0);
+  float x0 = mod(i.x, period);
+  float x1 = mod(i.x + 1.0, period);
+  vec2 g00 = hash22(vec2(x0, i.y)) * 2.0 - 1.0;
+  vec2 g10 = hash22(vec2(x1, i.y)) * 2.0 - 1.0;
+  vec2 g01 = hash22(vec2(x0, i.y + 1.0)) * 2.0 - 1.0;
+  vec2 g11 = hash22(vec2(x1, i.y + 1.0)) * 2.0 - 1.0;
+  float v00 = dot(g00, f);
+  float v10 = dot(g10, f - vec2(1.0, 0.0));
+  float v01 = dot(g01, f - vec2(0.0, 1.0));
+  float v11 = dot(g11, f - vec2(1.0, 1.0));
+  float k = v00 - v10 - v01 + v11;
+  vec2 grad = g00 + u.x * (g10 - g00) + u.y * (g01 - g00) + u.x * u.y * (g00 - g10 - g01 + g11) +
+              du * (u.yx * k + vec2(v10, v01) - v00);
+  return vec3(v00 + u.x * (v10 - v00) + u.y * (v01 - v00) + u.x * u.y * k, grad);
+}
+
+// three octaves of pnoiseD()
+vec3 pfbmD(vec2 p, float period) {
+  return 0.5 * pnoiseD(p, period) + 0.25 * vec3(1.0, 2.0, 2.0) * pnoiseD(p * 2.0, period * 2.0) +
+         0.125 * vec3(1.0, 4.0, 4.0) * pnoiseD(p * 4.0, period * 4.0);
 }
 
 // Worley noise, periodic in x: returns (F1, F2)
@@ -512,6 +536,34 @@ vec2 pworley(vec2 p, float period) {
     }
   }
   return sqrt(vec2(F1, F2));
+}
+
+// pworley() and the gradients of F1 and F2 (away from the nearest feature points)
+vec2 pworleyD(vec2 p, float period, out vec2 dF1, out vec2 dF2) {
+  vec2 i = floor(p);
+  vec2 f = fract(p);
+  float F1 = 8.0, F2 = 8.0;
+  vec2 d1 = vec2(0.0), d2 = vec2(0.0);
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 c = i + vec2(x, y);
+      vec2 d = vec2(x, y) + hash22(vec2(mod(c.x, period), c.y)) - f;
+      float dd = dot(d, d);
+      if (dd < F1) {
+        F2 = F1;
+        d2 = d1;
+        F1 = dd;
+        d1 = d;
+      } else if (dd < F2) {
+        F2 = dd;
+        d2 = d;
+      }
+    }
+  }
+  vec2 F = sqrt(vec2(F1, F2));
+  dF1 = -d1 / max(F.x, 1e-6);
+  dF2 = -d2 / max(F.y, 1e-6);
+  return F;
 }
 )";
 
@@ -4166,33 +4218,51 @@ layout(push_constant) uniform constants {
 %COVERAGE_FUNC%
 %CROWN_FUNC%
 
+// The bark's height and its gradient (x = the height, yz = the derivatives per bark cell) in one evaluation, the
+// derivatives through the chain rule: the bump of the normal without evaluating the height twice more
+
 // gradient noise at frequencies f (per bark cell) around and along a stem, seamless around it (period cells)
-float pnoiseBark(vec2 p, float period, vec2 f) {
+vec3 pnoiseBark(vec2 p, float period, vec2 f) {
   float P = max(1.0, round(period * f.x));
-  return pnoise(vec2(p.x * P / period, p.y * f.y), P);
+  vec2 scale = vec2(P / period, f.y);
+  vec3 n = pnoiseD(p * scale, P);
+  return vec3(n.x, n.yz * scale);
+}
+
+vec3 smoothstepD(float edge0, float edge1, vec3 x) {
+  float t = clamp((x.x - edge0) / (edge1 - edge0), 0.0, 1.0);
+  return vec3(t * t * (3.0 - 2.0 * t), x.yz * (6.0 * t * (1.0 - t) / (edge1 - edge0)));
+}
+
+vec3 saturateD(vec3 x) {
+  bool isInside = x.x > 0.0 && x.x < 1.0;
+  return vec3(clamp(x.x, 0.0, 1.0), isInside ? x.yz : vec2(0.0));
 }
 
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple
-float barkHeight(vec2 p, float period, uint species) {
+vec3 barkHeight(vec2 p, float period, uint species) {
   if (species == 2u) {
     // birch: smooth white papery bark with dark lenticels, horizontal dashes a few centimeters long, and black patches
     // where the papery layer cracked and peeled (rough, a decimeter or two across, ragged)
-    float dash = smoothstep(0.28, 0.42, pnoiseBark(p, period, vec2(1.2, 6.0)));
-    float n = pnoiseBark(p, period, vec2(0.4, 0.3)) + 0.5 * pnoiseBark(p + vec2(0.0, 13.7), period, vec2(1.1, 0.9)) +
-              0.25 * pnoiseBark(p + vec2(0.0, 5.3), period, vec2(3.0, 2.5));
-    float blot = smoothstep(0.26, 0.34, n);
-    return (1.0 - 0.85 * dash) * (1.0 - 0.95 * blot);
+    vec3 dash = smoothstepD(0.28, 0.42, pnoiseBark(p, period, vec2(1.2, 6.0)));
+    vec3 n = pnoiseBark(p, period, vec2(0.4, 0.3)) + 0.5 * pnoiseBark(p + vec2(0.0, 13.7), period, vec2(1.1, 0.9)) +
+             0.25 * pnoiseBark(p + vec2(0.0, 5.3), period, vec2(3.0, 2.5));
+    vec3 blot = smoothstepD(0.26, 0.34, n);
+    float paper = 1.0 - 0.85 * dash.x, intact = 1.0 - 0.95 * blot.x;
+    return vec3(paper * intact, -0.85 * dash.yz * intact - 0.95 * blot.yz * paper);
   }
   // clamped Worley (bark plates) + multiple frequencies of Perlin noise; a maple's bark is a mesh of long, narrow,
   // shallow ridges, its fissures soft and as rough as its ridges (no crisp outlines)
   vec2 stretch = species == 0u ? vec2(1.0, 0.3) : species == 3u ? vec2(1.0, 1.0) : species == 1u ? vec2(1.0, 0.3) : vec2(1.0, 0.5);
   float crack = species == 0u ? 0.25 : species == 1u ? 0.3 : 0.12;
-  vec2 w = pworley(p * stretch, period);
-  float plates = smoothstep(0.0, crack, w.y - w.x);
-  float rough = pfbm(p * vec2(4.0, 2.0), period * 4.0);
+  vec2 dF1, dF2;
+  vec2 w = pworleyD(p * stretch, period, dF1, dF2);
+  vec3 plates = smoothstepD(0.0, crack, vec3(w.y - w.x, (dF2 - dF1) * stretch));
+  vec3 rough = pfbmD(p * vec2(4.0, 2.0), period * 4.0) * vec3(1.0, 4.0, 2.0);
   if (species == 1u)
-    return clamp(0.25 + 0.55 * plates + 0.35 * rough, 0.0, 1.0);
-  return clamp(plates * (0.8 + 0.4 * rough) + 0.1 * rough, 0.0, 1.0);
+    return saturateD(vec3(0.25, 0.0, 0.0) + 0.55 * plates + 0.35 * rough);
+  float relief = 0.8 + 0.4 * rough.x;
+  return saturateD(vec3(plates.x * relief + 0.1 * rough.x, plates.yz * relief + 0.4 * plates.x * rough.yz + 0.1 * rough.yz));
 }
 
 void main() {
@@ -4219,13 +4289,10 @@ void main() {
   float detail = 1.0 - smoothstep(0.15, 0.6, fwidth(p.y));
   float h = 0.6;
   if (detail > 0.0) {
-    const float e = 0.04;
-    h = barkHeight(p, period, species);
-    float hx = barkHeight(p + vec2(e, 0.0), period, species);
-    float hy = barkHeight(p + vec2(0.0, e), period, species);
-    vec2 grad = vec2(hx - h, hy - h) / (e * cellSize);
+    vec3 bark = barkHeight(p, period, species);
+    vec2 grad = bark.yz / cellSize;
     N = normalize(N - detail * bumpDepth * (grad.x * B + grad.y * T));
-    h = mix(0.6, h, detail);
+    h = mix(0.6, bark.x, detail);
   }
 
   vec3 plate, crevice;
