@@ -166,9 +166,9 @@ constexpr uint32_t kMaxFarShadowImpostors = 1u << 20;
 constexpr uint32_t kNumTreeInstances = kFarShadowImpostorBase + kMaxFarShadowImpostors;
 // near slots, impostors, shadow impostors, far shadow impostors; then the geometry trees and the impostors occlusion culled
 constexpr uint32_t kForestCounters = kNearSlots + 5;
-// indirect draws: per list, draw level, prototype and bucket; then the impostors and the shadow impostors
+// indirect draws: per list, draw level, prototype and bucket; then the impostors, the shadow and the far shadow impostors
 constexpr uint32_t kForestDraws = kNearSlots * kTreeDrawLevels;
-constexpr uint32_t kFieldDraws = kForestDraws + 2; // tree draw ranges: forest, 2 unused, field trees, impostor bakes
+constexpr uint32_t kFieldDraws = kForestDraws; // tree draw ranges: forest, field trees, impostor bakes
 constexpr uint32_t kBakeDraws = kFieldDraws + kTreeDrawLevels;
 constexpr float kForestCell = 6.0f; // one candidate tree per cell
 constexpr uint32_t kImpostorFrames = 12; // kImpostorFrames x kImpostorFrames views of the upper hemisphere
@@ -247,6 +247,9 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   vec4 cameraPos;    // xyz = main camera position (also in the shadow pass), w = viewport height in pixels
   vec4 lightDir;     // xyz = direction towards the sun, w = shadow depth bias
   vec4 viewport;     // xy = main viewport size in pixels, zw = 1 / xy
+  vec4 shadowFarScale;  // shadow map coordinates -> far cascade: xyz * scale + offset; w = depth per meter
+  vec4 shadowFarOffset;
+  vec4 shadowFarFade;   // xy: the far cascade's fade box relative to its map (it follows the camera, the map is cached)
   float time;
   uint windTex;
   uint windSamp;
@@ -269,11 +272,9 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   float snowLine;       // altitude of the seasonal snow line
   // atmosphere
   uint texTransmittance;
-  uint texMultiScat;
   uint texSkyView;
   uint texAerial;
   uint sampAtmosphere;
-  float exposure;       // manual exposure, see SkyLight::exposure
   float aerialScale;    // aerial perspective strength (1 = physically based)
   uint texTerrainShadow;    // near and far: r = height above which the sun is visible, g = distance to the occluder
   uint texTerrainShadowFar;
@@ -286,9 +287,6 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uvec2 forestProtos;       // ForestProtos: the impostor atlases (the crowns' self-shadowing, see crownSunlight())
   uint sampImpostor;
   uint texShadowFar;        // the far shadow cascade: the trees only (the terrain shadows itself through texTerrainShadow)
-  vec4 shadowFarScale;      // shadow map coordinates -> far cascade: xyz * scale + offset; w = depth per meter
-  vec4 shadowFarOffset;
-  vec4 shadowFarFade;       // xy: the far cascade's fade box relative to its map (it follows the camera, the map is cached)
 };
 )";
 
@@ -705,7 +703,6 @@ layout(push_constant) uniform constants {
   uint texSize;
 } pc;
 
-// smooth gradient noise (quintic interpolation, no sin())
 vec2 hash2(vec2 p) {
   p = vec2(dot(p, vec2(127.1, 311.7)), dot(p, vec2(269.5, 183.3)));
   return -1.0 + 2.0 * fract(sin(p) * 43758.5453123);
@@ -1341,8 +1338,6 @@ vec3 rockBump(vec3 p, vec3 N, float footprint) {
 // lit as slopes, it changes with the view (the tips at grazing angles, the darker bases from above) and the wind runs over
 // it in waves (the blades bend and show their lighter, glossier sides: the gusts of Ghost of Tsushima's fields).
 
-// fBm whose octaves fade out one by one as they shrink below a few pixels (no aliasing, but no scale ever goes missing:
-// some octave is always close to the pixel size); in about [-1..1]
 // cheap value noise in [-1..1] (a short integer hash: the patches need no statistical quality)
 float cheapHash(ivec2 c) {
   uint h = uint(c.x) * 0x27d4eb2du ^ uint(c.y) * 0x165667b1u;
@@ -1360,6 +1355,8 @@ float valueNoise(vec2 p) {
   return mix(mix(cheapHash(c), cheapHash(c + ivec2(1, 0)), u.x), mix(cheapHash(c + ivec2(0, 1)), cheapHash(c + ivec2(1, 1)), u.x), u.y);
 }
 
+// fBm whose octaves fade out one by one as they shrink below a few pixels (no aliasing, but no scale ever goes missing:
+// some octave is always close to the pixel size); in about [-1..1]
 float patchNoise(vec2 p, float freq, int octaves, float footprint) {
   float s = 0.0, norm = 0.0, amp = 1.0;
   for (int i = 0; i != octaves; i++) {
@@ -2049,13 +2046,13 @@ const char* codeAerialFunc = R"(
 %ATMOSPHERE_FUNC%
 %CLOUD_FUNC%
 
-// material colors are authored display-referred: linearized and a little desaturated, closer to measured albedos
 // the diffuse transmittance of a leaf relative to its diffuse reflectance (the albedo): PROSPECT / LOPEX spectra in
 // linear sRGB give a transmittance of (0.079, 0.119, 0.000) for a diffuse reflectance of ~(0.06, 0.1, 0.015) (the
 // total minus the cuticle's surface reflection): more light comes through than is reflected, nearly none of it blue
 // (chlorophyll and carotenoids absorb it on the way through): light through a leaf is yellower
 const vec3 kLeafTransmission = vec3(1.3, 1.2, 0.05);
 
+// material colors are authored display-referred: linearized and a little desaturated, closer to measured albedos
 vec3 linearAlbedo(vec3 c) {
   vec3 lin = pow(clamp(c, 0.0, 1.0), vec3(2.2));
   return max(mix(vec3(dot(lin, vec3(0.2126, 0.7152, 0.0722))), lin, 0.8), vec3(0.0));
@@ -2134,15 +2131,15 @@ const vec3 kFoliageAlbedo = vec3(0.16, 0.235, 0.04);
 // extinction, ~sqrt of the sky visibility per unit of the sun's): it peaks part way into the crown and fades deeper.
 // eOpen = the sunlight reaching the crown (no shadow map: the crown's own leaves are what scatters it). The irradiance on
 // either side of a leaf.
+vec3 crownBounce(vec3 eOpen, float crownAO) {
+  crownAO = clamp(crownAO, 0.0, 1.0); // multisampled interpolants extrapolate
+  return eOpen * (0.5 * (1.0 - crownAO) * sqrt(crownAO)) * kFoliageAlbedo;
+}
+
 // the sunlight inside a crown, on average, from its ray-cast sky visibility alone (no direction): the leaf area above
 // from the diffuse extinction (~0.8 per unit), crossed along the sun (0.5 per unit, over the sun's slant)
 float crownSunStatistics(float crownAO) {
   return pow(clamp(crownAO, 1e-3, 1.0), 0.625 / max(normalize(pc.perFrame.lightDir.xyz).y, 0.2));
-}
-
-vec3 crownBounce(vec3 eOpen, float crownAO) {
-  crownAO = clamp(crownAO, 0.0, 1.0); // multisampled interpolants extrapolate
-  return eOpen * (0.5 * (1.0 - crownAO) * sqrt(crownAO)) * kFoliageAlbedo;
 }
 
 float canopySunlight(vec3 p, float lai, float w) {
@@ -2664,9 +2661,8 @@ float henyeyGreenstein(float mu, float g) {
   return (1.0 - g * g) / (4.0 * PI * d * sqrt(d));
 }
 
-// k < 1: the broader lobes of the higher scattering orders
-float cloudPhase(float mu, float k) {
-  return 0.5 * henyeyGreenstein(mu, 0.8 * k) + 0.4 * henyeyGreenstein(mu, -0.25 * k) + 0.1 * henyeyGreenstein(mu, 0.97 * k);
+float cloudPhase(float mu) {
+  return 0.5 * henyeyGreenstein(mu, 0.8) + 0.4 * henyeyGreenstein(mu, -0.25) + 0.1 * henyeyGreenstein(mu, 0.97);
 }
 
 // both intersections with a sphere around the planet's center (-1 if none)
@@ -2758,7 +2754,7 @@ vec4 cirrus(Clouds c, vec3 ro, vec3 rd, vec3 sunDir, vec3 skyAbove, vec3 skyBelo
     return vec4(0.0, 0.0, 0.0, 1.0);
   dist = t;
   float T = exp(-tau);
-  vec3 S = sunAt(pp, sunDir) * cloudPhase(dot(rd, sunDir), 1.0) + 0.52 * (skyAbove + skyBelow);
+  vec3 S = sunAt(pp, sunDir) * cloudPhase(dot(rd, sunDir)) + 0.52 * (skyAbove + skyBelow);
   return vec4(S * (1.0 - T), T);
 }
 
@@ -2827,7 +2823,7 @@ void main() {
   if (c.wind.w != 0.0 && t1 > t0) {
     float thickness = c.layer.y - c.layer.x;
     float mu = dot(rd, sunDir);
-    float phase0 = cloudPhase(mu, 1.0);
+    float phase0 = cloudPhase(mu);
     float jitter = fract(52.9829189 * fract(dot(vec2(xy) + 5.588238 * float(uint(pc.cameraPos.w) % 64u), vec2(0.06711056, 0.00583715))));
     // long steps through clear air; at a cloud, one step back and short steps (about a pixel or two) through it
     float t = t0;
@@ -3165,8 +3161,8 @@ void main() {
 }
 )";
 
-// Sky: fullscreen triangle at the far plane (depth 0 with reversed-Z), drawn where nothing else was drawn
-const char* codeSkyVS = R"(
+// A fullscreen triangle at the far plane (depth 0 with reversed-Z): the sky (drawn where nothing else was) and post
+const char* codeFullscreenVS = R"(
 void main() {
   vec2 p = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
   gl_Position = vec4(p * 2.0 - 1.0, 0.0, 1.0);
@@ -3244,7 +3240,7 @@ layout(push_constant) uniform constants {
 // Shared GLSL: GPU-driven grass on a grid of tiles around the camera (injected as %GRASS_FUNC%)
 // Every tile hashes its own blade candidates; candidate i survives while i < density * area * keep(distance) * cover,
 // so blades are stable under camera motion and thin out smoothly (Ghost of Tsushima: fewer, wider blades far away).
-// Needs %CONSTS%, %HASH_FUNC%, %TERRAIN_FUNC%, kTextures2D[], kSamplers[] and the grass push constants below.
+// Needs %CONSTS%, %HASH_FUNC%, %TERRAIN_FUNC%, kTextures2D[], kSamplers[] and %GRASS_PC% (the grass push constants).
 const char* codeGrassFunc = R"(
 const uint kBladesPerGroup = 32u;
 const uint kTilesPerTask = 32u;
@@ -3414,7 +3410,7 @@ out gl_MeshPerVertexEXT {
 } gl_MeshVerticesEXT[];
 
 layout (location=0) out vec3 v_Color[];
-layout (location=1) out float v_AO[];
+layout (location=1) out float v_Height[];
 layout (location=2) out vec3 v_Normal[];
 layout (location=3) out float v_BendAmount[];
 layout (location=4) out vec4 v_ShadowCoords[];
@@ -3601,7 +3597,7 @@ void main() {
 
     uint o = baseVertex + v;
     v_Color[o] = color;
-    v_AO[o] = t; // the height in the canopy
+    v_Height[o] = t; // the height in the canopy
     v_BendAmount[o] = windLen * bendFactor;
     // the blade's own surface (its random orientation, not the camera-facing quad): the normal of the bent blade,
     // rounded across its width (Wohllaib 2021); far away it tends to the average of the blades, the ground's normal
@@ -3625,7 +3621,7 @@ void main() {
 // Grass fragment shader
 const char* codeGrassFS = R"(
 layout (location=0) in vec3 v_Color;
-layout (location=1) in float v_AO;
+layout (location=1) in float v_Height;
 layout (location=2) in vec3 v_Normal;
 layout (location=3) in float v_BendAmount;
 layout (location=4) in vec4 v_ShadowCoords;
@@ -3658,7 +3654,7 @@ void main() {
   // G = 0.5; a meadow's leaf area index ~2): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit);
   // bent blades crowd closer to the ground. The shadow map holds the blades' shadows at a coarser scale: half of it here
   // (the multisampled interpolants extrapolate outside the blade: clamped)
-  float above = 2.0 * (1.0 - clamp(v_AO, 0.0, 1.0)) * (1.0 + clamp(v_BendAmount * 0.8, 0.0, 0.5));
+  float above = 2.0 * (1.0 - clamp(v_Height, 0.0, 1.0)) * (1.0 + clamp(v_BendAmount * 0.8, 0.0, 0.5));
   // the hotspot: with the sun behind the camera, the gaps a blade is seen through are the gaps the sun shines through
   // (correlated gaps, Kuusk 1985: over the angular width of a blade across the canopy's depth)
   float hotspot = 1.0 - exp(-acos(clamp(dot(L, V), -1.0, 1.0)) / 0.1);
@@ -3685,8 +3681,8 @@ void main() {
 }
 )";
 
-// Shadow pass: empty fragment shader (depth-only)
-const char* codeShadowFS = R"(
+// Depth only (the shadow maps, the depth prepass): an empty fragment shader
+const char* codeDepthOnlyFS = R"(
 void main() {}
 )";
 
@@ -4579,7 +4575,7 @@ void main() {
       crown = clamp((crown - v_Frame.w) / 0.4 + 0.5, 0.0, 1.0);
       far = crown * shadow(v_ShadowCoords, path + 0.5, vec2(0.0), 0.0);
     }
-    // the two whole cross-fade (blended factor by factor, their product is brighter in between: a band)
+    // the two cascades cross-fade as a whole (blended factor by factor, their product would be brighter in between: a band)
     sunlit = mix(far, near, wNear);
   } else {
     float crown = wNear < 1.0 ? mix(crownSunStatistics(v_AO), 1.0, w) : 1.0;
@@ -5353,6 +5349,9 @@ struct PerFrame {
   vec4 cameraPos;
   vec4 lightDir;
   vec4 viewport;
+  vec4 shadowFarScale;
+  vec4 shadowFarOffset;
+  vec4 shadowFarFade;
   float time;
   uint32_t windTex;
   uint32_t windSamp;
@@ -5373,11 +5372,9 @@ struct PerFrame {
   float terrainLodBase;
   float snowLine;
   uint32_t texTransmittance;
-  uint32_t texMultiScat;
   uint32_t texSkyView;
   uint32_t texAerial;
   uint32_t sampAtmosphere;
-  float exposure;
   float aerialScale;
   uint32_t texTerrainShadow;
   uint32_t texTerrainShadowFar;
@@ -5390,11 +5387,8 @@ struct PerFrame {
   uint64_t forestProtos;
   uint32_t sampImpostor;
   uint32_t texShadowFar;
-  vec4 shadowFarScale;
-  vec4 shadowFarOffset;
-  vec4 shadowFarFade;
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 3 * 16 + 32 * 4 + 80);
+static_assert(sizeof(PerFrame) == 4 * 64 + 6 * 16 + 30 * 4 + 32);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -5514,7 +5508,6 @@ static float terrainDetailCPU(float x, float z, float spacing) {
   return h;
 }
 
-// CPU copies of the generated heightmaps (mip 0), used for placement, camera collision and quadtree bounds
 // Topographic wetness index ln(a / tan(slope)) (Beven & Kirkby 1979) from multiple-flow-direction accumulation
 // (Quinn et al. 1991) on a downsampled heightmap, normalized to [0..1]: streams, hollows and valley floors are wet,
 // ridges and steep slopes dry
@@ -5591,6 +5584,7 @@ static std::vector<uint8_t> computeWetness(const std::vector<float>& heights, ui
   return out;
 }
 
+// CPU copies of the generated heightmaps (mip 0), used for placement, camera collision and quadtree bounds
 struct Heightfield {
   std::vector<float> nearH; // kHeightmapSize^2, covers [-kWorldHalf..kWorldHalf]
   std::vector<float> farH; // kFarHeightmapSize^2, covers [-kFarHalf..kFarHalf]
@@ -6883,23 +6877,9 @@ static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels
     crownCells.insert(uint64_t(c.x) | (uint64_t(c.y) << 16u) | (uint64_t(c.z) << 32u));
   }
   const float extinction = 0.5f * leafArea / float(crownCells.size());
-  if (getenv("GRASSFIELD_AO_STATS")) {
-    float mean = 0.0f, mn = 1.0f;
-    for (size_t i = leafStart; i < leaves.size(); i++) {
-      mean += leaves[i].ao;
-      mn = std::min(mn, leaves[i].ao);
-    }
-    float area = 0.0f;
-    for (size_t i = leafStart; i < leaves.size(); i++)
-      area += kLeafArea * leaves[i].size * leaves[i].size;
-    const float crown = (hi.x - lo.x) * (hi.z - lo.z) * 0.785f;
-    LLOGL("Canopy: %u leaves, LAI %.1f, sky visibility mean %.2f min %.2f, extinction %.2f/m\n",
-          uint32_t(leaves.size() - leafStart), area / crown, mean / float(leaves.size() - leafStart), mn, extinction);
-  }
   return extinction;
 }
 
-// snow cover as a function of the season [0..4)
 // F toggles the fly-by (a plain GLFW callback: no captures)
 static bool g_flybyToggle = false;
 
@@ -7074,6 +7054,7 @@ static AirplaneMesh loadAirplane(const std::vector<uint8_t>& glb) {
   return mesh;
 }
 
+// snow cover as a function of the season [0..4)
 static float snowFromSeason(float s) {
   return std::max(1.0f - glm::smoothstep(0.35f, 0.8f, s), glm::smoothstep(3.75f, 3.98f, s));
 }
@@ -7433,7 +7414,6 @@ VULKAN_APP_MAIN {
   std::vector<TreeLeaf> treeLeaves;
   std::vector<TreeInfo> treeInfos;
   uint32_t levelOffset[kMaxStemLevels] = {};
-  uint32_t levelCount[kMaxStemLevels] = {};
   uint32_t speciesCount[Species_Count] = {};
   uint32_t fieldSegCount[kMaxStemLevels] = {};
   uint32_t fieldLeafCount = 0;
@@ -7442,7 +7422,6 @@ VULKAN_APP_MAIN {
   uint32_t protoLeafFirst[kNumForestProtos] = {};
   uint32_t protoLeafCount[kNumForestProtos] = {};
   uint32_t protoLeafBucket[kNumForestProtos][kLodBuckets] = {}; // leaves drawn per distance bucket (sorted by LOD order)
-  float protoLevelRadius[kMaxStemLevels] = {}; // thickest stem of every level over all prototypes
   vec4 protoSphere[kNumForestProtos] = {};
   float protoExtinction[kNumForestProtos] = {}; // mean extinction of the crown (1/m), for the impostors' self-shadowing
   {
@@ -7635,7 +7614,6 @@ VULKAN_APP_MAIN {
           const TreeSegment& seg = segmentsByLevel[l][i];
           mn = glm::min(mn, glm::min(seg.p0 - seg.r0, seg.p1 - seg.r1));
           mx = glm::max(mx, glm::max(seg.p0 + seg.r0, seg.p1 + seg.r1));
-          protoLevelRadius[l] = std::max(protoLevelRadius[l], std::max(seg.r0, seg.r1));
         }
         protoSegFirst[p][l] = (uint32_t)segStart[l];
         protoSegCount[p][l] = uint32_t(segmentsByLevel[l].size() - segStart[l]);
@@ -7659,7 +7637,6 @@ VULKAN_APP_MAIN {
     // concatenate stem levels (one draw call per level) and remap the encoded segment references
     for (uint32_t l = 0; l != kMaxStemLevels; l++) {
       levelOffset[l] = (uint32_t)treeSegments.size();
-      levelCount[l] = (uint32_t)segmentsByLevel[l].size();
       treeSegments.insert(treeSegments.end(), segmentsByLevel[l].begin(), segmentsByLevel[l].end());
     }
     auto remap = [&levelOffset](uint32_t encoded) {
@@ -7965,7 +7942,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smWindComp = createShader(codeWindCompute, lvk::Stage_Comp, "Shader Module: wind compute");
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainVert = createShader(codeTerrainVS, lvk::Stage_Vert, "Shader Module: terrain (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainFrag = createShader(codeTerrainFS, lvk::Stage_Frag, "Shader Module: terrain (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smSkyVert = createShader(codeSkyVS, lvk::Stage_Vert, "Shader Module: sky (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smFullscreenVert = createShader(codeFullscreenVS, lvk::Stage_Vert, "Shader Module: fullscreen (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyFrag = createShader(codeSkyFS, lvk::Stage_Frag, "Shader Module: sky (frag)");
   const std::string postFS = [] {
     std::string code = codePostFS;
@@ -7986,7 +7963,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smGrassTask = createShader(codeGrassTask, lvk::Stage_Task, "Shader Module: grass (task)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassMesh = createShader(codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassFrag = createShader(codeGrassFS, lvk::Stage_Frag, "Shader Module: grass (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smShadowFrag = createShader(codeShadowFS, lvk::Stage_Frag, "Shader Module: shadow (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smDepthOnlyFrag = createShader(codeDepthOnlyFS, lvk::Stage_Frag, "Shader Module: depth only (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smSSAOComp = createShader(codeSSAOCompute, lvk::Stage_Comp, "Shader Module: SSAO compute");
   lvk::Holder<lvk::ShaderModuleHandle> smSSAOBlurComp =
       createShader(codeSSAOBlurCompute, lvk::Stage_Comp, "Shader Module: SSAO blur compute");
@@ -8046,7 +8023,7 @@ VULKAN_APP_MAIN {
   });
   lvk::Holder<lvk::RenderPipelineHandle> pipelinePost = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
-      .smVert = smSkyVert,
+      .smVert = smFullscreenVert,
       .smFrag = smPostFrag,
       .color = {{.format = ctx->getSwapchainFormat()}},
       .cullMode = lvk::CullMode_None,
@@ -8189,7 +8166,7 @@ VULKAN_APP_MAIN {
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineSky = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
-      .smVert = smSkyVert,
+      .smVert = smFullscreenVert,
       .smFrag = smSkyFrag,
       .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
@@ -8212,7 +8189,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowTerrain = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smTerrainVert,
-      .smFrag = smShadowFrag,
+      .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: shadow terrain",
@@ -8221,7 +8198,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowGrass = ctx->createRenderPipeline({
       .smTask = smGrassTask,
       .smMesh = smGrassMesh,
-      .smFrag = smShadowFrag,
+      .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: shadow grass",
@@ -8231,7 +8208,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthTerrain = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smTerrainVert,
-      .smFrag = smShadowFrag,
+      .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
@@ -8241,7 +8218,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthGrass = ctx->createRenderPipeline({
       .smTask = smGrassTask,
       .smMesh = smGrassMesh,
-      .smFrag = smShadowFrag,
+      .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
@@ -8325,7 +8302,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowAirplane = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smAirplaneVert,
-      .smFrag = smShadowFrag,
+      .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: shadow airplane",
@@ -8334,7 +8311,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowStem = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smStemVert,
-      .smFrag = smShadowFrag,
+      .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: shadow stem",
@@ -8829,13 +8806,12 @@ VULKAN_APP_MAIN {
   if (flybyAtStart)
     startFlyby(flybyStartTime);
 
-  // MSAA textures (recreated on resize)
+  // the render targets (recreated on resize)
   lvk::Holder<lvk::TextureHandle> msaaColor;
   lvk::Holder<lvk::TextureHandle> hdrColor; // the resolved main pass
   lvk::Holder<lvk::TextureHandle> bloomDown[kBloomLevels], bloomUp[kBloomLevels];
   float bloomStrength = 0.04f;
   lvk::Holder<lvk::TextureHandle> msaaDepth;
-  // SSAO textures (recreated on resize)
   lvk::Holder<lvk::TextureHandle> ssaoDepthPrepass;
   lvk::Holder<lvk::TextureHandle> hizDepth; // the main pass's depth, the farthest sample of each pixel
   lvk::Holder<lvk::TextureHandle> ssaoRaw;
@@ -9126,7 +9102,7 @@ VULKAN_APP_MAIN {
     const uint32_t width = views[0].scissorRect.width;
     const uint32_t height = views[0].scissorRect.height;
 
-    // Recreate MSAA textures on resize
+    // Recreate the render targets on resize
     if (msaaWidth != width || msaaHeight != height) {
       msaaWidth = width;
       msaaHeight = height;
@@ -9191,7 +9167,6 @@ VULKAN_APP_MAIN {
           .numMipLevels = 1,
           .debugName = "Texture: MSAA depth",
       });
-      // SSAO textures (1x resolution)
       hizDepth = ctx->createTexture({
           .type = lvk::TextureType_2D,
           .format = lvk::Format_Z_F32,
@@ -9472,6 +9447,9 @@ VULKAN_APP_MAIN {
         .cameraPos = vec4(cameraPos, float(height)),
         .lightDir = vec4(lightDir, -depthBiasMeters / (2.0f * kShadowDepth)),
         .viewport = vec4(float(width), float(height), 1.0f / float(width), 1.0f / float(height)),
+        .shadowFarScale = shadowFarScale,
+        .shadowFarOffset = shadowFarOffset,
+        .shadowFarFade = vec4(float(farFadeDelta.x), float(farFadeDelta.y), 0.0f, 0.0f),
         .time = currentTime,
         .windTex = windTexture.index(),
         .windSamp = windSampler.index(),
@@ -9492,11 +9470,9 @@ VULKAN_APP_MAIN {
         .terrainLodBase = terrainLodBase,
         .snowLine = glm::mix(2350.0f, 900.0f, snow),
         .texTransmittance = texTransmittance.index(),
-        .texMultiScat = texMultiScat.index(),
         .texSkyView = texSkyView.index(),
         .texAerial = texAerial.index(),
         .sampAtmosphere = atmosphereSampler.index(),
-        .exposure = exposure,
         .aerialScale = aerialScale,
         .texTerrainShadow = texTerrainShadow.index(),
         .texTerrainShadowFar = texTerrainShadowFar.index(),
@@ -9509,9 +9485,6 @@ VULKAN_APP_MAIN {
         .forestProtos = ctx->gpuAddress(bufForestProtos),
         .sampImpostor = impostorSampler.index(),
         .texShadowFar = shadowMapFar.index(),
-        .shadowFarScale = shadowFarScale,
-        .shadowFarOffset = shadowFarOffset,
-        .shadowFarFade = vec4(float(farFadeDelta.x), float(farFadeDelta.y), 0.0f, 0.0f),
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -10172,7 +10145,7 @@ VULKAN_APP_MAIN {
       markPass("SSAO");
     }
 
-    // Main render pass (4x MSAA → resolve to swapchain), reversed-Z
+    // Main render pass (4x MSAA, resolved into hdrColor), reversed-Z
     {
       lvk::Framebuffer framebuffer = {
           .color = {{.texture = msaaColor, .resolveTexture = hdrColor}},
