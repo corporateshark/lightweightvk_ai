@@ -3304,8 +3304,15 @@ layout(push_constant) uniform constants {
 // so blades are stable under camera motion and thin out smoothly (Ghost of Tsushima: fewer, wider blades far away).
 // Needs %CONSTS%, %HASH_FUNC%, %TERRAIN_FUNC%, kTextures2D[], kSamplers[] and %GRASS_PC% (the grass push constants).
 const char* codeGrassFunc = R"(
-const uint kBladesPerGroup = 32u;
 const uint kTilesPerTask = 32u;
+// the mesh shader is bound by the number of workgroups it runs: a workgroup takes as many blades of its tile as fit into its
+// GRASS_MESH_VERTICES vertices (255: 85, 51 or 36 blades of 1, 2 or 3 segments). The main pass, whose vertices carry
+// attributes, is faster with smaller workgroups (see kGrassMeshMain)
+const uint kMaxMeshVertices = GRASS_MESH_VERTICES;
+
+uint bladesPerGroup(uint segments) {
+  return kMaxMeshVertices / (2u * segments + 1u);
+}
 
 struct GrassTile {
   ivec2 tile;
@@ -3433,7 +3440,7 @@ void main() {
       tile.numBlades = uint(ceil(maxBlades * grassKeep(dMin, cosViewMax) * min(1.25 * coverMax, 1.0)));
       float dCenter = length(0.5 * (bmin + bmax));
       tile.segments = dCenter < pc.lodDist.x ? 3u : dCenter < pc.lodDist.y ? 2u : 1u;
-      groups = (tile.numBlades + kBladesPerGroup - 1u) / kBladesPerGroup;
+      groups = (tile.numBlades + bladesPerGroup(tile.segments) - 1u) / bladesPerGroup(tile.segments);
     }
   }
 
@@ -3462,8 +3469,8 @@ void main() {
 
 // Grass mesh shader: one thread per blade, the surviving blades are packed into the output
 const char* codeGrassMesh = R"(
-layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
-layout(triangles, max_vertices = 224, max_primitives = 160) out; // 32 blades x (7 vertices, 5 triangles)
+layout(local_size_x = GRASS_MESH_THREADS, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = GRASS_MESH_VERTICES, max_primitives = GRASS_MESH_PRIMITIVES) out;
 out gl_MeshPerVertexEXT {
   invariant vec4 gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
 } gl_MeshVerticesEXT[];
@@ -3472,8 +3479,7 @@ layout (location=0) out vec3 v_Color[];
 layout (location=1) out float v_Height[];
 layout (location=2) out vec3 v_Normal[];
 layout (location=3) out float v_BendAmount[];
-layout (location=4) out vec4 v_ShadowCoords[];
-layout (location=5) out vec3 v_WorldPos[];
+layout (location=4) out vec3 v_WorldPos[];
 
 %PER_FRAME%
 %WIND_FUNC%
@@ -3507,7 +3513,8 @@ void main() {
     if (payload.tiles[k].firstGroup <= g)
       t = k;
   GrassTile tile = payload.tiles[t];
-  uint idx = (g - tile.firstGroup) * kBladesPerGroup + gl_LocalInvocationIndex;
+  uint lane = gl_LocalInvocationIndex;
+  uint idx = (g - tile.firstGroup) * bladesPerGroup(tile.segments) + lane;
 
   // blade attributes: short, medium and tall grass, mixed by the patch the blade grows in
   uvec2 state = pcg2d(uvec2(tile.tile) * uvec2(1597334677u, 3812015801u) + uvec2(idx, idx ^ 0x5bd1e995u));
@@ -3556,7 +3563,7 @@ void main() {
   h *= cover.y * fade * (1.0 - smoothstep(0.75 * pc.range, pc.range, d));
   w *= min(inversesqrt(max(keep, 1e-4)), pc.maxWidening);
   w = max(w, 0.75 * d * pc.pixelAngle); // no blades thinner than a pixel (they would alias)
-  bool visible = idx < tile.numBlades && h > 0.01;
+  bool visible = lane < bladesPerGroup(tile.segments) && idx < tile.numBlades && h > 0.01;
 
   uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
   barrier();
@@ -3588,7 +3595,6 @@ void main() {
   away = length(away) > 1e-3 ? normalize(away) : bladeDir;
   vec2 viewBend = away * (h * 1.2 * cosView * smoothstep(3.0, 20.0, d));
   mat4 viewProj = pc.perFrame.proj * view;
-  mat4 light = pc.perFrame.light;
 
   // meadow palette: measured blades, like the leaves (the diffuse albedo, the cuticle's sheen is the specular lobe: linear
   // sRGB ~(0.06, 0.10, 0.015) at the tip, darker and older towards the base), authored display-referred (inverted through
@@ -3666,7 +3672,6 @@ void main() {
     bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
     v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), smoothstep(8.0, 40.0, d)));
     v_WorldPos[o] = cam + rel;
-    v_ShadowCoords[o] = light * vec4(rel, 1.0);
     gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
   }
   uint baseTri = slot * tpb;
@@ -3683,8 +3688,7 @@ layout (location=0) in vec3 v_Color;
 layout (location=1) in float v_Height;
 layout (location=2) in vec3 v_Normal;
 layout (location=3) in float v_BendAmount;
-layout (location=4) in vec4 v_ShadowCoords;
-layout (location=5) in vec3 v_WorldPos;
+layout (location=4) in vec3 v_WorldPos;
 layout (location=0) out vec4 out_FragColor;
 
 %PER_FRAME%
@@ -3719,8 +3723,8 @@ void main() {
   float hotspot = 1.0 - exp(-acos(clamp(dot(L, V), -1.0, 1.0)) / 0.1);
   float sunGap = exp(-0.25 * above / max(L.y, 0.1) * hotspot);
   float skyGap = exp(-0.8 * above);
-  vec3 E0 = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords) *
-            canopySunlight(v_WorldPos, 4.0, shadowMapWeight(v_ShadowCoords));
+  vec4 shadowCoords = pc.perFrame.light * vec4(v_WorldPos - pc.perFrame.cameraPos.xyz, 1.0);
+  vec3 E0 = sunIrradiance(v_WorldPos) * shadow(shadowCoords) * canopySunlight(v_WorldPos, 4.0, shadowMapWeight(shadowCoords));
   vec3 E = E0 * sunGap;
   float ao = sampleSSAO() * skyGap * skyVisibility(v_WorldPos, 4.0);
   // the sunlight the blades around reflect and transmit (one bounce, arriving from all sides): what the canopy
@@ -7974,8 +7978,18 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smFullscreenVert = createShader(codeFullscreenVS, lvk::Stage_Vert, "Shader Module: fullscreen (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyFrag = createShader(codeSkyFS, lvk::Stage_Frag, "Shader Module: sky (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smPostFrag = createShader(codePostFS, lvk::Stage_Frag, "Shader Module: post (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smGrassTask = createShader(codeGrassTask, lvk::Stage_Task, "Shader Module: grass (task)");
-  lvk::Holder<lvk::ShaderModuleHandle> smGrassMesh = createShader(codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass (mesh)");
+  // the grass's mesh workgroups (vertices, triangles and invocations for as many blades of 1 segment as fit): as large as they
+  // get in the depth passes, smaller in the main pass, whose vertices carry attributes
+  const char* kGrassMeshDepth = "#define GRASS_MESH_VERTICES 255\n#define GRASS_MESH_PRIMITIVES 180\n#define GRASS_MESH_THREADS 96\n";
+  const char* kGrassMeshMain = "#define GRASS_MESH_VERTICES 128\n#define GRASS_MESH_PRIMITIVES 90\n#define GRASS_MESH_THREADS 64\n";
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassTask =
+      createShaderVariant(kGrassMeshMain, codeGrassTask, lvk::Stage_Task, "Shader Module: grass (task)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassMesh =
+      createShaderVariant(kGrassMeshMain, codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass (mesh)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassTaskDepth =
+      createShaderVariant(kGrassMeshDepth, codeGrassTask, lvk::Stage_Task, "Shader Module: grass depth (task)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassMeshDepth =
+      createShaderVariant(kGrassMeshDepth, codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass depth (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassFrag = createShader(codeGrassFS, lvk::Stage_Frag, "Shader Module: grass (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smDepthOnlyFrag = createShader(codeDepthOnlyFS, lvk::Stage_Frag, "Shader Module: depth only (frag)");
 
@@ -8135,8 +8149,8 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowGrass = ctx->createRenderPipeline({
-      .smTask = smGrassTask,
-      .smMesh = smGrassMesh,
+      .smTask = smGrassTaskDepth,
+      .smMesh = smGrassMeshDepth,
       .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
@@ -8155,8 +8169,8 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthGrass = ctx->createRenderPipeline({
-      .smTask = smGrassTask,
-      .smMesh = smGrassMesh,
+      .smTask = smGrassTaskDepth,
+      .smMesh = smGrassMeshDepth,
       .smFrag = smDepthOnlyFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
