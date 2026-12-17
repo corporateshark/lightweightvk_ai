@@ -6310,6 +6310,80 @@ static LeafShape makeLeafShape(float alphaDeg,
   return s;
 }
 
+// the giants of the meadows: grown in the open, with no neighbors to compete with for the light, a tree spends
+// its growth on width instead of height; a short, thick bole forking low into heavy limbs that spread almost
+// horizontally, a broad dome of a crown reaching down to the grass. Twice the forest trees' height: the crown holds
+// several times their foliage (more twigs, many more, smaller leaves: a dense leaf mass) to stay as dense. Each one has its
+// own history (in the manner of growth simulators such as TreeGen Studio: the site and the years shape the tree)
+static Species makeGiant(Species sp, uint32_t giant) {
+  sp.scale *= 1.9f;
+  sp.scaleV = 0.0f;
+  sp.baseSize = 0.2f;
+  sp.shape = 2; // hemispherical
+  sp.ratio *= 1.7f;
+  sp.flare = 1.2f;
+  sp.baseSplits = 3;
+  sp.attractionUp = 0.5f; // the twigs turn up: the outer surface of leaves
+  sp.lv[1].length = 0.62f;
+  sp.lv[1].downAngle = 62.0f;
+  sp.lv[1].downAngleV = 18.0f;
+  sp.lv[1].curve = -10.0f; // the limbs sweep out, then up
+  sp.lv[1].curveBack = 30.0f;
+  sp.lv[1].branches *= 2;
+  sp.lv[2].branches += 5;
+  sp.lv[2].length = 0.6f;
+  sp.lv[3].branches += 4;
+  sp.leavesPerStem *= 4;
+  sp.leafScale *= 0.65f; // (the forest trees' leaves are oversized to fill their sparser crowns)
+  switch (giant) {
+  case 0: // the patriarch: a squat, ancient oak, wider than it is tall, its limbs heavy enough to sag to the grass
+    sp.scale *= 0.8f;
+    sp.baseSize = 0.16f;
+    sp.ratio *= 1.35f;
+    sp.lv[1].length = 1.05f;
+    sp.lv[1].downAngle = 82.0f;
+    sp.lv[1].curve = -35.0f;
+    sp.lv[1].curveBack = 45.0f;
+    sp.brokenLimbs = 0.08f;
+    break;
+  case 1: // the twins: a trunk that forked young into two leaders, a crown like two domes grown together
+    sp.baseSplits = 1;
+    sp.forkHeight = 0.15f;
+    sp.forkAngle = 64.0f;
+    sp.baseSize = 0.42f;
+    sp.lv[1].downAngle = 60.0f;
+    break;
+  case 2: // stag-headed: centuries old, its crown dying back from the top; bare, bleached limbs above the leaves
+    sp.scale *= 1.1f;
+    sp.deadLimbs = 0.8f;
+    sp.brokenLimbs = 0.15f;
+    sp.lv[1].segSplits = 0.2f;
+    break;
+  case 3: // the windswept: leaning away from the prevailing wind, its crown streaming downwind
+    sp.lean = 13.0f;
+    sp.windward = 1.3f;
+    sp.sided = 0.85f;
+    sp.lv[1].downAngle = 65.0f;
+    break;
+  case 4: // the tall maple: a high, vase-shaped crown on three leaders
+    sp.scale *= 1.15f;
+    sp.shape = 6; // inverse conical
+    sp.forkHeight = 0.28f;
+    sp.forkAngle = 30.0f;
+    sp.baseSize = 0.35f;
+    sp.lv[1].downAngle = 50.0f;
+    sp.lv[1].length = 0.65f;
+    break;
+  case 5: // the leaning maple: reaching out from where a forest edge once shaded it, one-sided, a broken limb
+    sp.lean = 14.0f;
+    sp.sided = 0.9f;
+    sp.windward = 0.25f;
+    sp.brokenLimbs = 0.1f;
+    break;
+  }
+  return sp;
+}
+
 static std::vector<LeafShape> makeLeafShapes() {
   std::vector<LeafShape> shapes(LeafShape_Count);
   // clang-format off
@@ -6415,6 +6489,18 @@ class TreeBuilder {
   }
 
  private:
+  // a stem's sub-segments: the nodes between them, their directions, the tangents and reference directions at the nodes,
+  // and the segments emitted for them
+  struct StemPath {
+    std::vector<vec3> nodes;
+    std::vector<vec3> dirs;
+    std::vector<vec3> tangents;
+    std::vector<vec3> frames;
+    std::vector<uint32_t> segIds;
+    int numSubs() const {
+      return int(dirs.size());
+    }
+  };
   struct StemStart {
     int level = 0;
     vec3 pos, dir, right;
@@ -6545,12 +6631,34 @@ class TreeBuilder {
       prev = segIds[k];
     }
 
-    // 4. children (next stem level) or leaves (last stem level) along every sub-segment
+    const StemPath path = {
+        .nodes = std::move(nodes),
+        .dirs = std::move(dirs),
+        .tangents = std::move(tangents),
+        .frames = std::move(frames),
+        .segIds = std::move(segIds),
+    };
+    growChildren(st, path);
+    if (numClones == 0) {
+      // terminal leaf at the tip of the twig
+      const bool isLastLevel = st.level == sp_.levels - 1;
+      if (isLastLevel && !st.dead)
+        addLeaf(path.nodes.back(), path.dirs.back(), path.frames.back(), path.segIds.back(), 1.0f);
+      return;
+    }
+
+    growClones(st, path, numClones);
+  }
+
+  // 4. children (next stem level) or leaves (last stem level) along every sub-segment
+  void growChildren(const StemStart& st, const StemPath& path) {
+    const int res = sp_.lv[st.level].curveRes;
+    const float segLen = st.length / float(res);
     const bool lastLevel = st.level == sp_.levels - 1;
     float carry = rnd01();
     float rotAcc = rnd01() * 360.0f;
     int counter = 0;
-    for (int k = 0; k < numSubs; k++) {
+    for (int k = 0; k < path.numSubs(); k++) {
       const int i = st.firstSub + k;
       const float z0 = float(i) / res;
       const float z1 = float(i + 1) / res;
@@ -6572,14 +6680,14 @@ class TreeBuilder {
       const int n = (int)carry;
       carry -= float(n);
 
-      const vec3 t0 = tangents[k] * segLen;
-      const vec3 t1 = tangents[k + 1] * segLen;
+      const vec3 t0 = path.tangents[k] * segLen;
+      const vec3 t1 = path.tangents[k + 1] * segLen;
       for (int c = 0; c < n; c++) {
         const float t = glm::mix(tStart, 1.0f, glm::clamp((float(c) + 0.5f + rndS() * 0.35f) / float(n), 0.02f, 0.98f));
         const float z = (float(i) + t) / res;
-        const vec3 p = hermite(nodes[k], t0, nodes[k + 1], t1, t);
-        const vec3 pd = glm::normalize(hermiteTangent(nodes[k], t0, nodes[k + 1], t1, t));
-        const vec3 frame = orthonormalize(glm::mix(frames[k], frames[k + 1], t), pd);
+        const vec3 p = hermite(path.nodes[k], t0, path.nodes[k + 1], t1, t);
+        const vec3 pd = glm::normalize(hermiteTangent(path.nodes[k], t0, path.nodes[k + 1], t1, t));
+        const vec3 frame = orthonormalize(glm::mix(path.frames[k], path.frames[k + 1], t), pd);
         const float rHere = radiusAt(st, z);
 
         if (lastLevel) {
@@ -6588,7 +6696,7 @@ class TreeBuilder {
           const float angle = nextRotation(sp_.leafRotate, 15.0f, rotAcc, counter);
           const vec3 radial = rotateAround(frame, pd, angle);
           const float down = glm::radians(sp_.leafDownAngle + rndS() * 10.0f);
-          addLeaf(p + radial * rHere, glm::normalize(cosf(down) * pd + sinf(down) * radial), radial, segIds[k], t);
+          addLeaf(p + radial * rHere, glm::normalize(cosf(down) * pd + sinf(down) * radial), radial, path.segIds[k], t);
           continue;
         }
 
@@ -6639,7 +6747,7 @@ class TreeBuilder {
             .right = orthonormalize(glm::cross(childDir, pd), childDir),
             .length = childLength,
             .radius = childRadius,
-            .parent = segIds[k],
+            .parent = path.segIds[k],
             .attachT = t,
             .lengthNorm = glm::clamp(childLength / maxLength, 0.0f, 1.2f),
             .density = broken ? 0.0f : (dead ? 0.35f : 1.0f),
@@ -6647,37 +6755,35 @@ class TreeBuilder {
         });
       }
     }
+  }
 
-    if (numClones == 0) {
-      // terminal leaf at the tip of the twig
-      if (lastLevel && !st.dead)
-        addLeaf(nodes.back(), dirs.back(), frames.back(), segIds.back(), 1.0f);
-      return;
-    }
-
-    // 5. clones: split the stem, rotate the clones apart and bend them back over the remaining sub-segments
-    const int nextSub = st.firstSub + numSubs;
+  // 5. clones: split the stem, rotate the clones apart and bend them back over the remaining sub-segments
+  void growClones(const StemStart& st, const StemPath& path, int numClones) {
+    const StemLevelParams& L = sp_.lv[st.level];
+    const int res = L.curveRes;
+    const float segLen = st.length / float(res);
+    const int nextSub = st.firstSub + path.numSubs();
     const int remaining = res - nextSub;
     // a fork grows out of the stem, not out of a cut: the clones start inside the stem, each flush with its surface on its
     // own side, and the stem closes into the crotch between them (a short cone inside the clones) instead of ending open
     const float rEnd = radiusAt(st, float(nextSub) / res);
-    const vec3 endPos = nodes.back();
+    const vec3 endPos = path.nodes.back();
     {
       const float capLen = 1.2f * rEnd;
-      const float arc0 = st.arc + float(numSubs) * segLen;
-      const vec3 capDir = dirs.back();
+      const float arc0 = st.arc + float(path.numSubs()) * segLen;
+      const vec3 capDir = path.dirs.back();
       segments_[st.level].push_back({
           .p0 = endPos,
           .r0 = rEnd,
           .p1 = endPos + capDir * capLen,
           .r1 = 0.15f * rEnd,
           .t0 = capDir * capLen,
-          .parent = segIds.back(),
+          .parent = path.segIds.back(),
           .t1 = capDir * capLen,
           .tree = treeIndex_,
-          .n0 = frames.back(),
+          .n0 = path.frames.back(),
           .stemLength = st.length,
-          .n1 = frames.back(),
+          .n1 = path.frames.back(),
           .level = float(st.level),
           .arc0 = arc0,
           .arc1 = arc0 + capLen,
@@ -6692,20 +6798,20 @@ class TreeBuilder {
                                                          : L.splitAngle + rndS() * 8.0f);
     const float spin = rnd01() * 6.2831853f;
     const int numStems = numClones + 1;
-    const vec3 endDir = dirs.back();
+    const vec3 endDir = path.dirs.back();
     for (int c = 0; c < numStems; c++) {
-      const vec3 away = rotateAround(frames.back(), endDir, spin + 6.2831853f * float(c) / float(numStems));
+      const vec3 away = rotateAround(path.frames.back(), endDir, spin + 6.2831853f * float(c) / float(numStems));
       const vec3 cloneDir = glm::normalize(cosf(splitAngle) * endDir + sinf(splitAngle) * away);
       StemStart clone = st;
       clone.dir = cloneDir;
-      clone.right = orthonormalize(frames.back(), cloneDir);
+      clone.right = orthonormalize(path.frames.back(), cloneDir);
       clone.radius = st.radius / sqrtf(float(numStems)) * 1.15f;
       const float rClone = std::min(radiusAt(clone, float(nextSub) / res), rEnd);
       clone.pos = endPos + away * (rEnd - rClone) - endDir * (0.6f * rEnd);
-      clone.parent = segIds.back();
+      clone.parent = path.segIds.back();
       clone.attachT = 1.0f;
       clone.firstSub = nextSub;
-      clone.arc = st.arc + float(numSubs) * segLen;
+      clone.arc = st.arc + float(path.numSubs()) * segLen;
       clone.density = std::min(1.0f, st.density * 1.5f / float(numStems));
       clone.cloneTarget = st.level == 0 ? vec3(0, 1, 0) : endDir;
       clone.cloneCorrection = splitAngle * 0.5f / float(std::max(remaining, 1));
@@ -7507,78 +7613,8 @@ VULKAN_APP_MAIN {
       sp.scale *= 2.4f;
       sp.scaleV *= 2.0f;
       sp.leafScale *= 1.9f;
-      if (p >= kNumForestProtos - kNumGiants) {
-        // the giants of the meadows: grown in the open, with no neighbors to compete with for the light, a tree spends
-        // its growth on width instead of height; a short, thick bole forking low into heavy limbs that spread almost
-        // horizontally, a broad dome of a crown reaching down to the grass. Twice the forest trees' height: the crown holds
-        // several times their foliage (more twigs, many more, smaller leaves: a dense leaf mass) to stay as dense. Each one has its
-        // own history (in the manner of growth simulators such as TreeGen Studio: the site and the years shape the tree)
-        sp.scale *= 1.9f;
-        sp.scaleV = 0.0f;
-        sp.baseSize = 0.2f;
-        sp.shape = 2; // hemispherical
-        sp.ratio *= 1.7f;
-        sp.flare = 1.2f;
-        sp.baseSplits = 3;
-        sp.attractionUp = 0.5f; // the twigs turn up: the outer surface of leaves
-        sp.lv[1].length = 0.62f;
-        sp.lv[1].downAngle = 62.0f;
-        sp.lv[1].downAngleV = 18.0f;
-        sp.lv[1].curve = -10.0f; // the limbs sweep out, then up
-        sp.lv[1].curveBack = 30.0f;
-        sp.lv[1].branches *= 2;
-        sp.lv[2].branches += 5;
-        sp.lv[2].length = 0.6f;
-        sp.lv[3].branches += 4;
-        sp.leavesPerStem *= 4;
-        sp.leafScale *= 0.65f; // (the forest trees' leaves are oversized to fill their sparser crowns)
-        switch (p - (kNumForestProtos - kNumGiants)) {
-        case 0: // the patriarch: a squat, ancient oak, wider than it is tall, its limbs heavy enough to sag to the grass
-          sp.scale *= 0.8f;
-          sp.baseSize = 0.16f;
-          sp.ratio *= 1.35f;
-          sp.lv[1].length = 1.05f;
-          sp.lv[1].downAngle = 82.0f;
-          sp.lv[1].curve = -35.0f;
-          sp.lv[1].curveBack = 45.0f;
-          sp.brokenLimbs = 0.08f;
-          break;
-        case 1: // the twins: a trunk that forked young into two leaders, a crown like two domes grown together
-          sp.baseSplits = 1;
-          sp.forkHeight = 0.15f;
-          sp.forkAngle = 64.0f;
-          sp.baseSize = 0.42f;
-          sp.lv[1].downAngle = 60.0f;
-          break;
-        case 2: // stag-headed: centuries old, its crown dying back from the top; bare, bleached limbs above the leaves
-          sp.scale *= 1.1f;
-          sp.deadLimbs = 0.8f;
-          sp.brokenLimbs = 0.15f;
-          sp.lv[1].segSplits = 0.2f;
-          break;
-        case 3: // the windswept: leaning away from the prevailing wind, its crown streaming downwind
-          sp.lean = 13.0f;
-          sp.windward = 1.3f;
-          sp.sided = 0.85f;
-          sp.lv[1].downAngle = 65.0f;
-          break;
-        case 4: // the tall maple: a high, vase-shaped crown on three leaders
-          sp.scale *= 1.15f;
-          sp.shape = 6; // inverse conical
-          sp.forkHeight = 0.28f;
-          sp.forkAngle = 30.0f;
-          sp.baseSize = 0.35f;
-          sp.lv[1].downAngle = 50.0f;
-          sp.lv[1].length = 0.65f;
-          break;
-        case 5: // the leaning maple: reaching out from where a forest edge once shaded it, one-sided, a broken limb
-          sp.lean = 14.0f;
-          sp.sided = 0.9f;
-          sp.windward = 0.25f;
-          sp.brokenLimbs = 0.1f;
-          break;
-        }
-      }
+      if (p >= kNumForestProtos - kNumGiants)
+        sp = makeGiant(sp, p - (kNumForestProtos - kNumGiants));
 
       size_t segStart[kMaxStemLevels];
       for (uint32_t l = 0; l != kMaxStemLevels; l++)
@@ -8910,6 +8946,171 @@ VULKAN_APP_MAIN {
   bool animRestCleared = false;
 
   float simulatedTime = 0.0f;
+  // the controls (hidden in the fly-by), the FPS and the timings
+  auto drawUI = [&](const vec3& cameraPos) {
+    if (!flyby.active) {
+      ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
+      ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
+      ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
+      ImGui::Text("Camera");
+      if (ImGui::Button("Fly-by (F)"))
+        startFlyby(0.0f);
+      ImGui::SameLine();
+      ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
+      ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
+      ImGui::SameLine();
+      ImGui::Checkbox("Airplane", &airplaneEnabled);
+      for (size_t i = 0; i != presets.size(); i++) {
+        if (i)
+          ImGui::SameLine();
+        ImGui::PushID((int)i); // the preset names repeat other labels ("Forest")
+        if (ImGui::Button(presets[i].name))
+          applyPreset((int)i);
+        ImGui::PopID();
+      }
+      ImGui::Text("Position: %.0f, %.0f, %.0f (%.1f m above ground)",
+                  cameraPos.x,
+                  cameraPos.y,
+                  cameraPos.z,
+                  cameraPos.y - groundHeight(cameraPos.x, cameraPos.z));
+      ImGui::Separator();
+      ImGui::Text("Terrain / Atmosphere");
+      ImGui::SliderFloat("Terrain LOD Distance", &terrainLodBase, 80.0f, 400.0f, "%.0f m");
+      ImGui::Text("%u patches (%u in the shadow map), %.2fM triangles",
+                  (uint32_t)terrainNodes.size(),
+                  (uint32_t)terrainNodesShadow.size(),
+                  float(terrainNodes.size() * kPatchQuads * kPatchQuads * 2) * 1e-6f);
+      ImGui::Checkbox("Auto Exposure", &autoExposure);
+      if (autoExposure)
+        ImGui::SliderFloat("Exposure Compensation", &exposureCompensation, -3.0f, 3.0f, "%+.1f EV");
+      else
+        ImGui::SliderFloat("Exposure", &exposure, 0.5f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+      ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
+      ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
+      ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
+      ImGui::Separator();
+      ImGui::Text("Clouds");
+      ImGui::Checkbox("Clouds", &cloudsEnabled);
+      ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
+      ImGui::SliderFloat("Cloud Density", &cloudDensity, 0.005f, 0.2f, "%.3f / m", ImGuiSliderFlags_Logarithmic);
+      ImGui::SliderFloat("Cloud Base", &cloudBase, 1000.0f, 8000.0f, "%.0f m");
+      ImGui::SliderFloat("Cloud Thickness", &cloudThickness, 300.0f, 6000.0f, "%.0f m");
+      ImGui::SliderFloat("Cloud Wind Speed", &cloudWindSpeed, 0.0f, 60.0f, "%.0f m/s");
+      ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
+      ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
+      ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
+      ImGui::Separator();
+      ImGui::Text("Grass");
+      ImGui::Checkbox("Grass", &grassEnabled);
+      ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
+      ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
+      ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
+      ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
+      ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
+      ImGui::SliderFloat("Max Blade Widening", &grassMaxWidening, 1.0f, 8.0f);
+      ImGui::Text("Blades: %.2fM (depth %.2fM, shadow %.2fM)", grassBlades[0] * 1e-6f, grassBlades[1] * 1e-6f, grassBlades[2] * 1e-6f);
+      ImGui::Separator();
+      ImGui::Text("Wind");
+      ImGui::SliderFloat("Wind Strength", &windStrength, 0.0f, 2.0f);
+      ImGui::SliderFloat("Wind Direction", &windAngle, 0.0f, 360.0f, "%.0f deg");
+      ImGui::SliderFloat("Wind Frequency", &windFrequency, 1.0f, 16.0f, "%.0f");
+      ImGui::SliderFloat("Wind Speed", &windSpeed, 0.5f, 5.0f);
+      ImGui::SliderFloat("Gust Strength", &gustStrength, 0.0f, 1.0f);
+      ImGui::SliderFloat("Gust Frequency", &gustFrequency, 1.0f, 4.0f, "%.0f");
+      ImGui::Separator();
+      ImGui::Text("Trees");
+      char seasonFormat[32];
+      snprintf(seasonFormat, sizeof(seasonFormat), "%%.2f (%s)", seasonName(season));
+      ImGui::SliderFloat("Season", &season, 0.0f, 3.999f, seasonFormat);
+      ImGui::Checkbox("Cycle Seasons", &animateSeasons);
+      if (animateSeasons)
+        ImGui::SliderFloat("Season Speed", &seasonSpeed, 0.01f, 0.5f);
+      ImGui::SliderFloat("Tree Wind Response", &treeWind, 0.0f, 3.0f);
+      ImGui::SliderFloat("Leaf LOD Distance", &leafLodDist, 5.0f, 60.0f);
+      ImGui::Text("%u trees: %u oak, %u maple, %u birch, %u spruce, %u apple",
+                  (uint32_t)treeInfos.size(),
+                  speciesCount[Species_Oak],
+                  speciesCount[Species_Maple],
+                  speciesCount[Species_Birch],
+                  speciesCount[Species_Spruce],
+                  speciesCount[Species_Apple]);
+      ImGui::Text("%u stem segments, %u leaves", totalSegments, totalLeaves);
+      ImGui::Separator();
+      ImGui::Text("Forest");
+      ImGui::Checkbox("Forest", &forestEnabled);
+      ImGui::SameLine();
+      ImGui::Checkbox("Occlusion Culling", &occlusionCulling);
+      ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
+      ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 800.0f, "%.0f m");
+      ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
+      ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
+      {
+        uint32_t near[kTreeLists] = {};
+        for (uint32_t i = 0; i != kNearSlots; i++)
+          near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
+        ImGui::Text("Geometry trees %u (shadow %u), impostors %u (shadow %u, far %u)",
+                    near[0],
+                    near[1],
+                    forestStats[kNearSlots],
+                    forestStats[kNearSlots + 1],
+                    forestStats[kNearSlots + 2]);
+        ImGui::Text("Occluded: geometry trees %u, impostors %u", forestStats[kNearSlots + 3], forestStats[kNearSlots + 4]);
+      }
+      ImGui::Separator();
+      ImGui::Text("Sun / Shadow");
+      ImGui::SliderFloat("Sun Elevation", &sunElevation, -5.0f, 89.0f, "%.0f deg");
+      ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
+      ImGui::SliderFloat("Shadow Distance", &shadowDistance, 20.0f, 400.0f, "%.0f m");
+      ImGui::SliderFloat("Tree Shadow Distance", &shadowDistanceFar, 100.0f, 1500.0f, "%.0f m");
+      ImGui::SliderFloat("Depth Bias", &depthBiasMeters, 0.0f, 0.3f, "%.3f m");
+      ImGui::Checkbox("Show Shadow Map", &showShadowMap);
+      if (showShadowMap) {
+        ImGui::Image(shadowMap.index(), ImVec2(256, 256));
+        ImGui::SameLine();
+        ImGui::Image(shadowMapFar.index(), ImVec2(256, 256));
+      }
+      ImGui::Separator();
+      ImGui::Text("SSAO");
+      ImGui::Checkbox("Enable SSAO", &ssaoEnabled);
+      if (ssaoEnabled) {
+        ImGui::SliderFloat("SSAO Radius", &ssaoRadius, 0.1f, 2.0f);
+        ImGui::SliderFloat("SSAO Bias", &ssaoBias, 0.001f, 0.1f, "%.3f");
+        ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
+      }
+      ImGui::Separator();
+      ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
+      ImGui::SameLine();
+      ImGui::Checkbox("FPS", &showFps);
+      ImGui::End();
+    }
+    // the FPS and the timings in the fly-by too
+    if (showFps)
+      app.drawFPS();
+    if (profileGpu) {
+      // the stages of several passes open into them
+      TimeRow passRows[kNumGpuStages][kMaxGpuStagePasses] = {};
+      TimeRow gpuRows[1 + kNumGpuStages] = {{"Frame", &profiler.frameTime, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)}};
+      for (uint32_t s = 0; s != kNumGpuStages; s++) {
+        uint32_t numPasses = 0;
+        for (; numPasses != kMaxGpuStagePasses && kGpuStages[s].passes[numPasses]; numPasses++)
+          passRows[s][numPasses] = {kGpuStages[s].passes[numPasses], &profiler.passTime[s][numPasses], kGpuStages[s].color};
+        if (numPasses > 1)
+          gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color, passRows[s], numPasses};
+        else
+          gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color};
+      }
+      gpuTimeWindow.draw(gpuRows, 1 + kNumGpuStages);
+      const TimeRow cpuRows[] = {
+          {"Frame", &cpuTime.frame, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)},
+          {"Update", &cpuTime.update, ImVec4(1.0f, 0.5f, 0.2f, 1.0f)},
+          {"Commands", &cpuTime.commands, ImVec4(0.4f, 0.7f, 1.0f, 1.0f)},
+          {"Submit", &cpuTime.submit, ImVec4(0.75f, 0.6f, 1.0f, 1.0f)},
+          {"Waiting", &cpuTime.wait, ImVec4(0.6f, 0.6f, 0.6f, 1.0f)}, // the rest of the frame interval
+      };
+      cpuTimeWindow.draw(cpuRows, uint32_t(LVK_ARRAY_NUM_ELEMENTS(cpuRows)));
+    }
+  };
+
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
     LVK_PROFILER_FUNCTION();
 
@@ -9270,37 +9471,40 @@ VULKAN_APP_MAIN {
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
     const uint32_t cloudCur = cloudParity ^ 1u;
-    CloudParams cloudParams;
-    {
-      const float windRad = glm::radians(cloudWindDirection);
-      const float texel = 2.0f * kCloudShadowHalf / kCloudShadowSize;
-      cloudParams = {
-          .layer = vec4(cloudBase, cloudBase + cloudThickness, cloudCoverage, cloudDensity),
-          .wind = vec4(-vec2(cosf(windRad), sinf(windRad)) * (cloudWindSpeed * currentTime),
-                       -0.1f * cloudWindSpeed * currentTime,
-                       cloudsEnabled ? 1.0f : 0.0f),
-          .shadow = vec4(floorf(cameraPos.x / texel) * texel, floorf(cameraPos.z / texel) * texel, kCloudShadowHalf, 0.0f),
-          .cirrus = vec4(8000.0f, cirrusCoverage, cirrusOpticalDepth, windRad),
-          .texShape = texCloudShape.index(),
-          .texDetail = texCloudDetail.index(),
-          .sampRepeat = cloudSampler.index(),
-          .texShadow = texCloudShadow.index(),
-          .texCloud = cloudHistory[cloudCur].index(),
-          .texCloudDepth = cloudHistoryDepth[cloudCur].index(),
-          .sampClamp = atmosphereSampler.index(),
-      };
-    }
+    const float cloudWindRad = glm::radians(cloudWindDirection);
+    const float cloudShadowTexel = 2.0f * kCloudShadowHalf / kCloudShadowSize;
+    const CloudParams cloudParams = {
+        .layer = vec4(cloudBase, cloudBase + cloudThickness, cloudCoverage, cloudDensity),
+        .wind = vec4(-vec2(cosf(cloudWindRad), sinf(cloudWindRad)) * (cloudWindSpeed * currentTime),
+                     -0.1f * cloudWindSpeed * currentTime,
+                     cloudsEnabled ? 1.0f : 0.0f),
+        .shadow = vec4(floorf(cameraPos.x / cloudShadowTexel) * cloudShadowTexel,
+                       floorf(cameraPos.z / cloudShadowTexel) * cloudShadowTexel,
+                       kCloudShadowHalf,
+                       0.0f),
+        .cirrus = vec4(8000.0f, cirrusCoverage, cirrusOpticalDepth, cloudWindRad),
+        .texShape = texCloudShape.index(),
+        .texDetail = texCloudDetail.index(),
+        .sampRepeat = cloudSampler.index(),
+        .texShadow = texCloudShadow.index(),
+        .texCloud = cloudHistory[cloudCur].index(),
+        .texCloudDepth = cloudHistoryDepth[cloudCur].index(),
+        .sampClamp = atmosphereSampler.index(),
+    };
 
-    PerFrame perFrameShadow = perFrame;
-    perFrameShadow.proj = lightProj;
-    perFrameShadow.view = lightViewRel;
-    perFrameShadow.light = mat4(1.0f);
-    perFrameShadow.cameraPos.w = float(kShadowMapSize);
-    PerFrame perFrameShadowFar = perFrameShadow;
-    perFrameShadowFar.proj = lightProjFar;
-    perFrameShadowFar.view = lightViewRelFar;
-    perFrameShadowFar.cameraPos.w = float(kShadowMapFarSize);
-    perFrameShadowFar.leafLodDist = -0.12f; // the field trees: a few leaves, scaled up (the same coverage)
+    // the shadow maps: the main camera's constants, seen from the light
+    auto perFrameFromLight = [&perFrame](const mat4& proj, const mat4& view, uint32_t mapSize, float leafLodDist) {
+      PerFrame pf = perFrame;
+      pf.proj = proj;
+      pf.view = view;
+      pf.light = mat4(1.0f);
+      pf.cameraPos.w = float(mapSize);
+      pf.leafLodDist = leafLodDist;
+      return pf;
+    };
+    const PerFrame perFrameShadow = perFrameFromLight(lightProj, lightViewRel, kShadowMapSize, perFrame.leafLodDist);
+    // the far cascade's field trees: a few leaves, scaled up (the same coverage)
+    const PerFrame perFrameShadowFar = perFrameFromLight(lightProjFar, lightViewRelFar, kShadowMapFarSize, -0.12f);
 
     const double cpuUpdateMs = msSince(cpuFrameStart);
     const Clock::time_point cpuCommandsStart = Clock::now();
@@ -10095,167 +10299,7 @@ VULKAN_APP_MAIN {
         buffer.cmdDraw(3);
         markPass("Post");
         app.imgui_->beginFrame(framebuffer);
-        if (!flyby.active) {
-          ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
-          ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
-          ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-          ImGui::Text("Camera");
-          if (ImGui::Button("Fly-by (F)"))
-            startFlyby(0.0f);
-          ImGui::SameLine();
-          ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
-          ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
-          ImGui::SameLine();
-          ImGui::Checkbox("Airplane", &airplaneEnabled);
-          for (size_t i = 0; i != presets.size(); i++) {
-            if (i)
-              ImGui::SameLine();
-            ImGui::PushID((int)i); // the preset names repeat other labels ("Forest")
-            if (ImGui::Button(presets[i].name))
-              applyPreset((int)i);
-            ImGui::PopID();
-          }
-          ImGui::Text("Position: %.0f, %.0f, %.0f (%.1f m above ground)",
-                      cameraPos.x,
-                      cameraPos.y,
-                      cameraPos.z,
-                      cameraPos.y - groundHeight(cameraPos.x, cameraPos.z));
-          ImGui::Separator();
-          ImGui::Text("Terrain / Atmosphere");
-          ImGui::SliderFloat("Terrain LOD Distance", &terrainLodBase, 80.0f, 400.0f, "%.0f m");
-          ImGui::Text("%u patches (%u in the shadow map), %.2fM triangles",
-                      (uint32_t)terrainNodes.size(),
-                      (uint32_t)terrainNodesShadow.size(),
-                      float(terrainNodes.size() * kPatchQuads * kPatchQuads * 2) * 1e-6f);
-          ImGui::Checkbox("Auto Exposure", &autoExposure);
-          if (autoExposure)
-            ImGui::SliderFloat("Exposure Compensation", &exposureCompensation, -3.0f, 3.0f, "%+.1f EV");
-          else
-            ImGui::SliderFloat("Exposure", &exposure, 0.5f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
-          ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
-          ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
-          ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
-          ImGui::Separator();
-          ImGui::Text("Clouds");
-          ImGui::Checkbox("Clouds", &cloudsEnabled);
-          ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
-          ImGui::SliderFloat("Cloud Density", &cloudDensity, 0.005f, 0.2f, "%.3f / m", ImGuiSliderFlags_Logarithmic);
-          ImGui::SliderFloat("Cloud Base", &cloudBase, 1000.0f, 8000.0f, "%.0f m");
-          ImGui::SliderFloat("Cloud Thickness", &cloudThickness, 300.0f, 6000.0f, "%.0f m");
-          ImGui::SliderFloat("Cloud Wind Speed", &cloudWindSpeed, 0.0f, 60.0f, "%.0f m/s");
-          ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
-          ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
-          ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
-          ImGui::Separator();
-          ImGui::Text("Grass");
-          ImGui::Checkbox("Grass", &grassEnabled);
-          ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
-          ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
-          ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
-          ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
-          ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
-          ImGui::SliderFloat("Max Blade Widening", &grassMaxWidening, 1.0f, 8.0f);
-          ImGui::Text("Blades: %.2fM (depth %.2fM, shadow %.2fM)", grassBlades[0] * 1e-6f, grassBlades[1] * 1e-6f, grassBlades[2] * 1e-6f);
-          ImGui::Separator();
-          ImGui::Text("Wind");
-          ImGui::SliderFloat("Wind Strength", &windStrength, 0.0f, 2.0f);
-          ImGui::SliderFloat("Wind Direction", &windAngle, 0.0f, 360.0f, "%.0f deg");
-          ImGui::SliderFloat("Wind Frequency", &windFrequency, 1.0f, 16.0f, "%.0f");
-          ImGui::SliderFloat("Wind Speed", &windSpeed, 0.5f, 5.0f);
-          ImGui::SliderFloat("Gust Strength", &gustStrength, 0.0f, 1.0f);
-          ImGui::SliderFloat("Gust Frequency", &gustFrequency, 1.0f, 4.0f, "%.0f");
-          ImGui::Separator();
-          ImGui::Text("Trees");
-          char seasonFormat[32];
-          snprintf(seasonFormat, sizeof(seasonFormat), "%%.2f (%s)", seasonName(season));
-          ImGui::SliderFloat("Season", &season, 0.0f, 3.999f, seasonFormat);
-          ImGui::Checkbox("Cycle Seasons", &animateSeasons);
-          if (animateSeasons)
-            ImGui::SliderFloat("Season Speed", &seasonSpeed, 0.01f, 0.5f);
-          ImGui::SliderFloat("Tree Wind Response", &treeWind, 0.0f, 3.0f);
-          ImGui::SliderFloat("Leaf LOD Distance", &leafLodDist, 5.0f, 60.0f);
-          ImGui::Text("%u trees: %u oak, %u maple, %u birch, %u spruce, %u apple",
-                      (uint32_t)treeInfos.size(),
-                      speciesCount[Species_Oak],
-                      speciesCount[Species_Maple],
-                      speciesCount[Species_Birch],
-                      speciesCount[Species_Spruce],
-                      speciesCount[Species_Apple]);
-          ImGui::Text("%u stem segments, %u leaves", totalSegments, totalLeaves);
-          ImGui::Separator();
-          ImGui::Text("Forest");
-          ImGui::Checkbox("Forest", &forestEnabled);
-          ImGui::SameLine();
-          ImGui::Checkbox("Occlusion Culling", &occlusionCulling);
-          ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
-          ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 800.0f, "%.0f m");
-          ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
-          ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
-          {
-            uint32_t near[kTreeLists] = {};
-            for (uint32_t i = 0; i != kNearSlots; i++)
-              near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
-            ImGui::Text("Geometry trees %u (shadow %u), impostors %u (shadow %u, far %u)",
-                        near[0],
-                        near[1],
-                        forestStats[kNearSlots],
-                        forestStats[kNearSlots + 1],
-                        forestStats[kNearSlots + 2]);
-            ImGui::Text("Occluded: geometry trees %u, impostors %u", forestStats[kNearSlots + 3], forestStats[kNearSlots + 4]);
-          }
-          ImGui::Separator();
-          ImGui::Text("Sun / Shadow");
-          ImGui::SliderFloat("Sun Elevation", &sunElevation, -5.0f, 89.0f, "%.0f deg");
-          ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
-          ImGui::SliderFloat("Shadow Distance", &shadowDistance, 20.0f, 400.0f, "%.0f m");
-          ImGui::SliderFloat("Tree Shadow Distance", &shadowDistanceFar, 100.0f, 1500.0f, "%.0f m");
-          ImGui::SliderFloat("Depth Bias", &depthBiasMeters, 0.0f, 0.3f, "%.3f m");
-          ImGui::Checkbox("Show Shadow Map", &showShadowMap);
-          if (showShadowMap) {
-            ImGui::Image(shadowMap.index(), ImVec2(256, 256));
-            ImGui::SameLine();
-            ImGui::Image(shadowMapFar.index(), ImVec2(256, 256));
-          }
-          ImGui::Separator();
-          ImGui::Text("SSAO");
-          ImGui::Checkbox("Enable SSAO", &ssaoEnabled);
-          if (ssaoEnabled) {
-            ImGui::SliderFloat("SSAO Radius", &ssaoRadius, 0.1f, 2.0f);
-            ImGui::SliderFloat("SSAO Bias", &ssaoBias, 0.001f, 0.1f, "%.3f");
-            ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
-          }
-          ImGui::Separator();
-          ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
-          ImGui::SameLine();
-          ImGui::Checkbox("FPS", &showFps);
-          ImGui::End();
-        }
-        // the FPS and the timings in the fly-by too
-        if (showFps)
-          app.drawFPS();
-        if (profileGpu) {
-          // the stages of several passes open into them
-          TimeRow passRows[kNumGpuStages][kMaxGpuStagePasses] = {};
-          TimeRow gpuRows[1 + kNumGpuStages] = {{"Frame", &profiler.frameTime, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)}};
-          for (uint32_t s = 0; s != kNumGpuStages; s++) {
-            uint32_t numPasses = 0;
-            for (; numPasses != kMaxGpuStagePasses && kGpuStages[s].passes[numPasses]; numPasses++)
-              passRows[s][numPasses] = {kGpuStages[s].passes[numPasses], &profiler.passTime[s][numPasses], kGpuStages[s].color};
-            if (numPasses > 1)
-              gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color, passRows[s], numPasses};
-            else
-              gpuRows[1 + s] = {kGpuStages[s].name, &profiler.stageTime[s], kGpuStages[s].color};
-          }
-          gpuTimeWindow.draw(gpuRows, 1 + kNumGpuStages);
-          const TimeRow cpuRows[] = {
-              {"Frame", &cpuTime.frame, ImVec4(1.0f, 1.0f, 1.0f, 1.0f)},
-              {"Update", &cpuTime.update, ImVec4(1.0f, 0.5f, 0.2f, 1.0f)},
-              {"Commands", &cpuTime.commands, ImVec4(0.4f, 0.7f, 1.0f, 1.0f)},
-              {"Submit", &cpuTime.submit, ImVec4(0.75f, 0.6f, 1.0f, 1.0f)},
-              {"Waiting", &cpuTime.wait, ImVec4(0.6f, 0.6f, 0.6f, 1.0f)}, // the rest of the frame interval
-          };
-          cpuTimeWindow.draw(cpuRows, uint32_t(LVK_ARRAY_NUM_ELEMENTS(cpuRows)));
-        }
+        drawUI(cameraPos);
         app.imgui_->endFrame(buffer);
       }
       buffer.cmdEndRendering();
