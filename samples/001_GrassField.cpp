@@ -131,13 +131,14 @@ constexpr uint32_t kShadowMapSize = 4096;
 constexpr uint32_t kShadowMapFarSize = 4096; // the far cascade: the trees out to 1.5 km
 constexpr uint32_t kNumTrees = 52;
 constexpr uint32_t kMaxStemLevels = 4;
-constexpr uint32_t kLeafVerts = 4; // quad (triangle strip)
+constexpr uint32_t kLeafIndices = 6; // a quad: two triangles over 4 vertices
 constexpr uint32_t kNoParent = 0xFFFFFFFFu;
 constexpr float kMinStemRadius = 0.0012f;
 
-// tube tessellation per stem level: {sides, rings}; drawn as triangle lists of sides * rings * 6 vertices
+// tube tessellation per stem level: {sides, rings}; drawn as indexed grids, sides * rings * 6 indices per segment
 constexpr uint32_t kStemTessellation[kMaxStemLevels][2] = {{16, 4}, {10, 3}, {6, 2}, {4, 1}};
 constexpr uint32_t kStemTessellationFar[kMaxStemLevels][2] = {{8, 2}, {5, 2}, {3, 1}, {3, 1}}; // last distance bucket
+constexpr uint32_t kIndirectStride = sizeof(uint32_t) * 5; // the tree draws: indexed (stems, leaves) and not (impostors)
 
 // forest: prototype trees instanced over the canopy cover; full geometry up close, impostors further away
 constexpr uint32_t kNumForestProtos = 15; // 3 spruces, 2 birches, 2 maples, 2 oaks; 6 open-grown giants
@@ -3989,8 +3990,11 @@ void crownOut(uint instIndex, TreeInstance inst, out uvec4 crown, out vec4 spher
 
 void main() {
   TreeDraw d = pc.draws.draws[gl_DrawID];
-  uint segIndex = d.first + uint(gl_InstanceIndex) % d.count;
-  TreeInstance inst = pc.inst.instances[d.instFirst + uint(gl_InstanceIndex) / d.count];
+  // one instance per tree, its segments one after the other: (sides + 1) x (rings + 1) grid vertices each (see stemIndexBase)
+  uint gridVerts = (pc.sides + 1u) * (pc.rings + 1u);
+  uint segIndex = d.first + uint(gl_VertexIndex) / gridVerts;
+  uint gridVertex = uint(gl_VertexIndex) % gridVerts;
+  TreeInstance inst = pc.inst.instances[d.instFirst + uint(gl_InstanceIndex)];
   TreeSegment s = pc.segs.segments[segIndex];
   float scale = inst.posScale.w;
 
@@ -4007,12 +4011,9 @@ void main() {
     return;
   }
 
-  // counter-clockwise seen from outside (around the stem, then along it): the back faces culled are the far side
-  const uvec2 kCorner[6] = uvec2[6](uvec2(0, 0), uvec2(1, 0), uvec2(0, 1), uvec2(1, 0), uvec2(1, 1), uvec2(0, 1));
-  uint quad = uint(gl_VertexIndex) / 6u;
-  uint corner = uint(gl_VertexIndex) % 6u;
-  uint side = quad % pc.sides + kCorner[corner].x;
-  uint ring = quad / pc.sides + kCorner[corner].y;
+  // a vertex of the grid: the index buffer has its quads, so each vertex is shaded once and not by every quad around it
+  uint side = gridVertex % (pc.sides + 1u);
+  uint ring = gridVertex / (pc.sides + 1u);
   float u = float(ring) / float(pc.rings);
   float theta = float(side) / float(pc.sides) * 6.2831853;
 
@@ -4066,7 +4067,7 @@ void main() {
   v_Species = uint(tree.base.w + 0.5);
   v_StemRadius = s.stemRadius;
   v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
-  crownOut(d.instFirst + uint(gl_InstanceIndex) / d.count, inst, v_Crown, v_Sphere, v_Frame);
+  crownOut(d.instFirst + uint(gl_InstanceIndex), inst, v_Crown, v_Sphere, v_Frame);
   gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
 )";
@@ -4306,8 +4307,9 @@ vec3 seasonalLeafColor(int species, float S, float cv) {
 
 void main() {
   TreeDraw d = pc.draws.draws[gl_DrawID];
-  TreeLeaf leaf = pc.leaves.leaves[d.first + uint(gl_InstanceIndex) % d.count];
-  TreeInstance inst = pc.inst.instances[d.instFirst + uint(gl_InstanceIndex) / d.count];
+  // one instance per tree, its leaves one after the other: 4 vertices each (two triangles, see bufLeafIndices)
+  TreeLeaf leaf = pc.leaves.leaves[d.first + uint(gl_VertexIndex) / 4u];
+  TreeInstance inst = pc.inst.instances[d.instFirst + uint(gl_InstanceIndex)];
   TreeSegment seg = pc.segs.segments[leaf.segment];
   TreeInfo tree = pc.trees.trees[seg.tree];
   int species = int(tree.base.w + 0.5);
@@ -4346,7 +4348,7 @@ void main() {
   float size = leaf.size * scale;
 
   LeafShape sh = pc.shapes.shapes[leaf.shape];
-  vec2 corner = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1);
+  vec2 corner = vec2(gl_VertexIndex & 1, (gl_VertexIndex >> 1) & 1);
   vec2 local = mix(sh.bbox.xy, sh.bbox.zw, corner);
 
   SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + leaf.segment];
@@ -4393,7 +4395,7 @@ void main() {
   v_Kind = leaf.kind;
   v_AO = leaf.ao;
   v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
-  crownOut(d.instFirst + uint(gl_InstanceIndex) / d.count, inst, v_Crown, v_Sphere, v_Frame);
+  crownOut(d.instFirst + uint(gl_InstanceIndex), inst, v_Crown, v_Sphere, v_Frame);
   v_Frame.w = fract(leaf.rnd * 53.71 + 0.29); // the leaf's own random number (see the leaf FS)
   gl_Position = pc.perFrame.proj * view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
 }
@@ -5239,20 +5241,28 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 %TREE_COMMON%
 
 layout(std430, buffer_reference) readonly buffer ForestCounters { uint count[]; };
-layout(std430, buffer_reference) writeonly buffer IndirectDraws { uvec4 cmds[]; };
+// 5 words per command: VkDrawIndexedIndirectCommand for the stems and the leaves (the index count covers every segment
+// or leaf of a tree, an instance per tree), VkDrawIndirectCommand (and a word unused) for the impostors
+layout(std430, buffer_reference) writeonly buffer IndirectDraws { uint cmds[]; };
 
 layout(push_constant) uniform constants {
   ForestCounters counters;
   TreeDraws draws;
   IndirectDraws cmds;
-  uvec4 vertsPerLevel;    // stem levels
-  uvec4 vertsPerLevelFar; // stem levels in the far distance buckets
-  uvec4 vertsPerLevelStrip;    // the shadow casters' stems (strips, see codeStemVS)
-  uvec4 vertsPerLevelStripFar;
-  uint vertsPerLeaf;
+  uvec4 indicesPerLevel;    // stem levels
+  uvec4 indicesPerLevelFar; // stem levels in the far distance buckets
+  uvec4 indicesPerLevelStrip;    // the shadow casters' stems (strips, see codeStemVS)
+  uvec4 indicesPerLevelStripFar;
+  uint indicesPerLeaf;
 } pc;
 
 %CONSTS%
+
+void writeCmd(uint i, uvec4 cmd) {
+  for (uint k = 0u; k != 4u; k++)
+    pc.cmds.cmds[i * 5u + k] = cmd[k];
+  pc.cmds.cmds[i * 5u + 4u] = 0u; // an indexed command's firstInstance
+}
 
 void main() {
   uint i = gl_GlobalInvocationID.x;
@@ -5264,16 +5274,16 @@ void main() {
     uint list = i / (kNumForestProtos * kLodBuckets * kTreeDrawLevels);
     uint slot = (list * kNumForestProtos + proto) * kLodBuckets + bucket;
     uint n = min(pc.counters.count[slot], kMaxNearTrees);
-    uvec4 stemVerts = list == 0u ? (bucket < kFarBucket ? pc.vertsPerLevel : pc.vertsPerLevelFar)
-                                 : (bucket < kFarBucket ? pc.vertsPerLevelStrip : pc.vertsPerLevelStripFar);
-    uint verts = level < kMaxStemLevels ? stemVerts[level] : pc.vertsPerLeaf;
-    pc.cmds.cmds[i] = uvec4(verts, n * pc.draws.draws[i].count, 0u, 0u);
+    uvec4 stemIndices = list == 0u ? (bucket < kFarBucket ? pc.indicesPerLevel : pc.indicesPerLevelFar)
+                                 : (bucket < kFarBucket ? pc.indicesPerLevelStrip : pc.indicesPerLevelStripFar);
+    uint indices = level < kMaxStemLevels ? stemIndices[level] : pc.indicesPerLeaf;
+    writeCmd(i, uvec4(indices * pc.draws.draws[i].count, n, 0u, 0u));
   } else if (i == kForestDraws) {
-    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots], kMaxImpostors), 0u, kImpostorBase);
+    writeCmd(i, uvec4(4u, min(pc.counters.count[kNearSlots], kMaxImpostors), 0u, kImpostorBase));
   } else if (i == kForestDraws + 1u) {
-    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 1u], kMaxShadowImpostors), 0u, kShadowImpostorBase);
+    writeCmd(i, uvec4(4u, min(pc.counters.count[kNearSlots + 1u], kMaxShadowImpostors), 0u, kShadowImpostorBase));
   } else if (i == kForestDraws + 2u) {
-    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 2u], kMaxFarShadowImpostors), 0u, kFarShadowImpostorBase);
+    writeCmd(i, uvec4(4u, min(pc.counters.count[kNearSlots + 2u], kMaxFarShadowImpostors), 0u, kFarShadowImpostorBase));
   }
 }
 )";
@@ -7770,7 +7780,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::BufferHandle> bufTreeIndirect = ctx->createBuffer({
       .usage = lvk::BufferUsageBits_Storage | lvk::BufferUsageBits_Indirect,
       .storage = lvk::StorageType_Device,
-      .size = sizeof(uint32_t) * 4 * (kForestDraws + 3),
+      .size = kIndirectStride * (kForestDraws + 3),
       .debugName = "Buffer: forest indirect draws",
   });
   lvk::Holder<lvk::BufferHandle> bufBakePerFrame = ctx->createBuffer({
@@ -8251,7 +8261,7 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineLeaf = ctx->createRenderPipeline({
-      .topology = lvk::Topology_TriangleStrip,
+      .topology = lvk::Topology_Triangle,
       .smVert = smLeafVert,
       .smFrag = smLeafFrag,
       .color = {{.format = kHDRFormat}},
@@ -8331,7 +8341,7 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowLeaf = ctx->createRenderPipeline({
-      .topology = lvk::Topology_TriangleStrip,
+      .topology = lvk::Topology_Triangle,
       .smVert = smLeafVert,
       .smFrag = smLeafShadowFrag,
       .depthFormat = lvk::Format_Z_F32,
@@ -8350,7 +8360,7 @@ VULKAN_APP_MAIN {
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthLeaf = ctx->createRenderPipeline({
-      .topology = lvk::Topology_TriangleStrip,
+      .topology = lvk::Topology_Triangle,
       .smVert = smLeafVert,
       .smFrag = smLeafDepthFrag,
       .depthFormat = lvk::Format_Z_F32,
@@ -8372,7 +8382,7 @@ VULKAN_APP_MAIN {
       .debugName = "Pipeline: impostor bake stem",
   });
   lvk::Holder<lvk::RenderPipelineHandle> pipelineBakeLeaf = ctx->createRenderPipeline({
-      .topology = lvk::Topology_TriangleStrip,
+      .topology = lvk::Topology_Triangle,
       .smVert = smLeafVert,
       .smFrag = smLeafBakeFrag,
       .color = {{.format = kAtlasFormats[0]}, {.format = kAtlasFormats[1]}, {.format = kAtlasFormats[2]}},
@@ -8844,6 +8854,12 @@ VULKAN_APP_MAIN {
     uint32_t animStride;
   };
   // strip: a shadow caster, one quad per ring (see codeStemVS)
+  auto stemSides = [](uint32_t level, bool far = false, bool strip = false) {
+    return strip ? 1u : far ? kStemTessellationFar[level][0] : kStemTessellation[level][0];
+  };
+  auto stemRings = [](uint32_t level, bool far = false) {
+    return far ? kStemTessellationFar[level][1] : kStemTessellation[level][1];
+  };
   auto pushStem = [&](lvk::ICommandBuffer& buffer, uint64_t perFrame, uint32_t level, uint32_t draw, bool far = false,
                       bool strip = false) {
     const StemPushConstants pc = {
@@ -8851,8 +8867,8 @@ VULKAN_APP_MAIN {
         .segs = ctx->gpuAddress(bufTreeSegments),
         .anims = ctx->gpuAddress(bufSegmentAnims),
         .trees = ctx->gpuAddress(bufTreeInfos),
-        .sides = strip ? 1u : far ? kStemTessellationFar[level][0] : kStemTessellation[level][0],
-        .rings = far ? kStemTessellationFar[level][1] : kStemTessellation[level][1],
+        .sides = stemSides(level, far, strip),
+        .rings = stemRings(level, far),
         .inst = ctx->gpuAddress(bufTreeInstances),
         .draws = ctx->gpuAddress(bufTreeDraws) + draw * sizeof(TreeDraw),
         .animStride = totalSegments,
@@ -8873,9 +8889,69 @@ VULKAN_APP_MAIN {
     };
     buffer.cmdPushConstants(pc);
   };
-  auto stemVerts = [](uint32_t level, bool far = false, bool strip = false) {
-    return (strip ? 1 : far ? kStemTessellationFar[level][0] : kStemTessellation[level][0]) *
-           (far ? kStemTessellationFar[level][1] : kStemTessellation[level][1]) * 6;
+  // a segment: sides x rings quads of two triangles over a (sides + 1) x (rings + 1) grid of vertices
+  auto stemIndexCount = [&](uint32_t level, bool far = false, bool strip = false) {
+    return stemSides(level, far, strip) * stemRings(level, far) * 6;
+  };
+  auto stemIndexCounts = [&](bool far, bool strip) {
+    return glm::uvec4(stemIndexCount(0, far, strip), stemIndexCount(1, far, strip), stemIndexCount(2, far, strip),
+                      stemIndexCount(3, far, strip));
+  };
+  auto stemGridVerts = [&](uint32_t level, bool far = false, bool strip = false) {
+    return (stemSides(level, far, strip) + 1) * (stemRings(level, far) + 1);
+  };
+  // The tree draws run an instance per tree (many short instances leave the vertex batches mostly empty) and index all of
+  // its segments (leaves) one after the other. The stems: the quads of a (sides + 1) x (rings + 1) grid per segment, one
+  // range per level and tessellation, as long as the most segments of a level a tree has; two triangles per quad,
+  // counter-clockwise seen from outside (around the stem, then along it), so the back faces culled are the far side. The
+  // field trees, one draw of many more segments, in chunks of a forest tree's (see drawTrees)
+  uint32_t stemIndexBase[kMaxStemLevels][2][2] = {}; // [level][far][strip], in indices
+  uint32_t stemChunk[kMaxStemLevels] = {};          // segments
+  uint32_t maxLeaves = 1;
+  for (uint32_t p = 0; p != kNumForestProtos; p++)
+    maxLeaves = std::max(maxLeaves, protoLeafCount[p]);
+  lvk::Holder<lvk::BufferHandle> bufStemIndices;
+  lvk::Holder<lvk::BufferHandle> bufLeafIndices;
+  {
+    std::vector<uint32_t> indices;
+    for (uint32_t l = 0; l != kMaxStemLevels; l++) {
+      for (uint32_t p = 0; p != kNumForestProtos; p++)
+        stemChunk[l] = std::max({stemChunk[l], protoSegCount[p][l], 1u});
+      for (const bool far : {false, true})
+        for (const bool strip : {false, true}) {
+          const uint32_t sides = stemSides(l, far, strip);
+          const uint32_t gridVerts = stemGridVerts(l, far, strip);
+          stemIndexBase[l][far][strip] = uint32_t(indices.size());
+          for (uint32_t seg = 0; seg != stemChunk[l]; seg++)
+            for (uint32_t quad = 0; quad != sides * stemRings(l, far); quad++) {
+              const uint32_t v = seg * gridVerts + quad / sides * (sides + 1) + quad % sides;
+              for (const uint32_t c : {0u, 1u, sides + 1, 1u, sides + 2, sides + 1})
+                indices.push_back(v + c);
+            }
+        }
+    }
+    bufStemIndices = ctx->createBuffer({
+        .usage = lvk::BufferUsageBits_Index,
+        .storage = lvk::StorageType_Device,
+        .size = indices.size() * sizeof(uint32_t),
+        .data = indices.data(),
+        .debugName = "Buffer: stem indices",
+    });
+    // the leaves: two triangles over the 4 corners of each
+    indices.clear();
+    for (uint32_t leaf = 0; leaf != maxLeaves; leaf++)
+      for (const uint32_t c : {0u, 1u, 2u, 2u, 1u, 3u})
+        indices.push_back(leaf * 4 + c);
+    bufLeafIndices = ctx->createBuffer({
+        .usage = lvk::BufferUsageBits_Index,
+        .storage = lvk::StorageType_Device,
+        .size = indices.size() * sizeof(uint32_t),
+        .data = indices.data(),
+        .debugName = "Buffer: leaf indices",
+    });
+  }
+  auto bindStemIndices = [&](lvk::ICommandBuffer& buffer, uint32_t level, bool far = false, bool strip = false) {
+    buffer.cmdBindIndexBuffer(bufStemIndices, lvk::IndexFormat_UI32, stemIndexBase[level][far][strip] * sizeof(uint32_t));
   };
 
   // Draws the field trees and a list of geometry forest trees (0 = camera, 1 = shadow casters): per stem level and for the
@@ -8894,28 +8970,35 @@ VULKAN_APP_MAIN {
     for (uint32_t l = 0; l != kMaxStemLevels; l++) {
       if (fieldSegCount[l]) {
         pushStem(buffer, perFrame, l, kFieldDraws + l, false, strip);
-        buffer.cmdDraw(stemVerts(l, false, strip), fieldSegCount[l]);
+        bindStemIndices(buffer, l, false, strip);
+        for (uint32_t first = 0; first < fieldSegCount[l]; first += stemChunk[l])
+          buffer.cmdDrawIndexed(stemIndexCount(l, false, strip) * std::min(stemChunk[l], fieldSegCount[l] - first), 1, 0,
+                                int32_t(first * stemGridVerts(l, false, strip)));
       }
       if (drawForest) {
         // the far distance buckets with a coarser tessellation
         const uint32_t draw = (list * kTreeDrawLevels + l) * kDrawsPerLevel;
         const uint32_t drawFar = draw + kFarBucket * kNumForestProtos;
         pushStem(buffer, perFrame, l, draw, false, strip);
-        buffer.cmdDrawIndirect(bufTreeIndirect, draw * sizeof(uint32_t) * 4, drawFar - draw, sizeof(uint32_t) * 4);
+        bindStemIndices(buffer, l, false, strip);
+        buffer.cmdDrawIndexedIndirect(bufTreeIndirect, draw * kIndirectStride, drawFar - draw, kIndirectStride);
         pushStem(buffer, perFrame, l, drawFar, true, strip);
-        buffer.cmdDrawIndirect(
-            bufTreeIndirect, drawFar * sizeof(uint32_t) * 4, (kLodBuckets - kFarBucket) * kNumForestProtos, sizeof(uint32_t) * 4);
+        bindStemIndices(buffer, l, true, strip);
+        buffer.cmdDrawIndexedIndirect(
+            bufTreeIndirect, drawFar * kIndirectStride, (kLodBuckets - kFarBucket) * kNumForestProtos, kIndirectStride);
       }
     }
     buffer.cmdBindRenderPipeline(leafPipeline);
+    buffer.cmdBindIndexBuffer(bufLeafIndices, lvk::IndexFormat_UI32);
     if (fieldLeafCount) {
       pushLeaf(buffer, perFrame, kFieldDraws + kMaxStemLevels);
-      buffer.cmdDraw(kLeafVerts, fieldLeafCount);
+      for (uint32_t first = 0; first < fieldLeafCount; first += maxLeaves)
+        buffer.cmdDrawIndexed(kLeafIndices * std::min(maxLeaves, fieldLeafCount - first), 1, 0, int32_t(first * 4));
     }
     if (drawForest) {
       const uint32_t draw = (list * kTreeDrawLevels + kMaxStemLevels) * kDrawsPerLevel;
       pushLeaf(buffer, perFrame, draw);
-      buffer.cmdDrawIndirect(bufTreeIndirect, draw * sizeof(uint32_t) * 4, kDrawsPerLevel, sizeof(uint32_t) * 4);
+      buffer.cmdDrawIndexedIndirect(bufTreeIndirect, draw * kIndirectStride, kDrawsPerLevel, kIndirectStride);
     }
   };
 
@@ -8939,7 +9022,7 @@ VULKAN_APP_MAIN {
             .shadowPass = list != 0 ? 1u : 0u,
         };
         buffer.cmdPushConstants(pc);
-        buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + list) * sizeof(uint32_t) * 4, 1, sizeof(uint32_t) * 4);
+        buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + list) * kIndirectStride, 1, kIndirectStride);
       };
 
   // Bakes the impostor of a prototype: kImpostorFrames^2 orthographic views of the upper hemisphere in the rest pose,
@@ -9004,11 +9087,13 @@ VULKAN_APP_MAIN {
               if (!protoSegCount[p][l])
                 continue;
               pushStem(buffer, perFrame, l, kBakeDraws + p * kTreeDrawLevels + l);
-              buffer.cmdDraw(stemVerts(l), protoSegCount[p][l]);
+              bindStemIndices(buffer, l);
+              buffer.cmdDrawIndexed(stemIndexCount(l) * protoSegCount[p][l]);
             }
           } else if (bakeLeaves) {
             pushLeaf(buffer, perFrame, kBakeDraws + p * kTreeDrawLevels + kMaxStemLevels);
-            buffer.cmdDraw(kLeafVerts, bakeLeaves);
+            buffer.cmdBindIndexBuffer(bufLeafIndices, lvk::IndexFormat_UI32);
+            buffer.cmdDrawIndexed(kLeafIndices * bakeLeaves);
           }
         }
       }
@@ -9681,22 +9766,20 @@ VULKAN_APP_MAIN {
       const struct {
         uint64_t counters, draws, cmds;
         uint32_t pad[2];
-        glm::uvec4 vertsPerLevel;
-        glm::uvec4 vertsPerLevelFar;
-        glm::uvec4 vertsPerLevelStrip;
-        glm::uvec4 vertsPerLevelStripFar;
-        uint32_t vertsPerLeaf;
+        glm::uvec4 indicesPerLevel;
+        glm::uvec4 indicesPerLevelFar;
+        glm::uvec4 indicesPerLevelStrip;
+        glm::uvec4 indicesPerLevelStripFar;
+        uint32_t indicesPerLeaf;
       } indirectPC = {
           .counters = ctx->gpuAddress(bufForestCounters),
           .draws = ctx->gpuAddress(bufTreeDraws),
           .cmds = ctx->gpuAddress(bufTreeIndirect),
-          .vertsPerLevel = glm::uvec4(stemVerts(0), stemVerts(1), stemVerts(2), stemVerts(3)),
-          .vertsPerLevelFar = glm::uvec4(stemVerts(0, true), stemVerts(1, true), stemVerts(2, true), stemVerts(3, true)),
-          .vertsPerLevelStrip =
-              glm::uvec4(stemVerts(0, false, true), stemVerts(1, false, true), stemVerts(2, false, true), stemVerts(3, false, true)),
-          .vertsPerLevelStripFar =
-              glm::uvec4(stemVerts(0, true, true), stemVerts(1, true, true), stemVerts(2, true, true), stemVerts(3, true, true)),
-          .vertsPerLeaf = kLeafVerts,
+          .indicesPerLevel = stemIndexCounts(false, false),
+          .indicesPerLevelFar = stemIndexCounts(true, false),
+          .indicesPerLevelStrip = stemIndexCounts(false, true),
+          .indicesPerLevelStripFar = stemIndexCounts(true, true),
+          .indicesPerLeaf = kLeafIndices,
       };
       buffer.cmdBindComputePipeline(pipelineForestIndirect);
       buffer.cmdPushConstants(indirectPC);
