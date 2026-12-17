@@ -2605,22 +2605,27 @@ layout(push_constant) uniform constants {
   Clouds clouds;
   uint texOut;
   uint size;
+  uint rowStep; // the rows updated: every rowStep-th from rowPhase
+  uint rowPhase;
 } pc;
 
 %CLOUD_FUNC%
 
 void main() {
-  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 xy = ivec2(gl_GlobalInvocationID.x, gl_GlobalInvocationID.y * pc.rowStep + pc.rowPhase);
   if (xy.x >= int(pc.size) || xy.y >= int(pc.size))
     return;
   Clouds c = pc.clouds;
   vec2 xz = c.shadow.xy + ((vec2(xy) + 0.5) / float(pc.size) * 2.0 - 1.0) * c.shadow.z;
   vec3 L = pc.sunDir.xyz;
   float thickness = c.layer.y - c.layer.x;
-  const int kSteps = 32;
-  float dt = min(thickness / max(L.y, 0.02), 60000.0) / float(kSteps);
+  // steps of ~150 m along the sun at most: with the sun low the path across the layer is long (14 km through 1.5 km at 6 deg),
+  // and fewer steps alias into blotches
+  float path = min(thickness / max(L.y, 0.02), 60000.0);
+  int steps = clamp(int(ceil(path / 150.0)), 32, 128);
+  float dt = path / float(steps);
   float tau = 0.0;
-  for (int i = 0; i != kSteps; i++) {
+  for (int i = 0; i != steps; i++) {
     vec3 p = vec3(xz.x, c.layer.x, xz.y) + L * ((float(i) + 0.5) * dt);
     float h = (p.y - c.layer.x) / thickness;
     float shape = cloudShape(c, p, h, cloudWeather(c, p.xz));
@@ -8096,6 +8101,13 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> cloudNew, cloudNewDepth, cloudHistory[2], cloudHistoryDepth[2];
   uint32_t cloudParity = 0;
   uint32_t cloudFrame = 0;
+  // the cloud shadows are updated a few rows at a time while what they depend on stays (see the cloud shadow pass)
+  constexpr uint32_t kCloudShadowRowStep = 4;
+  bool cloudShadowValid = false;
+  uint32_t cloudShadowFrame = 0;
+  vec3 cloudShadowSun(0.0f);
+  vec2 cloudShadowCenter(0.0f);
+  vec4 cloudShadowLayer(0.0f);
   bool cloudHistoryValid = false;
   float cloudBase = 3300.0f, cloudThickness = 2700.0f; // m
   float cloudDensity = 0.04f; // extinction of the densest cloud (1/m)
@@ -9879,16 +9891,35 @@ VULKAN_APP_MAIN {
       int32_t phaseX = 0, phaseY = 0;
     };
     if (cloudsEnabled) {
+      // the clouds drift a few meters a frame over texels of 125 m: a quarter of the rows each frame, all of them when the
+      // sun, the map's center or the cloud layer change
+      const vec2 center = vec2(cloudParams.shadow.x, cloudParams.shadow.y);
+      const bool isCloudShadowStale = !cloudShadowValid || lightDir != cloudShadowSun || center != cloudShadowCenter ||
+                                      cloudParams.layer != cloudShadowLayer;
+      const uint32_t rowStep = isCloudShadowStale ? 1u : kCloudShadowRowStep;
       const struct {
         vec4 sunDir;
         uint64_t clouds;
-        uint32_t texOut, size;
-      } cloudShadowPC = {vec4(lightDir, 0.0f), ctx->gpuAddress(bufClouds), texCloudShadow.index(), kCloudShadowSize};
+        uint32_t texOut, size, rowStep, rowPhase;
+      } cloudShadowPC = {
+          .sunDir = vec4(lightDir, 0.0f),
+          .clouds = ctx->gpuAddress(bufClouds),
+          .texOut = texCloudShadow.index(),
+          .size = kCloudShadowSize,
+          .rowStep = rowStep,
+          .rowPhase = isCloudShadowStale ? 0u : cloudShadowFrame++ % kCloudShadowRowStep,
+      };
       lvk::TextureHandle noise[] = {texCloudShape, texCloudDetail};
       buffer.cmdBindComputePipeline(pipelineCloudShadow);
       buffer.cmdPushConstants(cloudShadowPC);
-      buffer.cmdDispatch({kCloudShadowSize / 8, kCloudShadowSize / 8, 1},
+      buffer.cmdDispatch({kCloudShadowSize / 8, kCloudShadowSize / (8 * rowStep), 1},
                          {.sampledImages = noise, .storageImages = {texCloudShadow}, .buffers = cloudBuffers});
+      cloudShadowValid = true;
+      cloudShadowSun = lightDir;
+      cloudShadowCenter = center;
+      cloudShadowLayer = cloudParams.layer;
+    } else {
+      cloudShadowValid = false;
     }
     {
       const float cameraRadius = 6360.0f + std::max(cameraPos.y * 0.001f, 0.002f);
