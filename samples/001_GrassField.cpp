@@ -5508,10 +5508,10 @@ static std::vector<uint8_t> computeWetness(const std::vector<float>& heights, ui
   std::vector<uint32_t> order(n);
   std::iota(order.begin(), order.end(), 0u);
   std::sort(order.begin(), order.end(), [&h](uint32_t a, uint32_t b) { return h[a] > h[b]; });
-  const int kDX[8] = {1, -1, 0, 0, 1, 1, -1, -1};
-  const int kDZ[8] = {0, 0, 1, -1, 1, -1, 1, -1};
-  const float kDist[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.4142f, 1.4142f, 1.4142f, 1.4142f};
-  const float kContour[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.354f, 0.354f, 0.354f, 0.354f};
+  constexpr int kDX[8] = {1, -1, 0, 0, 1, 1, -1, -1};
+  constexpr int kDZ[8] = {0, 0, 1, -1, 1, -1, 1, -1};
+  constexpr float kDist[8] = {1.0f, 1.0f, 1.0f, 1.0f, 1.4142f, 1.4142f, 1.4142f, 1.4142f};
+  constexpr float kContour[8] = {0.5f, 0.5f, 0.5f, 0.5f, 0.354f, 0.354f, 0.354f, 0.354f};
   std::vector<float> acc(n, 1.0f);
   for (const uint32_t i : order) {
     const int x = int(i % outSize), z = int(i / outSize);
@@ -5651,7 +5651,7 @@ struct TerrainQuadtree {
   void build(const Heightfield& hf) {
     const float nearTexel = 2.0f * kWorldHalf / kHeightmapSize;
     const float farTexel = 2.0f * kFarHalf / kFarHeightmapSize;
-    const float kMargin = 0.5f; // procedural detail amplitude
+    constexpr float kMargin = 0.5f; // procedural detail amplitude
     minMax[0].resize((size_t)kLeafCells * kLeafCells);
     // the bicubic B-spline stays within the convex hull of its 4x4 texels: scan the texels each node can reach
     auto scan = [](const std::vector<float>& h, uint32_t size, float half, float texel, float x0, float z0, float x1, float z1, vec2& mm) {
@@ -5890,8 +5890,8 @@ const GpuStage kGpuStages[] = {
     {"Scene", ImVec4(0.4f, 0.7f, 1.0f, 1.0f), {"Trees", "Impostors", "Grass", "Terrain", "Sky"}},
     {"Post", ImVec4(0.75f, 0.6f, 1.0f, 1.0f), {"Bloom", "Post", "ImGui"}},
 };
-constexpr uint32_t kNumGpuStages = uint32_t(sizeof(kGpuStages) / sizeof(kGpuStages[0]));
-constexpr uint32_t kMaxGpuStagePasses = uint32_t(sizeof(kGpuStages[0].passes) / sizeof(kGpuStages[0].passes[0]));
+constexpr uint32_t kNumGpuStages = uint32_t(LVK_ARRAY_NUM_ELEMENTS(kGpuStages));
+constexpr uint32_t kMaxGpuStagePasses = uint32_t(LVK_ARRAY_NUM_ELEMENTS(kGpuStages[0].passes));
 
 // GPU pass timing with timestamp queries; results are read back kSlots frames later. Every pass is one of kGpuStages (a pass
 // skipped in a frame, as the SSAO when it is off, takes no time)
@@ -6519,7 +6519,7 @@ class TreeBuilder {
     for (int k = 0; k < numSubs; k++) {
       const int i = st.firstSub + k;
       const float arc0 = st.arc + float(k) * segLen;
-      auto& out = segments_[st.level];
+      std::vector<TreeSegment>& out = segments_[st.level];
       segIds[k] = encodeSegment(st.level, out.size());
       out.push_back({
           .p0 = nodes[k],
@@ -7058,7 +7058,7 @@ static float snowFromSeason(float s) {
 }
 
 static const char* seasonName(float s) {
-  const char* names[] = {"Winter", "Spring", "Summer", "Fall"};
+  constexpr const char* names[] = {"Winter", "Spring", "Summer", "Fall"};
   return names[std::clamp(int(s + 0.5f) % 4, 0, 3)];
 }
 
@@ -7140,7 +7140,11 @@ VULKAN_APP_MAIN {
   // Inject shared GLSL snippets into %PLACEHOLDER%s; snippets may contain other snippets (repeated ones have include guards)
   const std::string shaderConstants = makeShaderConstants();
   auto buildShader = [&shaderConstants](const char* src) -> std::string {
-    const std::pair<const char*, const char*> snippets[] = {
+    struct Snippet {
+      const char* placeholder;
+      const char* code;
+    };
+    const Snippet snippets[] = {
         {"%BINDLESS%", codeBindless},
         {"%RESOLVE_FUNC%", codeResolveFunc},
         {"%PER_FRAME%", codePerFrame},
@@ -7171,10 +7175,10 @@ VULKAN_APP_MAIN {
     std::string s(src);
     for (bool replaced = true; replaced;) {
       replaced = false;
-      for (const auto& [placeholder, code] : snippets) {
-        const size_t pos = s.find(placeholder);
+      for (const Snippet& snippet : snippets) {
+        const size_t pos = s.find(snippet.placeholder);
         if (pos != std::string::npos) {
-          s.replace(pos, strlen(placeholder), code);
+          s.replace(pos, strlen(snippet.placeholder), snippet.code);
           replaced = true;
         }
       }
@@ -7300,18 +7304,19 @@ VULKAN_APP_MAIN {
     const double tErosion = glfwGetTime();
 
     // 2. heightmaps: the macro relief and their detail
-    const struct {
+    struct TerrainMaps {
       lvk::TextureHandle height, attrib, eco;
       uint32_t size;
       float half;
       int32_t octaves;
-    } maps[] = {
+    };
+    const TerrainMaps maps[] = {
         {texHeight, texAttrib, texEco, kHeightmapSize, kWorldHalf, 6},
         {texHeightFar, texAttribFar, texEcoFar, kFarHeightmapSize, kFarHalf, 3},
     };
     {
       lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
-      for (const auto& m : maps) {
+      for (const TerrainMaps& m : maps) {
         const struct {
           vec2 origin;
           float texel;
@@ -7359,7 +7364,7 @@ VULKAN_APP_MAIN {
     // 4. attributes and ecology, mipmaps and the static atmosphere LUTs
     lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
     for (uint32_t i = 0; i != 2; i++) {
-      const auto& m = maps[i];
+      const TerrainMaps& m = maps[i];
       const struct {
         vec2 origin;
         float texel;
@@ -7802,7 +7807,6 @@ VULKAN_APP_MAIN {
       .format = lvk::Format_Z_F32,
       .dimensions = {kShadowMapSize, kShadowMapSize},
       .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
-      .numMipLevels = 1,
       .debugName = "Texture: shadow map",
   });
   lvk::Holder<lvk::TextureHandle> shadowMapFar = ctx->createTexture({
@@ -7810,7 +7814,6 @@ VULKAN_APP_MAIN {
       .format = lvk::Format_Z_F32,
       .dimensions = {kShadowMapFarSize, kShadowMapFarSize},
       .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
-      .numMipLevels = 1,
       .debugName = "Texture: shadow map (far cascade)",
   });
   // the far cascade's impostors, cached: they stand still, so they are drawn again only when the sun, the forest or its
@@ -7820,7 +7823,6 @@ VULKAN_APP_MAIN {
       .format = lvk::Format_Z_F32,
       .dimensions = {kShadowMapFarSize, kShadowMapFarSize},
       .usage = lvk::TextureUsageBits_Attachment,
-      .numMipLevels = 1,
       .debugName = "Texture: shadow map (far cascade, cached impostors)",
   });
   struct {
@@ -7877,7 +7879,6 @@ VULKAN_APP_MAIN {
       .format = lvk::Format_RGBA_F16,
       .dimensions = {1, 1},
       .usage = lvk::TextureUsageBits_Sampled,
-      .numMipLevels = 1,
       .data = whitePixel,
       .debugName = "Texture: white 1x1",
   });
@@ -8761,7 +8762,7 @@ VULKAN_APP_MAIN {
                        bool forest = true) {
     const uint64_t perFrame = ctx->gpuAddress(perFrameBuffer);
     const bool drawForest = forest && forestEnabled;
-    const uint32_t kDrawsPerLevel = kNumForestProtos * kLodBuckets;
+    constexpr uint32_t kDrawsPerLevel = kNumForestProtos * kLodBuckets;
     const bool strip = list == 1; // the shadow casters: the stems as strips across the sunlight
     buffer.cmdBindRenderPipeline(stemPipeline);
     for (uint32_t l = 0; l != kMaxStemLevels; l++) {
@@ -8816,7 +8817,7 @@ VULKAN_APP_MAIN {
             .inst = ctx->gpuAddress(bufTreeInstances),
             .protos = ctx->gpuAddress(bufForestProtos),
             .samp = impostorSampler.index(),
-            .shadowPass = list != 0 ? 1u : 0u,
+            .shadowPass = list ? 1u : 0u,
         };
         buffer.cmdPushConstants(pc);
         buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + list) * kIndirectStride, 1, kIndirectStride);
@@ -8856,7 +8857,7 @@ VULKAN_APP_MAIN {
     lvk::TextureHandle sampled[] = {windTexture};
     lvk::BufferHandle buffers[] = {bufSegmentAnims, bufBakePerFrame};
     // the leaves are sorted in the order the leaf LOD thins them out: only the prefix the bake keeps is drawn
-    const auto leavesBegin = treeLeaves.begin() + protoLeafFirst[p];
+    const TreeLeaf* leavesBegin = treeLeaves.data() + protoLeafFirst[p];
     const uint32_t bakeLeaves = uint32_t(std::lower_bound(leavesBegin, leavesBegin + protoLeafCount[p], bakeLeafKeep,
                                                           [](const TreeLeaf& l, float keep) {
                                                             return glm::fract(l.rnd * 7.31f + 0.13f) < keep;
@@ -8955,7 +8956,6 @@ VULKAN_APP_MAIN {
           .dimensions = {width, height},
           .numSamples = kMSAASamples,
           .usage = lvk::TextureUsageBits_Attachment,
-          .numMipLevels = 1,
           .debugName = "Texture: MSAA color",
       });
       msaaDepth = ctx->createTexture({
@@ -8964,7 +8964,6 @@ VULKAN_APP_MAIN {
           .dimensions = {width, height},
           .numSamples = kMSAASamples,
           .usage = lvk::TextureUsageBits_Attachment,
-          .numMipLevels = 1,
           .debugName = "Texture: MSAA depth",
       });
       hizDepth = ctx->createTexture({
@@ -8972,7 +8971,6 @@ VULKAN_APP_MAIN {
           .format = lvk::Format_Z_F32,
           .dimensions = {width, height},
           .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
-          .numMipLevels = 1,
           .debugName = "Texture: Hi-Z depth",
       });
       {
@@ -8992,7 +8990,6 @@ VULKAN_APP_MAIN {
           .format = lvk::Format_Z_F32,
           .dimensions = {width, height},
           .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
-          .numMipLevels = 1,
           .debugName = "Texture: SSAO depth prepass",
       });
       ssaoRaw = createStorageTexture({width, height}, lvk::Format_RGBA_F16, "Texture: SSAO raw");
@@ -9008,9 +9005,10 @@ VULKAN_APP_MAIN {
         startFlyby(0.0f);
     }
     if (flyby.active) {
-      const auto& m = app.positioner_.movement_;
-      if (m.forward_ || m.backward_ || m.left_ || m.right_ || m.up_ || m.down_ ||
-          (app.mouseState_.pressedLeft && !ImGui::GetIO().WantCaptureMouse))
+      const CameraPositioner_FirstPerson::Movement& m = app.positioner_.movement_;
+      const bool isCameraTakenOver = m.forward_ || m.backward_ || m.left_ || m.right_ || m.up_ || m.down_ ||
+                                     (app.mouseState_.pressedLeft && !ImGui::GetIO().WantCaptureMouse);
+      if (isCameraTakenOver)
         stopFlyby();
     }
     float fade = 1.0f; // through black between the shots
@@ -9062,7 +9060,7 @@ VULKAN_APP_MAIN {
       exposureCompensation = shot.ev;
       if (shot.planeDuration > 0.0f)
         flyPlane(shot.planePath, shot.planeDuration, t);
-      const float kFade = 0.9f;
+      constexpr float kFade = 0.9f;
       fade = std::min(glm::smoothstep(0.0f, kFade, t), glm::smoothstep(0.0f, kFade, shot.duration - t));
       flyby.time += deltaSeconds;
     }
@@ -9157,7 +9155,7 @@ VULKAN_APP_MAIN {
     // Shadow box around the camera, shifted forward and centered on the ground; its center snaps to shadow map texels in
     // absolute light space, so the shadows do not swim while the camera moves. The light frustum is deep enough for distant
     // mountains.
-    const float kShadowDepth = 8000.0f;
+    constexpr float kShadowDepth = 8000.0f;
     const vec3 lightUp = fabsf(lightDir.y) > 0.99f ? vec3(0.0f, 0.0f, 1.0f) : vec3(0.0f, 1.0f, 0.0f);
     const mat4 lightRot = glm::lookAt(vec3(0.0f), -lightDir, lightUp);
     const glm::dmat3 lightRotD = glm::dmat3(mat3(lightRot));
@@ -10256,7 +10254,7 @@ VULKAN_APP_MAIN {
               {"Submit", &cpuTime.submit, ImVec4(0.75f, 0.6f, 1.0f, 1.0f)},
               {"Waiting", &cpuTime.wait, ImVec4(0.6f, 0.6f, 0.6f, 1.0f)}, // the rest of the frame interval
           };
-          cpuTimeWindow.draw(cpuRows, uint32_t(sizeof(cpuRows) / sizeof(cpuRows[0])));
+          cpuTimeWindow.draw(cpuRows, uint32_t(LVK_ARRAY_NUM_ELEMENTS(cpuRows)));
         }
         app.imgui_->endFrame(buffer);
       }
