@@ -439,7 +439,7 @@ vec4 textureBindless2DLod(uint textureid, uint samplerid, vec2 uv, float lod) {
 }
 
 ivec2 textureBindlessSize2D(uint textureid) {
-  return textureSize(nonuniformEXT(sampler2D(kTextures2D[textureid], kSamplers[0])), 0); // any sampler (0: the default)
+  return textureSize(nonuniformEXT(kTextures2D[textureid]), 0);
 }
 #endif
 )";
