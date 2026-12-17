@@ -4086,7 +4086,11 @@ layout (location=9) flat in vec2 v_Fade;
 layout (location=10) flat in uvec4 v_Crown;
 layout (location=11) flat in vec4 v_Sphere;
 layout (location=12) flat in vec4 v_Frame;
+#ifdef DEPTH_PREPASS
+vec4 out_FragColor; // the depth prepass has no color attachment
+#else
 layout (location=0) out vec4 out_FragColor;
+#endif
 #ifdef DEPTH_EQUAL
 // the depth prepass has the samples covered (see DEPTH_PREPASS): the equal depth test before shading
 layout (early_fragment_tests) in;
