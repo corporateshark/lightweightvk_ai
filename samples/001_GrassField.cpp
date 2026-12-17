@@ -3301,6 +3301,7 @@ layout(push_constant) uniform constants {
   float maxWidening;     // thinned out blades get wider to keep the coverage, up to this factor
   float pixelAngle;      // main camera: angle covered by a pixel (radians)
   uvec2 camera;          // PerFrame of the main camera in the shadow pass (the shadows that fall into its view), or 0
+  uvec2 occlusion;       // Occlusion: the previous frame's depth hides the tiles behind it (the camera's passes), or 0
 } pc;
 )";
 
@@ -3379,6 +3380,7 @@ layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
 %HASH_FUNC%
 %TERRAIN_FUNC%
 %GRASS_FUNC%
+%OCCLUSION_FUNC%
 
 taskPayloadSharedEXT GrassPayload payload;
 
@@ -3430,6 +3432,8 @@ void main() {
     vec3 bmax = vec3(o.x + T, hmax + 1.3, o.y + T) - cam;
     float dMin = length(max(max(bmin, -bmax), vec3(0.0)));
     bool visible = coverMax > 0.0 && dMin < pc.range && boxVisible(pc.perFrame.proj * pc.perFrame.view, bmin, bmax, vec3(0.0));
+    // (the trees and the hills hide whole tiles: no mesh workgroups for them)
+    visible = visible && (pc.occlusion == uvec2(0u) || !boxOccluded(Occlusion(pc.occlusion), bmin, bmax));
     if (visible && pc.camera != uvec2(0u)) {
       // a shadow pass: only the tiles whose shadows can fall into the main camera's view, the tile swept away from the
       // sun down to below its lowest point (on a slope the ground falls away further)
@@ -4994,6 +4998,59 @@ void main() {
 }
 )";
 
+// Shared GLSL: occlusion culling against the previous frame's depth (see codeHiZCompute) (injected as %OCCLUSION_FUNC%)
+const char* codeOcclusionFunc = R"(
+layout(std430, buffer_reference) readonly buffer HiZ { float depth[]; };
+layout(std430, buffer_reference) readonly buffer Occlusion {
+  mat4 prevViewProj; // the previous frame: its camera-relative world -> clip
+  vec4 cameraDelta;  // xyz = the camera position - the previous one
+  uvec4 screen;      // xy = the previous frame's size in pixels, z = levels of the pyramid, w = 1: culling on
+  HiZ hiz;
+};
+
+// occlusion culling (Hi-Z, Greene et al. 1993): a box (camera-relative) behind the farthest depth of the previous frame
+// over its footprint there is hidden. Reprojected into the previous frame; anything partly off its screen or behind its
+// camera is visible (the culling only ever keeps what it is not sure of)
+bool boxOccluded(Occlusion occ, vec3 bmin, vec3 bmax) {
+  if (occ.screen.w == 0u)
+    return false;
+  vec2 lo = vec2(1e9), hi = vec2(-1e9);
+  float nearest = 0.0; // reversed-Z: the nearest corner has the greatest depth
+  for (int i = 0; i != 8; i++) {
+    vec3 corner = vec3((i & 1) != 0 ? bmax.x : bmin.x, (i & 2) != 0 ? bmax.y : bmin.y, (i & 4) != 0 ? bmax.z : bmin.z);
+    vec4 clip = occ.prevViewProj * vec4(corner + occ.cameraDelta.xyz, 1.0);
+    if (clip.w <= 0.0)
+      return false;
+    vec3 ndc = clip.xyz / clip.w;
+    lo = min(lo, ndc.xy);
+    hi = max(hi, ndc.xy);
+    nearest = max(nearest, ndc.z);
+  }
+  if (any(lessThan(lo, vec2(-1.0))) || any(greaterThan(hi, vec2(1.0))))
+    return false;
+  // the footprint in pixels (v down), at the level where it spans at most 2x2 texels (a texel of level l covers 2^(l+1))
+  vec2 size = vec2(occ.screen.xy);
+  vec2 p0 = vec2(lo.x * 0.5 + 0.5, 0.5 - hi.y * 0.5) * size;
+  vec2 p1 = vec2(hi.x * 0.5 + 0.5, 0.5 - lo.y * 0.5) * size;
+  float extent = max(max(p1.x - p0.x, p1.y - p0.y), 1.0);
+  uint level = min(uint(max(ceil(log2(extent)) - 1.0, 0.0)), occ.screen.z - 1u);
+  uvec2 dim = (occ.screen.xy + 1u) / 2u;
+  uint offset = 0u;
+  for (uint l = 0u; l != level; l++) {
+    offset += dim.x * dim.y;
+    dim = (dim + 1u) / 2u;
+  }
+  float texel = float(2u << level);
+  uvec2 t0 = min(uvec2(p0 / texel), dim - 1u);
+  uvec2 t1 = min(uvec2(p1 / texel), dim - 1u);
+  float farthest = 1.0;
+  for (uint y = t0.y; y <= t1.y; y++)
+    for (uint x = t0.x; x <= t1.x; x++)
+      farthest = min(farthest, occ.hiz.depth[offset + y * dim.x + x]);
+  return nearest < farthest;
+}
+)";
+
 // Forest scattering: one candidate tree per cell of a jittered grid around the camera, kept by the canopy cover (plus young
 // trees along the forest edges and a few solitary trees in the meadows); species and size from the ecology. Every tree is
 // sorted into the lists it is drawn from: geometry (per prototype and distance bucket) or impostors, and the shadow casters.
@@ -5008,14 +5065,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, buffer_reference) writeonly buffer TreeInstancesRW { TreeInstance instances[]; };
 layout(std430, buffer_reference) buffer ForestCounters { uint count[]; };
-layout(std430, buffer_reference) readonly buffer HiZ { float depth[]; };
-// occlusion culling against the previous frame's depth (see codeHiZCompute)
-layout(std430, buffer_reference) readonly buffer Occlusion {
-  mat4 prevViewProj; // the previous frame: its camera-relative world -> clip
-  vec4 cameraDelta;  // xyz = the camera position - the previous one
-  uvec4 screen;      // xy = the previous frame's size in pixels, z = levels of the pyramid, w = 1: culling on
-  HiZ hiz;
-};
+%OCCLUSION_FUNC%
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
@@ -5075,50 +5125,6 @@ bool shadowVisible(mat4 m, vec3 c, float r) {
       return false;
   }
   return true;
-}
-
-// occlusion culling (Hi-Z, Greene et al. 1993): a sphere (camera-relative) whose bounding box is behind the farthest
-// depth of the previous frame over the box's footprint there is hidden. Reprojected into the previous frame; anything
-// partly off its screen or behind its camera is visible (the culling only ever keeps what it is not sure of)
-bool sphereOccluded(vec3 c, float r) {
-  Occlusion occ = pc.occlusion;
-  if (occ.screen.w == 0u)
-    return false;
-  vec3 p = c + occ.cameraDelta.xyz;
-  vec2 lo = vec2(1e9), hi = vec2(-1e9);
-  float nearest = 0.0; // reversed-Z: the nearest corner has the greatest depth
-  for (int i = 0; i != 8; i++) {
-    vec3 corner = p + r * vec3((i & 1) != 0 ? 1.0 : -1.0, (i & 2) != 0 ? 1.0 : -1.0, (i & 4) != 0 ? 1.0 : -1.0);
-    vec4 clip = occ.prevViewProj * vec4(corner, 1.0);
-    if (clip.w <= 0.0)
-      return false;
-    vec3 ndc = clip.xyz / clip.w;
-    lo = min(lo, ndc.xy);
-    hi = max(hi, ndc.xy);
-    nearest = max(nearest, ndc.z);
-  }
-  if (any(lessThan(lo, vec2(-1.0))) || any(greaterThan(hi, vec2(1.0))))
-    return false;
-  // the footprint in pixels (v down), at the level where it spans at most 2x2 texels (a texel of level l covers 2^(l+1))
-  vec2 size = vec2(occ.screen.xy);
-  vec2 p0 = vec2(lo.x * 0.5 + 0.5, 0.5 - hi.y * 0.5) * size;
-  vec2 p1 = vec2(hi.x * 0.5 + 0.5, 0.5 - lo.y * 0.5) * size;
-  float extent = max(max(p1.x - p0.x, p1.y - p0.y), 1.0);
-  uint level = min(uint(max(ceil(log2(extent)) - 1.0, 0.0)), occ.screen.z - 1u);
-  uvec2 dim = (occ.screen.xy + 1u) / 2u;
-  uint offset = 0u;
-  for (uint l = 0u; l != level; l++) {
-    offset += dim.x * dim.y;
-    dim = (dim + 1u) / 2u;
-  }
-  float texel = float(2u << level);
-  uvec2 t0 = min(uvec2(p0 / texel), dim - 1u);
-  uvec2 t1 = min(uvec2(p1 / texel), dim - 1u);
-  float farthest = 1.0;
-  for (uint y = t0.y; y <= t1.y; y++)
-    for (uint x = t0.x; x <= t1.x; x++)
-      farthest = min(farthest, occ.hiz.depth[offset + y * dim.x + x]);
-  return nearest < farthest;
 }
 
 // d: distance to the nearest point of the bounding sphere, where the leaf LOD keeps the most leaves
@@ -5266,7 +5272,7 @@ void main() {
 
   if (!sphereVisible(pc.perFrame.proj * pc.perFrame.view, center, R))
     return;
-  bool occluded = sphereOccluded(center, R);
+  bool occluded = boxOccluded(pc.occlusion, center - R, center + R);
   // geometry up close, cross-fading into the impostor
   inst.fade = 1.0 - smoothstep(pc.nearRange - pc.fadeBand, pc.nearRange, d);
   if (inst.fade > 0.0) {
@@ -5342,7 +5348,7 @@ void main() {
 )";
 
 // Hi-Z: the depth of a frame (reversed-Z, the farthest sample of each pixel) in a pyramid of farthest depths, for the
-// occlusion culling of the next frame (see sphereOccluded()). Level 0 is at half the resolution, each texel the farthest
+// occlusion culling of the next frame (see boxOccluded()). Level 0 is at half the resolution, each texel the farthest
 // of the 2x2 below it (rounded up: the last row and column take the edge twice); the levels follow each other in a buffer
 const char* codeHiZCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
@@ -5395,6 +5401,7 @@ struct GrassPushConstants {
   float maxWidening;
   float pixelAngle;
   uint64_t camera;
+  uint64_t occlusion;
 };
 
 struct PerFrame {
@@ -7328,6 +7335,7 @@ VULKAN_APP_MAIN {
         {"%LANDSCAPE_FUNC%", codeLandscapeFunc},
         {"%GRASS_FUNC%", codeGrassFunc},
         {"%GRASS_PC%", codeGrassPC},
+        {"%OCCLUSION_FUNC%", codeOcclusionFunc},
         {"%COVERAGE_FUNC%", codeCoverageFunc},
         {"%IMPOSTOR_FUNC%", codeImpostorFunc},
         {"%TERRAIN_LAYOUT%", codeTerrainLayout},
@@ -9648,6 +9656,7 @@ VULKAN_APP_MAIN {
           .maxWidening = grassMaxWidening,
           .pixelAngle = 2.0f / (projMatrix[1][1] * float(height)),
           .camera = pass == 2 ? ctx->gpuAddress(bufPerFrame) : 0,
+          .occlusion = pass == 2 ? 0 : ctx->gpuAddress(bufOcclusion),
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
@@ -9709,7 +9718,21 @@ VULKAN_APP_MAIN {
     }
     markPass("Tree animation");
 
-    // 2b. Forest: the impostors follow the seasons (all prototypes at start-up, then the most outdated one per frame);
+    // 2b. Occlusion culling of the forest and the grass: the previous frame's depth hides what is behind it (unless the
+    // camera jumped: then there is nothing to go by)
+    {
+      const bool occlusion = occlusionCulling && hizValid && glm::distance(cameraPos, prevCameraPos) < 20.0f &&
+                             glm::dot(cameraForward, prevCameraForward) > 0.9f;
+      const OcclusionParams occlusionParams = {
+          .prevViewProj = prevViewProjRel,
+          .cameraDelta = vec4(cameraPos - prevCameraPos, 0.0f),
+          .screen = glm::uvec4(width, height, (uint32_t)hizLevels.size(), occlusion ? 1u : 0u),
+          .hiz = ctx->gpuAddress(bufHiZ),
+      };
+      buffer.cmdUpdateBuffer(bufOcclusion, occlusionParams);
+    }
+
+    // 2c. Forest: the impostors follow the seasons (all prototypes at start-up, then the most outdated one per frame);
     // the trees are scattered over the canopy cover and sorted into geometry trees, impostors and shadow casters
     if (forestEnabled) {
       auto seasonDistance = [](float a, float b) {
@@ -9755,16 +9778,6 @@ VULKAN_APP_MAIN {
       buffer.cmdFillBuffer(bufForestCounters, 0, sizeof(forestStats), 0);
       const uint32_t gridSize = 2 * uint32_t(ceilf(forestFarRange / kForestCell)) + 1;
       const float L = leafLodDist;
-      // the previous frame's depth hides what is behind it (unless the camera jumped: then there is nothing to go by)
-      const bool occlusion = occlusionCulling && hizValid && glm::distance(cameraPos, prevCameraPos) < 20.0f &&
-                             glm::dot(cameraForward, prevCameraForward) > 0.9f;
-      const OcclusionParams occlusionParams = {
-          .prevViewProj = prevViewProjRel,
-          .cameraDelta = vec4(cameraPos - prevCameraPos, 0.0f),
-          .screen = glm::uvec4(width, height, (uint32_t)hizLevels.size(), occlusion ? 1u : 0u),
-          .hiz = ctx->gpuAddress(bufHiZ),
-      };
-      buffer.cmdUpdateBuffer(bufOcclusion, occlusionParams);
       const struct {
         uint64_t perFrame, inst, counters, protos, occlusion;
         glm::ivec2 cellOrigin;
@@ -10087,13 +10100,14 @@ VULKAN_APP_MAIN {
       lvk::Framebuffer depthFB = {
           .depthStencil = {.texture = msaaDepth, .resolveTexture = ssaoDepthPrepass},
       };
+      lvk::BufferHandle occlusionBuffers[] = {bufOcclusion, bufHiZ}; // the grass (see drawGrass)
       buffer.cmdBeginRendering(lvk::RenderPass{.color = {},
                                                .depth = {.loadOp = lvk::LoadOp_Clear,
                                                          .storeOp = lvk::StoreOp_Store,
                                                          .resolveMode = lvk::ResolveMode_SampleZero,
                                                          .clearDepth = 0.0f}},
                                depthFB,
-                               {.sampledImages = terrainTextures});
+                               {.sampledImages = terrainTextures, .buffers = occlusionBuffers});
       {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
         // the nearest first: the depth test rejects more of what is behind
@@ -10343,9 +10357,9 @@ VULKAN_APP_MAIN {
     }
     markPass("Bloom");
 
-    // Hi-Z of this frame's depth, for the occlusion culling of the next frame's forest
+    // Hi-Z of this frame's depth, for the occlusion culling of the next frame's forest and grass
     hizValid = false;
-    if (occlusionCulling && forestEnabled) {
+    if (occlusionCulling) {
       buffer.cmdBindComputePipeline(pipelineHiZ);
       lvk::TextureHandle hizSampled[] = {hizDepth};
       lvk::BufferHandle hizBuffers[] = {bufHiZ};
@@ -10368,7 +10382,12 @@ VULKAN_APP_MAIN {
             .samp = ssaoSampler.index(),
         };
         buffer.cmdPushConstants(hizPC);
-        buffer.cmdDispatch(numGroups(hizPC.dstSize.x, hizPC.dstSize.y, 16), {.sampledImages = hizSampled, .buffers = hizBuffers});
+        // (the grass task shaders of this frame have read it)
+        buffer.cmdDispatch(
+            numGroups(hizPC.dstSize.x, hizPC.dstSize.y, 16),
+            {.sampledImages = hizSampled,
+             .buffers = hizBuffers,
+             .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer | lvk::PipelineStageBits_Task});
       }
       hizValid = true;
     }
