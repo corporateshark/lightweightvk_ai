@@ -10281,11 +10281,10 @@ VULKAN_APP_MAIN {
         };
         buffer.cmdBindComputePipeline(pipelineSSAO);
         buffer.cmdPushConstants(ssaoPC);
-        buffer.cmdDispatch(numGroups(width, height, 16));
+        buffer.cmdDispatch(numGroups(width, height, 16), {.sampledImages = {ssaoDepthPrepass}, .storageImages = {ssaoRaw}});
       }
 
       // 7. SSAO blur (reads ssaoRaw as sampled texture, writes ssaoBlurred as storage)
-      buffer.cmdTransitionToShaderReadOnly({ ssaoRaw }, {});
       {
         const struct {
           uint32_t texIn;
@@ -10302,7 +10301,7 @@ VULKAN_APP_MAIN {
         };
         buffer.cmdBindComputePipeline(pipelineSSAOBlur);
         buffer.cmdPushConstants(blurPC);
-        buffer.cmdDispatch(numGroups(width, height, 16));
+        buffer.cmdDispatch(numGroups(width, height, 16), {.sampledImages = {ssaoRaw}, .storageImages = {ssaoBlurred}});
       }
       markPass("SSAO");
     }
