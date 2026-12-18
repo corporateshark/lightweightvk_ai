@@ -254,6 +254,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   vec4 shadowFarScale;  // shadow map coordinates -> far cascade: xyz * scale + offset; w = depth per meter
   vec4 shadowFarOffset;
   vec4 shadowFarFade;   // xy: the far cascade's fade box relative to its map (it follows the camera, the map is cached)
+  mat4 casterView;      // the near shadow map: the camera's clip matrix, the casters' shadows fall into its view; else 0
   float time;
   uint windTex;
   uint windSamp;
@@ -291,6 +292,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uvec2 forestProtos;       // ForestProtos: the impostor atlases (the crowns' self-shadowing, see crownSunlight())
   uint sampImpostor;
   uint texShadowFar;        // the far shadow cascade: the trees only (the terrain shadows itself through texTerrainShadow)
+  float shadowFloor;        // the lowest ground around the near shadow box (camera-relative): the shadows end there
 };
 )";
 
@@ -4143,6 +4145,8 @@ bool segmentVisible(uint instIndex, uint segIndex) {
   float radius = r * scale;
   if (!sphereVisible(pc.perFrame.proj * pc.perFrame.view, center, radius))
     return false;
+  if (!shadowVisible(pc.perFrame, pc.perFrame.casterView, center, radius))
+    return false;
   return pc.occlusion == uvec2(0u) || !boxOccluded(Occlusion(pc.occlusion), center - radius, center + radius);
 }
 
@@ -4573,6 +4577,8 @@ uint clusterLeaves(uint instIndex, LeafCluster c) {
   float swing = 0.01 * length(sampleWind(pc.perFrame, center.xz + pc.perFrame.cameraPos.xz));
   float radius = (c.radius + sway + c.extent * grown) * scale + swing;
   if (!sphereVisible(pc.perFrame.proj * pc.perFrame.view, center, radius))
+    return 0u;
+  if (!shadowVisible(pc.perFrame, pc.perFrame.casterView, center, radius))
     return 0u;
   bool occluded = pc.occlusion != uvec2(0u) && boxOccluded(Occlusion(pc.occlusion), center - radius, center + radius);
   return occluded ? 0u : n;
@@ -5412,17 +5418,30 @@ bool boxOccluded(Occlusion occ, vec3 bmin, vec3 bmax) {
   return nearest < farthest;
 }
 
-// sphere against the side and near planes of a camera-relative clip matrix
-bool sphereVisible(mat4 m, vec3 c, float r) {
+// sphere swept along dir against the side and near planes of a camera-relative clip matrix (each plane on its own:
+// conservative); a zero matrix culls nothing
+bool sweptSphereVisible(mat4 m, vec3 c, float r, vec3 dir) {
   vec4 r0 = vec4(m[0][0], m[1][0], m[2][0], m[3][0]);
   vec4 r1 = vec4(m[0][1], m[1][1], m[2][1], m[3][1]);
   vec4 r2 = vec4(m[0][2], m[1][2], m[2][2], m[3][2]);
   vec4 r3 = vec4(m[0][3], m[1][3], m[2][3], m[3][3]);
   vec4 planes[5] = vec4[5](r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2);
-  for (int i = 0; i != 5; i++)
-    if (dot(planes[i].xyz, c) + planes[i].w < -r * length(planes[i].xyz))
+  for (int i = 0; i != 5; i++) {
+    float d = dot(planes[i].xyz, c) + planes[i].w;
+    if (max(d, d + dot(planes[i].xyz, dir)) < -r * length(planes[i].xyz))
       return false;
+  }
   return true;
+}
+
+bool sphereVisible(mat4 m, vec3 c, float r) {
+  return sweptSphereVisible(m, c, r, vec3(0.0));
+}
+
+// a shadow caster whose shadow can fall into the view of m: the sphere swept away from the sun down to the shadow floor
+bool shadowVisible(PerFrame pf, mat4 m, vec3 c, float r) {
+  vec3 L = normalize(pf.lightDir.xyz);
+  return sweptSphereVisible(m, c, r, -L * min(max(c.y + r - pf.shadowFloor, 0.0) / max(L.y, 0.02), 2000.0));
 }
 )";
 
@@ -5456,7 +5475,6 @@ layout(push_constant) uniform constants {
   float fadeBand;     // cross-fade between the geometry and the impostors before nearRange
   float farRange;     // the impostors end here, fading out over the last quarter
   float shadowSwitch; // shadow casters: geometry closer than this, impostors further away
-  float shadowFloor;  // the lowest ground in the shadow box (camera-relative): the shadows end there
 } pc;
 
 %CONSTS%
@@ -5469,24 +5487,6 @@ vec2 rand2(uvec2 h) {
 
 vec3 shadowFarCoords(vec3 s) {
   return s * pc.perFrame.shadowFarScale.xyz + pc.perFrame.shadowFarOffset.xyz;
-}
-
-// a shadow caster whose shadow cannot fall into the view: the sphere swept away from the sun down to the shadow floor
-// against the side and near planes (each plane on its own: conservative)
-bool shadowVisible(mat4 m, vec3 c, float r) {
-  vec3 L = normalize(pc.perFrame.lightDir.xyz);
-  vec3 dir = -L * min(max(c.y + r - pc.shadowFloor, 0.0) / max(L.y, 0.02), 2000.0);
-  vec4 r0 = vec4(m[0][0], m[1][0], m[2][0], m[3][0]);
-  vec4 r1 = vec4(m[0][1], m[1][1], m[2][1], m[3][1]);
-  vec4 r2 = vec4(m[0][2], m[1][2], m[2][2], m[3][2]);
-  vec4 r3 = vec4(m[0][3], m[1][3], m[2][3], m[3][3]);
-  vec4 planes[5] = vec4[5](r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2);
-  for (int i = 0; i != 5; i++) {
-    float d = dot(planes[i].xyz, c) + planes[i].w;
-    if (max(d, d + dot(planes[i].xyz, dir)) < -r * length(planes[i].xyz))
-      return false;
-  }
-  return true;
 }
 
 // d: distance to the nearest point of the bounding sphere, where the leaf LOD keeps the most leaves
@@ -5608,7 +5608,7 @@ void main() {
   // (cross-fading in a band: the geometry drops leaves and segments, the impostor grows from its densest parts); only
   // those whose shadows can fall into the view
   if (sh.x > -rs && sh.x < 1.0 + rs && sh.y > -rs && sh.y < 1.0 + rs &&
-      shadowVisible(pc.perFrame.proj * pc.perFrame.view, center, R)) {
+      shadowVisible(pc.perFrame, pc.perFrame.proj * pc.perFrame.view, center, R)) {
     float geometry = 1.0 - smoothstep(pc.shadowSwitch - 0.5 * pc.fadeBand, pc.shadowSwitch + 0.5 * pc.fadeBand, d);
     if (geometry > 0.0) {
       inst.fade = -geometry;
@@ -5763,6 +5763,7 @@ struct PerFrame {
   vec4 shadowFarScale;
   vec4 shadowFarOffset;
   vec4 shadowFarFade;
+  mat4 casterView;
   float time;
   uint32_t windTex;
   uint32_t windSamp;
@@ -5798,8 +5799,9 @@ struct PerFrame {
   uint64_t forestProtos;
   uint32_t sampImpostor;
   uint32_t texShadowFar;
+  float shadowFloor;
 };
-static_assert(sizeof(PerFrame) == 4 * 64 + 6 * 16 + 30 * 4 + 32);
+static_assert(sizeof(PerFrame) == 5 * 64 + 6 * 16 + 31 * 4 + 32 + 4); // (padded to 8 bytes)
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -9875,6 +9877,7 @@ VULKAN_APP_MAIN {
         .shadowFarScale = shadowFarScale,
         .shadowFarOffset = shadowFarOffset,
         .shadowFarFade = vec4(float(farFadeDelta.x), float(farFadeDelta.y), 0.0f, 0.0f),
+        .casterView = mat4(0.0f),
         .time = currentTime,
         .windTex = windTexture.index(),
         .windSamp = windSampler.index(),
@@ -9910,6 +9913,7 @@ VULKAN_APP_MAIN {
         .forestProtos = ctx->gpuAddress(bufForestProtos),
         .sampImpostor = impostorSampler.index(),
         .texShadowFar = shadowMapFar.index(),
+        .shadowFloor = shadowFloor - cameraPos.y,
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -9936,18 +9940,20 @@ VULKAN_APP_MAIN {
     };
 
     // the shadow maps: the main camera's constants, seen from the light
-    auto perFrameFromLight = [&perFrame](const mat4& proj, const mat4& view, uint32_t mapSize, float leafLodDist) {
+    // casterView: the casters whose shadows cannot fall into it are culled (0: none)
+    auto perFrameFromLight = [&perFrame](const mat4& proj, const mat4& view, uint32_t mapSize, float leafLodDist, const mat4& casterView) {
       PerFrame pf = perFrame;
       pf.proj = proj;
       pf.view = view;
       pf.light = mat4(1.0f);
+      pf.casterView = casterView;
       pf.cameraPos.w = float(mapSize);
       pf.leafLodDist = leafLodDist;
       return pf;
     };
-    const PerFrame perFrameShadow = perFrameFromLight(lightProj, lightViewRel, kShadowMapSize, perFrame.leafLodDist);
-    // the far cascade's field trees: a few leaves, scaled up (the same coverage)
-    const PerFrame perFrameShadowFar = perFrameFromLight(lightProjFar, lightViewRelFar, kShadowMapFarSize, -0.12f);
+    const PerFrame perFrameShadow = perFrameFromLight(lightProj, lightViewRel, kShadowMapSize, perFrame.leafLodDist, viewProjRel);
+    // the far cascade's field trees: a few leaves, scaled up (the same coverage); all its casters (it is cached)
+    const PerFrame perFrameShadowFar = perFrameFromLight(lightProjFar, lightViewRelFar, kShadowMapFarSize, -0.12f, mat4(0.0f));
 
     const double cpuUpdateMs = msSince(cpuFrameStart);
     const Clock::time_point cpuCommandsStart = Clock::now();
@@ -10147,7 +10153,7 @@ VULKAN_APP_MAIN {
         uint32_t gridSize;
         float density;
         float leafLodDist;
-        float nearRange, fadeBand, farRange, shadowSwitch, shadowFloor;
+        float nearRange, fadeBand, farRange, shadowSwitch;
       } forestPC = {
           .perFrame = ctx->gpuAddress(bufPerFrame),
           .inst = ctx->gpuAddress(bufTreeInstances),
@@ -10162,7 +10168,6 @@ VULKAN_APP_MAIN {
           .fadeBand = forestFadeBand,
           .farRange = forestFarRange,
           .shadowSwitch = std::min(forestNearRange, shadowDistance) - 0.5f * forestFadeBand,
-          .shadowFloor = shadowFloor - cameraPos.y,
       };
       buffer.cmdBindComputePipeline(pipelineForest);
       buffer.cmdPushConstants(forestPC);
