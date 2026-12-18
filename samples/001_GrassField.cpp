@@ -64,8 +64,8 @@
 //
 // Forest (GPU-driven: a compute shader scatters the trees around the camera every frame, indirect draws):
 //  - 9 tree prototypes (spruce, birch, maple, oak) with 4 wind animation variants, placed by the ecosystem out to 4 km
-//  - the geometry of the prototypes out to 150 m: leaf LOD buckets, so distant trees only fetch the leaves they keep;
-//    the last bucket skips the twigs and tessellates the branches coarser
+//  - the geometry of the prototypes out to 150 m, drawn by mesh shaders: the stem segments and clusters of leaves culled
+//    one at a time; distance buckets: the far ones skip the twigs and tessellate the branches coarser
 //  - further away octahedral impostors (12x12 views of the upper hemisphere, 3 views blended per pixel) baked from the
 //    tree shaders with the leaf LOD of the cross-fade, rebaked as the seasons change; prefiltered coverage, depth,
 //    normals, translucency and AO
@@ -131,23 +131,25 @@ constexpr uint32_t kShadowMapSize = 4096;
 constexpr uint32_t kShadowMapFarSize = 4096; // the far cascade: the trees out to 1.5 km
 constexpr uint32_t kNumTrees = 52;
 constexpr uint32_t kMaxStemLevels = 4;
-constexpr uint32_t kLeafIndices = 6; // a quad: two triangles over 4 vertices
 constexpr uint32_t kNoParent = 0xFFFFFFFFu;
 constexpr float kMinStemRadius = 0.0012f;
 
 // tube tessellation per stem level: {sides, rings}; a (sides + 1) x (rings + 1) grid of vertices per segment
 constexpr uint32_t kStemTessellation[kMaxStemLevels][2] = {{16, 4}, {10, 3}, {6, 2}, {4, 1}};
 constexpr uint32_t kStemTessellationFar[kMaxStemLevels][2] = {{8, 2}, {5, 2}, {3, 1}, {3, 1}}; // last distance bucket
-// the tree draws: mesh tasks (stems), indexed (leaves) and not (impostors)
-constexpr uint32_t kIndirectStride = sizeof(uint32_t) * 5;
-constexpr uint32_t kStemTaskSize = 32; // segments per task workgroup
+// the tree draws: mesh tasks (stems, leaves) and not (impostors)
+constexpr uint32_t kIndirectStride = sizeof(uint32_t) * 4;
+constexpr uint32_t kTreeTaskSize = 32; // segments or leaf clusters per task workgroup, leaves per mesh workgroup
+// leaf clusters: up to kTreeTaskSize leaves on a few consecutive segments of a tree, close together
+constexpr uint32_t kMaxClusterSegments = 8;
+constexpr float kMaxClusterExtent = 1.5f; // the diagonal of the box around the leaf bases (m)
 
 // forest: prototype trees instanced over the canopy cover; full geometry up close, impostors further away
 constexpr uint32_t kNumForestProtos = 15; // 3 spruces, 2 birches, 2 maples, 2 oaks; 6 open-grown giants
 constexpr uint32_t kNumGiants = 6;
 constexpr uint32_t kAnimVariants = 4; // wind animations of every tree with different phases: neighbours do not sway in sync
-// distance buckets of the geometry trees: fewer leaves and stem levels further away. Bucket b starts where the leaf LOD
-// keeps 2^-b of the leaves (see codeLeafVS); from kFarBucket on, the stems are coarser and lose their twigs
+// distance buckets of the geometry trees: bucket b starts where the leaf LOD keeps 2^-b of the leaves (see leafKeep());
+// from kFarBucket on, the stems are coarser and lose their twigs
 constexpr uint32_t kLodBuckets = 6;
 constexpr uint32_t kFarBucket = 3;
 constexpr float kLeafKeepMin = 0.03f; // the leaf LOD keeps at least this much (scaled up): the last bucket (1/32)
@@ -614,7 +616,7 @@ struct TreeInstance {
   uint bits;     // 0..7 = prototype, 8..15 = animation variant, 16..17 = rotation of the coverage samples
 };
 
-// a range of segments (or leaves) drawn for each of a range of instances
+// a range of segments (or leaf clusters) drawn for each of a range of instances
 struct TreeDraw {
   uint first;
   uint count;
@@ -637,6 +639,13 @@ layout(std430, buffer_reference) readonly buffer Leaves { TreeLeaf leaves[]; };
 layout(std430, buffer_reference) readonly buffer TreeInstances { TreeInstance instances[]; };
 layout(std430, buffer_reference) readonly buffer TreeDraws { TreeDraw draws[]; };
 layout(std430, buffer_reference) readonly buffer ForestProtos { ForestProto protos[]; };
+// the forest's indirect draws (see codeForestIndirect): the trees of a mesh draw are its last word
+layout(std430, buffer_reference) readonly buffer TreeCmds { uvec4 cmds[]; };
+
+// the trees of a draw: from its indirect command, or one (cmds = 0)
+uint treesInDraw(uvec2 cmds, uint drawID) {
+  return cmds == uvec2(0u) ? 1u : TreeCmds(cmds).cmds[drawID].w;
+}
 
 vec3 instRotate(TreeInstance inst, vec3 v) {
   return vec3(inst.rot.x * v.x + inst.rot.y * v.z, v.y, -inst.rot.y * v.x + inst.rot.x * v.z);
@@ -4059,12 +4068,9 @@ void main() {
 }
 )";
 
-// Stem vertex shader: smooth cubic Hermite spline tube (Kuth et al. 2025, Sec. 3.2), drawn as a triangle list
 // Stems: GPU-driven, with mesh shaders. A task shader thread per segment of a tree culls it (see segmentVisible()), and
 // mesh workgroups draw the tubes of the segments left. Shared by both (injected as %STEM_PC%)
 const char* codeStemPC = R"(
-layout(std430, buffer_reference) readonly buffer StemCmds { uint words[]; };
-
 layout(push_constant) uniform constants {
   PerFrame perFrame;
   Segments segs;
@@ -4075,7 +4081,7 @@ layout(push_constant) uniform constants {
   TreeInstances inst;
   TreeDraws draws; // indexed by gl_DrawID
   uint animStride; // segments per animation variant
-  uvec2 cmds;      // StemCmds: the indirect commands of the draws, their trees (see codeForestIndirect); or 0: one tree
+  uvec2 cmds;      // TreeCmds: the indirect commands of the draws, their trees (see treesInDraw()); or 0: one tree
   uvec2 occlusion; // Occlusion: the previous frame's depth hides the segments behind it (the camera's passes), or 0
 } pc;
 
@@ -4089,12 +4095,12 @@ uint stemGridVerts() {
 
 uint segmentsPerGroup() {
   uint perSegment = max(stemGridVerts(), 2u * pc.sides * pc.rings);
-  return clamp(uint(STEM_MESH_OUTPUTS) / perSegment, 1u, kStemTaskSize);
+  return clamp(uint(STEM_MESH_OUTPUTS) / perSegment, 1u, kTreeTaskSize);
 }
 
 struct StemPayload {
-  uint inst[kStemTaskSize];
-  uint seg[kStemTaskSize];
+  uint inst[kTreeTaskSize];
+  uint seg[kTreeTaskSize];
   uint count;
 };
 )";
@@ -4107,11 +4113,11 @@ const char* codeStemTask = R"(
 %STEM_PC%
 %OCCLUSION_FUNC%
 
-layout(local_size_x = kStemTaskSize, local_size_y = 1, local_size_z = 1) in;
+layout(local_size_x = kTreeTaskSize, local_size_y = 1, local_size_z = 1) in;
 
 taskPayloadSharedEXT StemPayload payload;
 
-shared uint sVisible[kStemTaskSize];
+shared uint sVisible[kTreeTaskSize];
 
 bool segmentVisible(uint instIndex, uint segIndex) {
   TreeInstance inst = pc.inst.instances[instIndex];
@@ -4142,7 +4148,7 @@ bool segmentVisible(uint instIndex, uint segIndex) {
 
 void main() {
   TreeDraw d = pc.draws.draws[gl_DrawID];
-  uint numTrees = pc.cmds == uvec2(0u) ? 1u : StemCmds(pc.cmds).words[gl_DrawID * 5u + 3u];
+  uint numTrees = treesInDraw(pc.cmds, gl_DrawID);
   uint i = gl_GlobalInvocationID.x;
   uint lane = gl_LocalInvocationIndex;
   uint instIndex = 0u;
@@ -4159,7 +4165,7 @@ void main() {
   barrier();
   uint slot = 0u;
   uint count = 0u;
-  for (uint k = 0u; k != kStemTaskSize; k++) {
+  for (uint k = 0u; k != kTreeTaskSize; k++) {
     slot += k < lane ? sVisible[k] : 0u;
     count += sVisible[k];
   }
@@ -4467,28 +4473,19 @@ void main() {
 }
 )";
 
-// Leaf vertex shader: leaves, blossoms and fruits attached to animated stem segments
-const char* codeLeafVS = R"(
-invariant gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
-layout (location=0) out vec2 v_Local;
-layout (location=1) out vec3 v_Color;
-layout (location=2) out vec3 v_Normal;
-layout (location=3) out vec3 v_WorldPos;
-layout (location=4) out vec4 v_ShadowCoords;
-layout (location=5) flat out uint v_Shape;
-layout (location=6) flat out uint v_Kind;
-layout (location=7) out float v_AO;
-layout (location=8) flat out vec2 v_Fade; // x = opacity, y = rotation of the coverage samples
-layout (location=9) flat out uvec4 v_Crown;   // see crownSunlight()
-layout (location=10) flat out vec4 v_Sphere;
-layout (location=11) flat out vec4 v_Frame;
+// Leaves: GPU-driven, with mesh shaders. A task shader thread per leaf cluster of a tree culls it (see clusterLeaves()),
+// and mesh workgroups draw the leaves left, one per thread. Shared by both (injected as %LEAF_PC%)
+const char* codeLeafPC = R"(
+// leaves close together: their bases in the rest pose are in a sphere, they are on consecutive segments
+struct LeafCluster {
+  vec3 center; float radius;
+  float extent; // the farthest corner of a leaf from its base (before the leaf LOD scales it up)
+  uint first;   // its leaves, in the order the leaf LOD thins them out (see leafLodOrder())
+  uint counts;  // leaves | segments << 8
+  uint segFirst;
+};
 
-%PER_FRAME%
-%WIND_FUNC%
-%TREE_COMMON%
-%LEAF_SHAPE%
-%CONSTS%
-%IMPOSTOR_FUNC%
+layout(std430, buffer_reference) readonly buffer LeafClusters { LeafCluster clusters[]; };
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
@@ -4500,9 +4497,163 @@ layout(push_constant) uniform constants {
   TreeInstances inst;
   TreeDraws draws; // indexed by gl_DrawID
   uint animStride; // segments per animation variant
+  uvec2 cmds;      // TreeCmds: the indirect commands of the draws, their trees (see treesInDraw()); or 0: one tree
+  uvec2 occlusion; // Occlusion: the previous frame's depth hides the clusters behind it (the camera's passes), or 0
+  LeafClusters clusters;
 } pc;
 
+// continuous leaf LOD: the share of the leaves kept at a distance (the rest thinned out, the ones left scaled up by
+// inversesqrt(keep)); the impostor bake: the leaf LOD of the geometry trees where they cross-fade
+float leafKeep(float dist) {
+  if (pc.perFrame.leafLodDist < 0.0)
+    return -pc.perFrame.leafLodDist;
+  return max(pow(clamp(pc.perFrame.leafLodDist / max(dist, 1e-3), 0.0, 1.0), kLeafLodPower), kLeafKeepMin);
+}
+
+// a leaf is kept while leafLodOrder() < leafKeep()
+float leafLodOrder(TreeLeaf leaf) {
+  return fract(leaf.rnd * 7.31 + 0.13);
+}
+
+// the clusters left: their trees, their first leaves and where their leaves start in the mesh workgroups' leaves
+struct LeafPayload {
+  uint inst[kTreeTaskSize];
+  uint first[kTreeTaskSize];
+  uint start[kTreeTaskSize + 1u];
+  uint clusters;
+};
+)";
+
+// Leaf task shader: thread i of a draw is cluster i % count of its tree i / count
+const char* codeLeafTask = R"(
+%PER_FRAME%
+%WIND_FUNC%
+%TREE_COMMON%
+%LEAF_SHAPE%
+%CONSTS%
+%LEAF_PC%
+%OCCLUSION_FUNC%
+
+layout(local_size_x = kTreeTaskSize, local_size_y = 1, local_size_z = 1) in;
+
+taskPayloadSharedEXT LeafPayload payload;
+
+shared uint sLeaves[kTreeTaskSize];
+
+// the leaves of a cluster to draw: the ones the leaf LOD keeps, if it is in sight (none otherwise)
+uint clusterLeaves(uint instIndex, LeafCluster c) {
+  TreeInstance inst = pc.inst.instances[instIndex];
+  float scale = inst.posScale.w;
+  // the leaf LOD goes by the distance of a leaf's base in the rest pose: the nearest one keeps the most
+  float dist = length(instTransform(inst, c.center) - pc.perFrame.cameraPos.xyz);
+  float keep = leafKeep(dist - c.radius * scale);
+  uint n = 0u;
+  for (uint hi = c.counts & 0xFFu; n < hi;) {
+    uint mid = (n + hi) / 2u;
+    if (leafLodOrder(pc.leaves.leaves[c.first + mid]) < keep)
+      n = mid + 1u;
+    else
+      hi = mid;
+  }
+  if (n == 0u)
+    return 0u;
+  // the animated sphere: a segment moves its leaves rigidly, by its bend in the middle and up to half of it either way
+  // along it; the center moves with the first one
+  uint anims = instVariant(inst) * pc.animStride + c.segFirst;
+  vec3 center = animatePoint(pc.anims.anims[anims], pc.segs.segments[c.segFirst].p0, 0.5, c.center);
+  float sway = 0.0;
+  for (uint k = 0u; k != c.counts >> 8u; k++) {
+    SegmentAnim a = pc.anims.anims[anims + k];
+    vec3 p0 = pc.segs.segments[c.segFirst + k].p0;
+    sway = max(sway, distance(animatePoint(a, p0, 0.5, c.center), center) + 0.5 * abs(a.bend.w) * distance(c.center, p0));
+  }
+  center = instTransform(inst, center) - pc.perFrame.cameraPos.xyz;
+  // the leaf LOD scales up the leaves furthest away the most; the fruits swing in the wind
+  float grown = inversesqrt(leafKeep(dist + c.radius * scale));
+  float swing = 0.01 * length(sampleWind(pc.perFrame, center.xz + pc.perFrame.cameraPos.xz));
+  float radius = (c.radius + sway + c.extent * grown) * scale + swing;
+  if (!sphereVisible(pc.perFrame.proj * pc.perFrame.view, center, radius))
+    return 0u;
+  bool occluded = pc.occlusion != uvec2(0u) && boxOccluded(Occlusion(pc.occlusion), center - radius, center + radius);
+  return occluded ? 0u : n;
+}
+
+void main() {
+  TreeDraw d = pc.draws.draws[gl_DrawID];
+  uint numTrees = treesInDraw(pc.cmds, gl_DrawID);
+  uint i = gl_GlobalInvocationID.x;
+  uint lane = gl_LocalInvocationIndex;
+  uint instIndex = 0u;
+  uint first = 0u;
+  uint n = 0u;
+  if (i < d.count * numTrees) {
+    instIndex = d.instFirst + i / d.count;
+    LeafCluster c = pc.clusters.clusters[d.first + i % d.count];
+    first = c.first;
+    n = clusterLeaves(instIndex, c);
+  }
+
+  // the clusters left, in their order (the depth prepass and the main pass draw the same triangles in the same order)
+  sLeaves[lane] = n;
+  barrier();
+  uint slot = 0u;
+  uint start = 0u;
+  uint clusters = 0u;
+  uint total = 0u;
+  for (uint k = 0u; k != kTreeTaskSize; k++) {
+    slot += k < lane && sLeaves[k] != 0u ? 1u : 0u;
+    start += k < lane ? sLeaves[k] : 0u;
+    clusters += sLeaves[k] != 0u ? 1u : 0u;
+    total += sLeaves[k];
+  }
+  if (n != 0u) {
+    payload.inst[slot] = instIndex;
+    payload.first[slot] = first;
+    payload.start[slot] = start;
+  }
+  if (lane == 0u) {
+    payload.start[clusters] = total;
+    payload.clusters = clusters;
+  }
+  barrier(); // the payload written by all invocations must be complete
+  EmitMeshTasksEXT((total + kTreeTaskSize - 1u) / kTreeTaskSize, 1u, 1u);
+}
+)";
+
+// Leaf mesh shader: leaves, blossoms and fruits attached to animated stem segments; a quad each (two triangles)
+const char* codeLeafMesh = R"(
+out gl_MeshPerVertexEXT {
+  invariant vec4 gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
+} gl_MeshVerticesEXT[];
+
+// the corners of the leaves; the rest is the same over a leaf: per triangle
+layout (location=0) out vec2 v_Local[];
+layout (location=3) out vec3 v_WorldPos[];
+layout (location=4) out vec4 v_ShadowCoords[];
+layout (location=1) perprimitiveEXT out vec3 v_Color[];
+layout (location=2) perprimitiveEXT out vec3 v_Normal[];
+layout (location=5) perprimitiveEXT out uint v_Shape[];
+layout (location=6) perprimitiveEXT out uint v_Kind[];
+layout (location=7) perprimitiveEXT out float v_AO[];
+layout (location=8) perprimitiveEXT out vec2 v_Fade[]; // x = opacity, y = rotation of the coverage samples
+layout (location=9) perprimitiveEXT out uvec4 v_Crown[];   // see crownSunlight()
+layout (location=10) perprimitiveEXT out vec4 v_Sphere[];
+layout (location=11) perprimitiveEXT out vec4 v_Frame[];
+
+%PER_FRAME%
+%WIND_FUNC%
+%TREE_COMMON%
+%LEAF_SHAPE%
+%CONSTS%
+%IMPOSTOR_FUNC%
+%LEAF_PC%
 %CROWN_OUT%
+
+// a leaf per thread: 4 vertices and 2 triangles each
+layout(local_size_x = kTreeTaskSize, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 128, max_primitives = 64) out;
+
+taskPayloadSharedEXT LeafPayload payload;
 
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple. The summer colors are measured green leaves: PROSPECT /
 // LOPEX spectra through the CIE observer give a linear sRGB reflectance of ~(0.08, 0.12, 0.04), of which ~0.02 at every
@@ -4530,12 +4681,11 @@ vec3 seasonalLeafColor(int species, float S, float cv) {
   c = mix(c, vec3(0.30, 0.18, 0.07), smoothstep(3.2, 3.6, s));
   return c;
 }
-
-void main() {
-  TreeDraw d = pc.draws.draws[gl_DrawID];
-  // one instance per tree, its leaves one after the other: 4 vertices each (two triangles, see bufLeafIndices)
-  TreeLeaf leaf = pc.leaves.leaves[d.first + uint(gl_VertexIndex) / 4u];
-  TreeInstance inst = pc.inst.instances[d.instFirst + uint(gl_InstanceIndex)];
+// leaf i of the workgroup: its 4 corners and 2 triangles; false: not drawn (not grown, thinned out by the leaf LOD
+// or dropped by a shadow caster cross-fading into its impostor)
+bool leafVertices(uint i, uint instIndex, uint leafIndex) {
+  TreeLeaf leaf = pc.leaves.leaves[leafIndex];
+  TreeInstance inst = pc.inst.instances[instIndex];
   TreeSegment seg = pc.segs.segments[leaf.segment];
   TreeInfo tree = pc.trees.trees[seg.tree];
   int species = int(tree.base.w + 0.5);
@@ -4556,91 +4706,116 @@ void main() {
   }
 
   // continuous LOD: thin out distant leaves and scale up the remaining ones
-  float dist = length(instTransform(inst, leaf.pos) - pc.perFrame.cameraPos.xyz);
-  float keep = clamp(pc.perFrame.leafLodDist / max(dist, 1e-3), 0.0, 1.0);
-  keep = max(pow(keep, kLeafLodPower), kLeafKeepMin);
-  if (pc.perFrame.leafLodDist < 0.0)
-    keep = -pc.perFrame.leafLodDist; // impostor bake: the leaf LOD of the geometry trees where they cross-fade
-  float lodRnd = fract(leaf.rnd * 7.31 + 0.13);
-  float fade = clamp((keep - lodRnd) / (0.2 * keep), 0.0, 1.0);
+  float keep = leafKeep(length(instTransform(inst, leaf.pos) - pc.perFrame.cameraPos.xyz));
+  float fade = clamp((keep - leafLodOrder(leaf)) / (0.2 * keep), 0.0, 1.0);
   float scale = grow * fade * (leaf.kind == 0u ? inversesqrt(keep) : 1.0);
   // a shadow caster cross-fading into its impostor (negative fade): leaves drop out one by one
   if (inst.fade < 0.0 && fract(leaf.rnd * 91.7 + 0.37) >= -inst.fade)
     scale = 0.0;
-  if (scale < 0.01) {
-    gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
-    return;
-  }
+  if (scale < 0.01)
+    return false;
   float size = leaf.size * scale;
 
   LeafShape sh = pc.shapes.shapes[leaf.shape];
-  vec2 corner = vec2(gl_VertexIndex & 1, (gl_VertexIndex >> 1) & 1);
-  vec2 local = mix(sh.bbox.xy, sh.bbox.zw, corner);
-
   SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + leaf.segment];
   vec2 wind = sampleWind(pc.perFrame, instTransform(inst, leaf.pos).xz);
   float t = pc.perFrame.time;
   mat4 view = pc.perFrame.view;
 
-  vec3 pos;
-  vec3 normal;
-  if (leaf.kind == 2u) {
-    // fruit: sphere impostor hanging below the twig
-    vec3 center = instTransform(inst, animatePoint(a, seg.p0, leaf.segT, leaf.pos));
-    center.xz += wind * 0.01 * sin(t * 2.0 + leaf.rnd * 30.0);
-    vec3 camRight = vec3(view[0][0], view[1][0], view[2][0]);
-    vec3 camUp = vec3(view[0][1], view[1][1], view[2][1]);
-    pos = center + (camRight * local.x + camUp * local.y) * size * inst.posScale.w;
-    normal = vec3(view[0][2], view[1][2], view[2][2]);
-  } else {
-    // leaf flutter: rotate the blade around its petiole
+  // fruit: a sphere impostor hanging below the twig; leaf: the blade flutters around its petiole
+  bool fruit = leaf.kind == 2u;
+  vec3 center = instTransform(inst, animatePoint(a, seg.p0, leaf.segT, leaf.pos));
+  center.xz += wind * 0.01 * sin(t * 2.0 + leaf.rnd * 30.0);
+  vec3 right = vec3(view[0][0], view[1][0], view[2][0]);
+  vec3 up = vec3(view[0][1], view[1][1], view[2][1]);
+  vec3 normal = vec3(view[0][2], view[1][2], view[2][2]);
+  if (!fruit) {
     float windMag = length(wind);
     float flutter = (0.10 + 0.45 * windMag) * sin(t * (5.0 + 4.0 * leaf.rnd) + leaf.rnd * 61.0) * (0.6 + 0.4 * sin(t * 1.3 + leaf.rnd * 13.0));
-    vec3 side = normalize(cross(leaf.normal, leaf.dir));
-    vec3 dir = axisAngleRotate(side, flutter, leaf.dir);
-    vec3 n = axisAngleRotate(side, flutter, leaf.normal);
-    vec3 restPos = leaf.pos + (side * local.x + dir * local.y) * size;
-    pos = instTransform(inst, animatePoint(a, seg.p0, leaf.segT, restPos));
-    normal = instRotate(inst, animateVector(a, leaf.segT, n));
+    right = normalize(cross(leaf.normal, leaf.dir));
+    up = axisAngleRotate(right, flutter, leaf.dir);
+    normal = instRotate(inst, animateVector(a, leaf.segT, axisAngleRotate(right, flutter, leaf.normal)));
   }
 
+  vec3 color;
   float cv = fract(leaf.rnd * 13.17);
   if (leaf.kind == 0u) {
-    v_Color = seasonalLeafColor(species, S, cv);
+    color = seasonalLeafColor(species, S, cv);
   } else if (leaf.kind == 1u) {
-    v_Color = mix(vec3(0.95, 0.93, 0.92), vec3(0.95, 0.62, 0.74), cv * cv);
+    color = mix(vec3(0.95, 0.93, 0.92), vec3(0.95, 0.62, 0.74), cv * cv);
   } else {
-    v_Color = mix(vec3(0.42, 0.58, 0.12), mix(vec3(0.72, 0.08, 0.05), vec3(0.85, 0.55, 0.10), cv * 0.7), smoothstep(1.9, 2.7, S));
+    color = mix(vec3(0.42, 0.58, 0.12), mix(vec3(0.72, 0.08, 0.05), vec3(0.85, 0.55, 0.10), cv * 0.7), smoothstep(1.9, 2.7, S));
+  }
+  uvec4 crown;
+  vec4 sphere, frame;
+  crownOut(instIndex, inst, crown, sphere, frame);
+  frame.w = fract(leaf.rnd * 53.71 + 0.29); // the leaf's own random number (see the leaf FS)
+  for (uint p = 2u * i; p != 2u * i + 2u; p++) {
+    v_Color[p] = color;
+    v_Normal[p] = normal;
+    v_Shape[p] = leaf.shape;
+    v_Kind[p] = leaf.kind;
+    v_AO[p] = leaf.ao;
+    v_Fade[p] = vec2(inst.fade, float(instSampleRotation(inst)));
+    v_Crown[p] = crown;
+    v_Sphere[p] = sphere;
+    v_Frame[p] = frame;
   }
 
-  v_Local = local;
-  v_Normal = normal;
-  v_WorldPos = pos;
-  v_ShadowCoords = pc.perFrame.light * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
-  v_Shape = leaf.shape;
-  v_Kind = leaf.kind;
-  v_AO = leaf.ao;
-  v_Fade = vec2(inst.fade, float(instSampleRotation(inst)));
-  crownOut(d.instFirst + uint(gl_InstanceIndex), inst, v_Crown, v_Sphere, v_Frame);
-  v_Frame.w = fract(leaf.rnd * 53.71 + 0.29); // the leaf's own random number (see the leaf FS)
-  gl_Position = pc.perFrame.proj * view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
+  for (uint k = 0u; k != 4u; k++) {
+    vec2 local = mix(sh.bbox.xy, sh.bbox.zw, vec2(k & 1u, k >> 1u));
+    vec3 pos = fruit ? center + (right * local.x + up * local.y) * size * inst.posScale.w
+                     : instTransform(inst, animatePoint(a, seg.p0, leaf.segT, leaf.pos + (right * local.x + up * local.y) * size));
+    uint v = 4u * i + k;
+    v_Local[v] = local;
+    v_WorldPos[v] = pos;
+    v_ShadowCoords[v] = pc.perFrame.light * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
+    gl_MeshVerticesEXT[v].gl_Position = pc.perFrame.proj * view * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
+  }
+  return true;
+}
+
+void main() {
+  uint first = gl_WorkGroupID.x * kTreeTaskSize;
+  uint n = min(payload.start[payload.clusters] - first, kTreeTaskSize);
+  SetMeshOutputsEXT(4u * n, 2u * n);
+  uint i = gl_LocalInvocationIndex;
+  if (i >= n)
+    return;
+  // the cluster of leaf j: payload.start[lo] <= j < payload.start[hi]
+  uint j = first + i;
+  uint lo = 0u;
+  for (uint hi = payload.clusters; hi - lo > 1u;) {
+    uint mid = (lo + hi) / 2u;
+    if (payload.start[mid] <= j)
+      lo = mid;
+    else
+      hi = mid;
+  }
+  bool drawn = leafVertices(i, payload.inst[lo], payload.first[lo] + j - payload.start[lo]);
+  gl_PrimitiveTriangleIndicesEXT[2u * i] = 4u * i + uvec3(0u, 1u, 2u);
+  gl_PrimitiveTriangleIndicesEXT[2u * i + 1u] = 4u * i + uvec3(2u, 1u, 3u);
+  gl_MeshPrimitivesEXT[2u * i].gl_CullPrimitiveEXT = !drawn;
+  gl_MeshPrimitivesEXT[2u * i + 1u].gl_CullPrimitiveEXT = !drawn;
 }
 )";
 
 // Leaf fragment shader: per-pixel Bezier leaf outline, strands, cellular detail and two-sided foliage lighting
 const char* codeLeafFS = R"(
+#extension GL_EXT_mesh_shader : require
 layout (location=0) in vec2 v_Local;
-layout (location=1) in vec3 v_Color;
-layout (location=2) in vec3 v_Normal;
 layout (location=3) in vec3 v_WorldPos;
 layout (location=4) in vec4 v_ShadowCoords;
-layout (location=5) flat in uint v_Shape;
-layout (location=6) flat in uint v_Kind;
-layout (location=7) in float v_AO;
-layout (location=8) flat in vec2 v_Fade;
-layout (location=9) flat in uvec4 v_Crown;
-layout (location=10) flat in vec4 v_Sphere;
-layout (location=11) flat in vec4 v_Frame;
+// the same over a leaf (see codeLeafMesh)
+layout (location=1) perprimitiveEXT in vec3 v_Color;
+layout (location=2) perprimitiveEXT in vec3 v_Normal;
+layout (location=5) perprimitiveEXT flat in uint v_Shape;
+layout (location=6) perprimitiveEXT flat in uint v_Kind;
+layout (location=7) perprimitiveEXT in float v_AO;
+layout (location=8) perprimitiveEXT in vec2 v_Fade;
+layout (location=9) perprimitiveEXT flat in uvec4 v_Crown;
+layout (location=10) perprimitiveEXT in vec4 v_Sphere;
+layout (location=11) perprimitiveEXT in vec4 v_Frame;
 layout (location=0) out vec4 out_FragColor;
 #ifdef DEPTH_EQUAL
 // the depth prepass has the samples covered (see DEPTH_PREPASS): the equal depth test before shading
@@ -4830,9 +5005,10 @@ void main() {
 
 // Leaf fragment shader for the shadow maps
 const char* codeLeafShadowFS = R"(
+#extension GL_EXT_mesh_shader : require
 layout (location=0) in vec2 v_Local;
-layout (location=5) flat in uint v_Shape;
-layout (location=6) flat in uint v_Kind;
+layout (location=5) perprimitiveEXT flat in uint v_Shape;
+layout (location=6) perprimitiveEXT flat in uint v_Kind;
 
 %LEAF_SHAPE%
 
@@ -5486,25 +5662,17 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 %TREE_COMMON%
 
 layout(std430, buffer_reference) readonly buffer ForestCounters { uint count[]; };
-// 5 words per command: VkDrawMeshTasksIndirectCommandEXT for the stems (a task shader thread per segment of every tree),
-// then the number of trees; VkDrawIndexedIndirectCommand for the leaves (the index count covers every leaf of a tree, an
-// instance per tree); VkDrawIndirectCommand (and a word unused) for the impostors
-layout(std430, buffer_reference) writeonly buffer IndirectDraws { uint cmds[]; };
+// 4 words per command: VkDrawMeshTasksIndirectCommandEXT for the stems and the leaves (a task shader thread per segment
+// or leaf cluster of every tree), then the number of trees (see treesInDraw()); VkDrawIndirectCommand for the impostors
+layout(std430, buffer_reference) writeonly buffer IndirectDraws { uvec4 cmds[]; };
 
 layout(push_constant) uniform constants {
   ForestCounters counters;
   TreeDraws draws;
   IndirectDraws cmds;
-  uint indicesPerLeaf;
 } pc;
 
 %CONSTS%
-
-void writeCmd(uint i, uvec4 cmd) {
-  for (uint k = 0u; k != 4u; k++)
-    pc.cmds.cmds[i * 5u + k] = cmd[k];
-  pc.cmds.cmds[i * 5u + 4u] = 0u; // an indexed command's firstInstance
-}
 
 void main() {
   uint i = gl_GlobalInvocationID.x;
@@ -5512,21 +5680,17 @@ void main() {
     // i = ((list * kTreeDrawLevels + level) * kLodBuckets + bucket) * kNumForestProtos + proto
     uint proto = i % kNumForestProtos;
     uint bucket = (i / kNumForestProtos) % kLodBuckets;
-    uint level = (i / (kNumForestProtos * kLodBuckets)) % kTreeDrawLevels;
     uint list = i / (kNumForestProtos * kLodBuckets * kTreeDrawLevels);
     uint slot = (list * kNumForestProtos + proto) * kLodBuckets + bucket;
     uint n = min(pc.counters.count[slot], kMaxNearTrees);
     uint count = pc.draws.draws[i].count;
-    if (level < kMaxStemLevels)
-      writeCmd(i, uvec4((n * count + kStemTaskSize - 1u) / kStemTaskSize, 1u, 1u, n));
-    else
-      writeCmd(i, uvec4(pc.indicesPerLeaf * count, n, 0u, 0u));
+    pc.cmds.cmds[i] = uvec4((n * count + kTreeTaskSize - 1u) / kTreeTaskSize, 1u, 1u, n);
   } else if (i == kForestDraws) {
-    writeCmd(i, uvec4(4u, min(pc.counters.count[kNearSlots], kMaxImpostors), 0u, kImpostorBase));
+    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots], kMaxImpostors), 0u, kImpostorBase);
   } else if (i == kForestDraws + 1u) {
-    writeCmd(i, uvec4(4u, min(pc.counters.count[kNearSlots + 1u], kMaxShadowImpostors), 0u, kShadowImpostorBase));
+    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 1u], kMaxShadowImpostors), 0u, kShadowImpostorBase);
   } else if (i == kForestDraws + 2u) {
-    writeCmd(i, uvec4(4u, min(pc.counters.count[kNearSlots + 2u], kMaxFarShadowImpostors), 0u, kFarShadowImpostorBase));
+    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 2u], kMaxFarShadowImpostors), 0u, kFarShadowImpostorBase);
   }
 }
 )";
@@ -5693,7 +5857,7 @@ static std::string makeShaderConstants() {
   addUint("kFarShadowImpostorBase", kFarShadowImpostorBase);
   addUint("kMaxFarShadowImpostors", kMaxFarShadowImpostors);
   addUint("kForestDraws", kForestDraws);
-  addUint("kStemTaskSize", kStemTaskSize);
+  addUint("kTreeTaskSize", kTreeTaskSize);
   addFloat("kForestCell", kForestCell);
   addUint("kImpostorFrames", kImpostorFrames);
   addUint("kImpostorFrameRes", kImpostorFrameRes);
@@ -6266,6 +6430,11 @@ struct TreeLeaf {
   uint32_t kind;
 };
 static_assert(sizeof(TreeLeaf) == 64);
+
+// a leaf is drawn while this is below the share the leaf LOD keeps (see codeLeafPC)
+static float leafLodOrder(const TreeLeaf& l) {
+  return glm::fract(l.rnd * 7.31f + 0.13f);
+}
 
 // mirror the forest structs of codeTreeCommon
 struct TreeInstance {
@@ -7127,6 +7296,62 @@ class TreeBuilder {
   std::uniform_real_distribution<float> dist01_{0.0f, 1.0f};
 };
 
+// mirror codeLeafPC
+struct LeafCluster {
+  vec3 center;
+  float radius;
+  float extent;
+  uint32_t first;
+  uint32_t counts;
+  uint32_t segFirst;
+};
+static_assert(sizeof(LeafCluster) == 32);
+
+// the leaves first..first+count, in the order they grew (twig by twig, one branch after the other): in clusters of
+// consecutive leaves of a tree, close together and on a few consecutive segments (see codeLeafTask); each one's leaves
+// in the order the leaf LOD thins them out
+static void buildLeafClusters(std::vector<TreeLeaf>& leaves,
+                              uint32_t first,
+                              uint32_t count,
+                              const std::vector<TreeSegment>& segments,
+                              const std::vector<LeafShape>& shapes,
+                              std::vector<LeafCluster>& clusters) {
+  const uint32_t end = first + count;
+  for (uint32_t i = first, n = 0; i != end; i += n) {
+    uint32_t segMin = leaves[i].segment, segMax = segMin;
+    vec3 mn = leaves[i].pos, mx = mn;
+    for (n = 1; i + n != end && n != kTreeTaskSize; n++) {
+      const TreeLeaf& l = leaves[i + n];
+      const uint32_t sMin = std::min(segMin, l.segment), sMax = std::max(segMax, l.segment);
+      const vec3 bMin = glm::min(mn, l.pos), bMax = glm::max(mx, l.pos);
+      const bool sameTree = segments[l.segment].tree == segments[leaves[i].segment].tree;
+      const bool compact = sMax - sMin < kMaxClusterSegments && glm::length(bMax - bMin) < kMaxClusterExtent;
+      if (!sameTree || !compact)
+        break;
+      segMin = sMin;
+      segMax = sMax;
+      mn = bMin;
+      mx = bMax;
+    }
+    std::sort(leaves.begin() + i, leaves.begin() + i + n, [](const TreeLeaf& a, const TreeLeaf& b) {
+      return leafLodOrder(a) < leafLodOrder(b);
+    });
+    LeafCluster c = {
+        .center = 0.5f * (mn + mx),
+        .first = i,
+        .counts = n | (segMax - segMin + 1) << 8,
+        .segFirst = segMin,
+    };
+    for (uint32_t k = i; k != i + n; k++) {
+      const vec4 b = shapes[leaves[k].shape].bbox;
+      const float corner = glm::length(vec2(std::max(fabsf(b.x), fabsf(b.z)), std::max(fabsf(b.y), fabsf(b.w))));
+      c.radius = std::max(c.radius, glm::length(leaves[k].pos - c.center));
+      c.extent = std::max(c.extent, leaves[k].size * corner);
+    }
+    clusters.push_back(c);
+  }
+}
+
 // canopy occlusion: the share of the sky each element sees through the crown. The leaves are splatted into a grid of
 // leaf area density; rays over the upper hemisphere (cosine-weighted) gather the optical depth of the foliage, Beer-Lambert
 // with randomly oriented leaves (G = 0.5, Monsi and Saeki 1953; the turbid-medium model of canopy radiative transfer).
@@ -7522,6 +7747,7 @@ VULKAN_APP_MAIN {
         {"%GRASS_PC%", codeGrassPC},
         {"%OCCLUSION_FUNC%", codeOcclusionFunc},
         {"%STEM_PC%", codeStemPC},
+        {"%LEAF_PC%", codeLeafPC},
         {"%COVERAGE_FUNC%", codeCoverageFunc},
         {"%IMPOSTOR_FUNC%", codeImpostorFunc},
         {"%TERRAIN_LAYOUT%", codeTerrainLayout},
@@ -7778,7 +8004,6 @@ VULKAN_APP_MAIN {
   uint32_t protoSegCount[kNumForestProtos][kMaxStemLevels] = {};
   uint32_t protoLeafFirst[kNumForestProtos] = {};
   uint32_t protoLeafCount[kNumForestProtos] = {};
-  uint32_t protoLeafBucket[kNumForestProtos][kLodBuckets] = {}; // leaves drawn per distance bucket (sorted by LOD order)
   vec4 protoSphere[kNumForestProtos] = {};
   float protoExtinction[kNumForestProtos] = {}; // mean extinction of the crown (1/m), for the impostors' self-shadowing
   {
@@ -7882,18 +8107,6 @@ VULKAN_APP_MAIN {
           .extra = vec4(height, 0.0f, 0.0f, 0.0f),
       });
 
-      // leaves in the order the leaf LOD thins them out (see codeLeafVS): a distance bucket draws a prefix
-      auto lodOrder = [](const TreeLeaf& l) { return glm::fract(l.rnd * 7.31f + 0.13f); };
-      std::sort(treeLeaves.begin() + leafStart, treeLeaves.end(), [&](const TreeLeaf& a, const TreeLeaf& b) {
-        return lodOrder(a) < lodOrder(b);
-      });
-      for (uint32_t b = 0; b != kLodBuckets; b++) {
-        // bucket b starts where the leaf LOD keeps 2^-b of the leaves (see pushGeometry())
-        const float maxKeep = 1.0f / float(1u << b);
-        protoLeafBucket[p][b] = uint32_t(
-            std::count_if(treeLeaves.begin() + leafStart, treeLeaves.end(), [&](const TreeLeaf& l) { return lodOrder(l) < maxKeep; }));
-      }
-
       // bounding sphere of the stems and leaves
       vec3 mn(FLT_MAX), mx(-FLT_MAX);
       for (uint32_t l = 0; l != kMaxStemLevels; l++) {
@@ -7940,8 +8153,23 @@ VULKAN_APP_MAIN {
   const uint32_t totalSegments = (uint32_t)treeSegments.size();
   const uint32_t totalLeaves = (uint32_t)treeLeaves.size();
   const std::vector<LeafShape> leafShapes = makeLeafShapes();
+  // the leaves are drawn in clusters: the field trees' first, then each prototype's
+  std::vector<LeafCluster> leafClusters;
+  buildLeafClusters(treeLeaves, 0, fieldLeafCount, treeSegments, leafShapes, leafClusters);
+  const uint32_t fieldClusterCount = (uint32_t)leafClusters.size();
+  uint32_t protoClusterFirst[kNumForestProtos] = {};
+  uint32_t protoClusterCount[kNumForestProtos] = {};
+  for (uint32_t p = 0; p != kNumForestProtos; p++) {
+    protoClusterFirst[p] = (uint32_t)leafClusters.size();
+    buildLeafClusters(treeLeaves, protoLeafFirst[p], protoLeafCount[p], treeSegments, leafShapes, leafClusters);
+    protoClusterCount[p] = uint32_t(leafClusters.size() - protoClusterFirst[p]);
+  }
 
-  LLOGL("Trees: %u, stem segments: %u, leaves/blossoms/fruits: %u\n", (uint32_t)treeInfos.size(), totalSegments, totalLeaves);
+  LLOGL("Trees: %u, stem segments: %u, leaves/blossoms/fruits: %u in %u clusters\n",
+        (uint32_t)treeInfos.size(),
+        totalSegments,
+        totalLeaves,
+        (uint32_t)leafClusters.size());
 
   lvk::Holder<lvk::BufferHandle> bufTreeSegments =
       createDeviceBuffer(treeSegments.size() * sizeof(TreeSegment), treeSegments.data(), "Buffer: tree segments");
@@ -7957,6 +8185,9 @@ VULKAN_APP_MAIN {
 
   lvk::Holder<lvk::BufferHandle> bufLeafShapes =
       createDeviceBuffer(leafShapes.size() * sizeof(LeafShape), leafShapes.data(), "Buffer: leaf shapes");
+
+  lvk::Holder<lvk::BufferHandle> bufLeafClusters =
+      createDeviceBuffer(leafClusters.size() * sizeof(LeafCluster), leafClusters.data(), "Buffer: leaf clusters");
 
   // Forest: tree instances, draw ranges, per-frame counters and indirect draws, prototypes and their impostor atlases
   std::vector<TreeInstance> initialInstances(kNumTreeInstances);
@@ -7979,21 +8210,21 @@ VULKAN_APP_MAIN {
           const bool skip = !leaves && ((level == kMaxStemLevels - 1 && (list == 1 || b >= kFarBucket)) ||
                                         (level == kMaxStemLevels - 2 && b > kFarBucket));
           treeDraws[((list * kTreeDrawLevels + level) * kLodBuckets + b) * kNumForestProtos + p] = {
-              .first = leaves ? protoLeafFirst[p] : protoSegFirst[p][level],
-              .count = leaves ? protoLeafBucket[p][b] : (skip ? 0u : protoSegCount[p][level]),
+              .first = leaves ? protoClusterFirst[p] : protoSegFirst[p][level],
+              .count = leaves ? protoClusterCount[p] : (skip ? 0u : protoSegCount[p][level]),
               .instFirst = slot * kMaxNearTrees,
           };
         }
       }
       treeDraws[kBakeDraws + p * kTreeDrawLevels + level] = {
-          .first = leaves ? protoLeafFirst[p] : protoSegFirst[p][level],
-          .count = leaves ? protoLeafCount[p] : protoSegCount[p][level],
+          .first = leaves ? protoClusterFirst[p] : protoSegFirst[p][level],
+          .count = leaves ? protoClusterCount[p] : protoSegCount[p][level],
           .instFirst = kBakeInstance,
       };
     }
     treeDraws[kFieldDraws + level] = {
         .first = leaves ? 0u : levelOffset[level],
-        .count = leaves ? fieldLeafCount : fieldSegCount[level],
+        .count = leaves ? fieldClusterCount : fieldSegCount[level],
         .instFirst = kIdentityInstance,
     };
   }
@@ -8197,7 +8428,8 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smStemMesh = createShader(codeStemMesh, lvk::Stage_Mesh, "Shader Module: stem (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smStemFrag =
       createShaderVariant("#define DEPTH_EQUAL\n", codeStemFS, lvk::Stage_Frag, "Shader Module: stem (frag)");
-  lvk::Holder<lvk::ShaderModuleHandle> smLeafVert = createShader(codeLeafVS, lvk::Stage_Vert, "Shader Module: leaf (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smLeafTask = createShader(codeLeafTask, lvk::Stage_Task, "Shader Module: leaf (task)");
+  lvk::Holder<lvk::ShaderModuleHandle> smLeafMesh = createShader(codeLeafMesh, lvk::Stage_Mesh, "Shader Module: leaf (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafFrag =
       createShaderVariant("#define DEPTH_EQUAL\n", codeLeafFS, lvk::Stage_Frag, "Shader Module: leaf (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smLeafShadowFrag =
@@ -8400,7 +8632,8 @@ VULKAN_APP_MAIN {
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineLeaf = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
-      .smVert = smLeafVert,
+      .smTask = smLeafTask,
+      .smMesh = smLeafMesh,
       .smFrag = smLeafFrag,
       .color = {{.format = kHDRFormat}},
       .depthFormat = lvk::Format_Z_F32,
@@ -8478,7 +8711,8 @@ VULKAN_APP_MAIN {
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowLeaf = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
-      .smVert = smLeafVert,
+      .smTask = smLeafTask,
+      .smMesh = smLeafMesh,
       .smFrag = smLeafShadowFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
@@ -8498,7 +8732,8 @@ VULKAN_APP_MAIN {
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthLeaf = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
-      .smVert = smLeafVert,
+      .smTask = smLeafTask,
+      .smMesh = smLeafMesh,
       .smFrag = smLeafDepthFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
@@ -8521,7 +8756,8 @@ VULKAN_APP_MAIN {
   });
   lvk::Holder<lvk::RenderPipelineHandle> pipelineBakeLeaf = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
-      .smVert = smLeafVert,
+      .smTask = smLeafTask,
+      .smMesh = smLeafMesh,
       .smFrag = smLeafBakeFrag,
       .color = {{.format = kAtlasFormats[0]}, {.format = kAtlasFormats[1]}, {.format = kAtlasFormats[2]}},
       .depthFormat = lvk::Format_Z_F32,
@@ -8950,7 +9186,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> ssaoBlurred;
   uint32_t msaaWidth = 0, msaaHeight = 0;
 
-  // mirror the push constants of codeStemPC and codeLeafVS
+  // mirror the push constants of codeStemPC and codeLeafPC
   struct StemPushConstants {
     uint64_t perFrame, segs, anims, trees;
     uint32_t sides, rings;
@@ -8961,6 +9197,7 @@ VULKAN_APP_MAIN {
   struct LeafPushConstants {
     uint64_t perFrame, segs, anims, trees, leaves, shapes, inst, draws;
     uint32_t animStride;
+    uint64_t cmds, occlusion, clusters;
   };
   // strip: a shadow caster, one quad per ring (see stemVertex())
   auto stemSides = [](uint32_t level, bool far = false, bool strip = false) {
@@ -8987,11 +9224,11 @@ VULKAN_APP_MAIN {
     };
     buffer.cmdPushConstants(pc);
   };
-  // the task workgroups of a draw of 'segments' segments of one tree
-  auto stemTasks = [](uint32_t segments) {
-    return lvk::Dimensions{(segments + kStemTaskSize - 1) / kStemTaskSize, 1, 1};
+  // the task workgroups of a draw of 'count' segments or leaf clusters of one tree
+  auto treeTasks = [](uint32_t count) {
+    return lvk::Dimensions{(count + kTreeTaskSize - 1) / kTreeTaskSize, 1, 1};
   };
-  auto pushLeaf = [&](lvk::ICommandBuffer& buffer, uint64_t perFrame, uint32_t draw) {
+  auto pushLeaf = [&](lvk::ICommandBuffer& buffer, uint64_t perFrame, uint32_t draw, bool indirect = false, bool occlusion = false) {
     const LeafPushConstants pc = {
         .perFrame = perFrame,
         .segs = ctx->gpuAddress(bufTreeSegments),
@@ -9002,32 +9239,14 @@ VULKAN_APP_MAIN {
         .inst = ctx->gpuAddress(bufTreeInstances),
         .draws = ctx->gpuAddress(bufTreeDraws) + draw * sizeof(TreeDraw),
         .animStride = totalSegments,
+        .cmds = indirect ? ctx->gpuAddress(bufTreeIndirect) + draw * kIndirectStride : 0,
+        .occlusion = occlusion ? ctx->gpuAddress(bufOcclusion) : 0,
+        .clusters = ctx->gpuAddress(bufLeafClusters),
     };
     buffer.cmdPushConstants(pc);
   };
-  // The tree draws: the leaves run an instance per tree (many short instances leave the vertex batches mostly empty) and
-  // index all of its leaves one after the other; the field trees, one draw of many more leaves, in chunks of a forest
-  // tree's (see drawTrees)
-  uint32_t maxLeaves = 1;
-  for (uint32_t p = 0; p != kNumForestProtos; p++)
-    maxLeaves = std::max(maxLeaves, protoLeafCount[p]);
-  lvk::Holder<lvk::BufferHandle> bufLeafIndices;
-  {
-    std::vector<uint32_t> indices;
-    // the leaves: two triangles over the 4 corners of each
-    for (uint32_t leaf = 0; leaf != maxLeaves; leaf++)
-      for (const uint32_t c : {0u, 1u, 2u, 2u, 1u, 3u})
-        indices.push_back(leaf * 4 + c);
-    bufLeafIndices = ctx->createBuffer({
-        .usage = lvk::BufferUsageBits_Index,
-        .storage = lvk::StorageType_Device,
-        .size = indices.size() * sizeof(uint32_t),
-        .data = indices.data(),
-        .debugName = "Buffer: leaf indices",
-    });
-  }
   // Draws the field trees and a list of geometry forest trees (0 = camera, 1 = shadow casters): per stem level and for the
-  // leaves, one draw for the field trees and one indirect multi-draw per prototype and distance bucket
+  // leaf clusters, one draw for the field trees and one indirect multi-draw per prototype and distance bucket
   auto drawTrees = [&](lvk::ICommandBuffer& buffer,
                        lvk::BufferHandle perFrameBuffer,
                        lvk::RenderPipelineHandle stemPipeline,
@@ -9043,7 +9262,7 @@ VULKAN_APP_MAIN {
     for (uint32_t l = 0; l != kMaxStemLevels; l++) {
       if (fieldSegCount[l]) {
         pushStem(buffer, perFrame, l, kFieldDraws + l, false, strip, false, occlusion);
-        buffer.cmdDrawMeshTasks(stemTasks(fieldSegCount[l]));
+        buffer.cmdDrawMeshTasks(treeTasks(fieldSegCount[l]));
       }
       if (drawForest) {
         // the far distance buckets with a coarser tessellation
@@ -9057,16 +9276,14 @@ VULKAN_APP_MAIN {
       }
     }
     buffer.cmdBindRenderPipeline(leafPipeline);
-    buffer.cmdBindIndexBuffer(bufLeafIndices, lvk::IndexFormat_UI32);
-    if (fieldLeafCount) {
-      pushLeaf(buffer, perFrame, kFieldDraws + kMaxStemLevels);
-      for (uint32_t first = 0; first < fieldLeafCount; first += maxLeaves)
-        buffer.cmdDrawIndexed(kLeafIndices * std::min(maxLeaves, fieldLeafCount - first), 1, 0, int32_t(first * 4));
+    if (fieldClusterCount) {
+      pushLeaf(buffer, perFrame, kFieldDraws + kMaxStemLevels, false, occlusion);
+      buffer.cmdDrawMeshTasks(treeTasks(fieldClusterCount));
     }
     if (drawForest) {
       const uint32_t draw = (list * kTreeDrawLevels + kMaxStemLevels) * kDrawsPerLevel;
-      pushLeaf(buffer, perFrame, draw);
-      buffer.cmdDrawIndexedIndirect(bufTreeIndirect, draw * kIndirectStride, kDrawsPerLevel, kIndirectStride);
+      pushLeaf(buffer, perFrame, draw, true, occlusion);
+      buffer.cmdDrawMeshTasksIndirect(bufTreeIndirect, draw * kIndirectStride, kDrawsPerLevel, kIndirectStride);
     }
   };
 
@@ -9126,13 +9343,6 @@ VULKAN_APP_MAIN {
       buffer.cmdClearColorImage(impostorAtlas[p][i], {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}});
     lvk::TextureHandle sampled[] = {windTexture};
     lvk::BufferHandle buffers[] = {bufSegmentAnims, bufBakePerFrame};
-    // the leaves are sorted in the order the leaf LOD thins them out: only the prefix the bake keeps is drawn
-    const TreeLeaf* leavesBegin = treeLeaves.data() + protoLeafFirst[p];
-    const uint32_t bakeLeaves = uint32_t(std::lower_bound(leavesBegin, leavesBegin + protoLeafCount[p], bakeLeafKeep,
-                                                          [](const TreeLeaf& l, float keep) {
-                                                            return glm::fract(l.rnd * 7.31f + 0.13f) < keep;
-                                                          }) -
-                                         leavesBegin);
     for (uint32_t row = 0; row != kImpostorFrames; row++) {
       lvk::RenderPass renderPass = {.depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearDepth = 1.0f}};
       lvk::Framebuffer framebuffer = {.depthStencil = {bakeDepth}};
@@ -9155,12 +9365,11 @@ VULKAN_APP_MAIN {
               if (!protoSegCount[p][l])
                 continue;
               pushStem(buffer, perFrame, l, kBakeDraws + p * kTreeDrawLevels + l);
-              buffer.cmdDrawMeshTasks(stemTasks(protoSegCount[p][l]));
+              buffer.cmdDrawMeshTasks(treeTasks(protoSegCount[p][l]));
             }
-          } else if (bakeLeaves) {
+          } else if (protoClusterCount[p]) {
             pushLeaf(buffer, perFrame, kBakeDraws + p * kTreeDrawLevels + kMaxStemLevels);
-            buffer.cmdBindIndexBuffer(bufLeafIndices, lvk::IndexFormat_UI32);
-            buffer.cmdDrawIndexed(kLeafIndices * bakeLeaves);
+            buffer.cmdDrawMeshTasks(treeTasks(protoClusterCount[p]));
           }
         }
       }
@@ -9867,7 +10076,7 @@ VULKAN_APP_MAIN {
                            {.sampledImages = {lvk::TextureHandle(windTexture)},
                             .buffers = {lvk::BufferHandle(bufSegmentAnims)},
                             .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer |
-                                                lvk::PipelineStageBits_Vertex | lvk::PipelineStageBits_Task | lvk::PipelineStageBits_Mesh});
+                                                lvk::PipelineStageBits_Task | lvk::PipelineStageBits_Mesh});
       }
     }
     markPass("Tree animation");
@@ -9967,12 +10176,10 @@ VULKAN_APP_MAIN {
                                               lvk::PipelineStageBits_Mesh | lvk::PipelineStageBits_DrawIndirect});
       const struct {
         uint64_t counters, draws, cmds;
-        uint32_t indicesPerLeaf;
       } indirectPC = {
           .counters = ctx->gpuAddress(bufForestCounters),
           .draws = ctx->gpuAddress(bufTreeDraws),
           .cmds = ctx->gpuAddress(bufTreeIndirect),
-          .indicesPerLeaf = kLeafIndices,
       };
       buffer.cmdBindComputePipeline(pipelineForestIndirect);
       buffer.cmdPushConstants(indirectPC);
