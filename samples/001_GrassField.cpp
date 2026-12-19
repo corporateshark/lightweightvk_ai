@@ -147,7 +147,8 @@ constexpr float kMaxClusterExtent = 1.5f; // the diagonal of the box around the 
 // forest: prototype trees instanced over the canopy cover; full geometry up close, impostors further away
 constexpr uint32_t kNumForestProtos = 15; // 3 spruces, 2 birches, 2 maples, 2 oaks; 6 open-grown giants
 constexpr uint32_t kNumGiants = 6;
-constexpr uint32_t kAnimVariants = 4; // wind animations of every tree with different phases: neighbours do not sway in sync
+constexpr uint32_t kAnimVariants = 2; // wind animations of every tree with different phases: neighbours do not sway in sync
+constexpr uint32_t kAnimSlots = 2 * kAnimVariants; // each in a wind along x and in one along z (see codeTreeWind)
 // distance buckets of the geometry trees: bucket b starts where the leaf LOD keeps 2^-b of the leaves (see leafKeep());
 // from kFarBucket on, the stems are coarser and lose their twigs
 constexpr uint32_t kLodBuckets = 6;
@@ -463,6 +464,29 @@ vec2 sampleWind(PerFrame pf, vec2 xz) {
 }
 )";
 
+// Shared GLSL: the trees in the wind (injected as %TREE_WIND%, after %WIND_FUNC% and %TREE_COMMON%). The animations of
+// a prototype are in a wind along x and in one along z of its space: a tree blends the two by the wind at its base, so
+// it bends downwind whichever way it is turned and the gusts of the wind texture (the ones of the grass) sweep through
+// the forest. A sway of small angles: linear in them. The animation compute packs the two of a variant into its poses
+const char* codeTreeWind = R"(
+// the weights of the two animations of a tree with its base at 'base' (in the space of its prototype)
+vec2 treeWindWeights(PerFrame pf, TreeInstance inst, vec3 base) {
+  vec2 w = sampleWind(pf, instTransform(inst, base).xz);
+  return instInverseRotate(inst, vec3(w.x, 0.0, w.y)).xz / kTreeWindRef;
+}
+
+SegmentAnim treeAnim(SegmentPoses poses, uint stride, TreeInstance inst, vec2 weights, uint segIndex) {
+  SegmentPose p = poses.poses[instVariant(inst) * stride + segIndex];
+  vec2 h0 = unpackHalf2x16(p.halves.x), h1 = unpackHalf2x16(p.halves.y), h2 = unpackHalf2x16(p.halves.z);
+  vec2 h3 = unpackHalf2x16(p.halves.w), h4 = unpackHalf2x16(p.bendsX), h5 = unpackHalf2x16(p.bendsZ);
+  vec3 q = weights.x * vec3(h0, h1.x) + weights.y * vec3(h1.y, h2);
+  vec3 bend = weights.x * vec3(h3, h4.x) + weights.y * vec3(h4.y, h5);
+  float angle = length(bend);
+  return SegmentAnim(vec4(q, sqrt(max(1.0 - dot(q, q), 0.0))), vec4(weights.x * p.transX + weights.y * p.transZ, 0.0),
+                     angle > 1e-6 ? vec4(bend / angle, angle) : vec4(1.0, 0.0, 0.0, 0.0));
+}
+)";
+
 // Shared GLSL: hashes, gradient noise and Worley noise; 'period' makes the noise tile along x (injected as %NOISE_FUNC%)
 const char* codeNoiseFunc = R"(
 float hash11(float p) {
@@ -595,12 +619,23 @@ struct TreeSegment {
 };
 
 const float kCollarSwell = 0.3; // how much thicker a branch is where it leaves its parent (its collar)
+const float kTreeWindRef = 0.5; // the wind of the trees' animations (a typical one; see codeTreeWind)
 
 // animated transform of a segment: parent chain (quaternion + translation) and its own bend (axis, angle) around p0
 struct SegmentAnim {
   vec4 rot;
   vec4 trans;
   vec4 bend;
+};
+
+// what the trees draw a segment with (see treeAnim()): its animations in a wind along x and in one along z, the
+// rotations (xyz of the quaternions) and bends (axis * angle) as halves
+struct SegmentPose {
+  vec3 transX;
+  uint bendsX; // bend x .z, bend z .x
+  vec3 transZ;
+  uint bendsZ; // bend z .yz
+  uvec4 halves; // rot x .xy, rot x .z and rot z .x, rot z .yz, bend x .xy
 };
 
 struct TreeInfo {
@@ -641,7 +676,7 @@ struct ForestProto {
 };
 
 layout(std430, buffer_reference) readonly buffer Segments { TreeSegment segments[]; };
-layout(std430, buffer_reference) readonly buffer SegmentAnims { SegmentAnim anims[]; };
+layout(std430, buffer_reference) readonly buffer SegmentPoses { SegmentPose poses[]; };
 layout(std430, buffer_reference) readonly buffer Trees { TreeInfo trees[]; };
 layout(std430, buffer_reference) readonly buffer Leaves { TreeLeaf leaves[]; };
 layout(std430, buffer_reference) readonly buffer TreeInstances { TreeInstance instances[]; };
@@ -4004,11 +4039,13 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 %CONSTS%
 
 layout(std430, buffer_reference) buffer SegmentAnimsRW { SegmentAnim anims[]; };
+layout(std430, buffer_reference) writeonly buffer SegmentPosesW { SegmentPose poses[]; };
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
   Segments segs;
   SegmentAnimsRW anims;
+  SegmentPosesW poses;
   uint numSegments;
   uint pass;
   float treeWind;
@@ -4024,9 +4061,10 @@ vec4 quatMul(vec4 a, vec4 b) {
   return vec4(a.w * b.xyz + b.w * a.xyz + cross(a.xyz, b.xyz), a.w * b.w - dot(a.xyz, b.xyz));
 }
 
-// variants: the same tree at another place in the wind field and another time
-vec4 segmentBend(TreeSegment s, uint variant) {
-  vec2 w = sampleWind(pc.perFrame, s.p0.xz + vec2(37.0, 61.0) * float(variant)) * pc.treeWind;
+// slots: the variants (another time) in a wind along x and in one along z (see codeTreeWind)
+vec4 segmentBend(TreeSegment s, uint slot) {
+  uint variant = slot >> 1u;
+  vec2 w = ((slot & 1u) == 0u ? vec2(1.0, 0.0) : vec2(0.0, 1.0)) * kTreeWindRef * pc.treeWind;
   float windMag = length(w);
   vec3 dir = normalize(s.p1 - s.p0);
   vec3 windDir = windMag > 1e-4 ? vec3(w.x, 0.0, w.y) / windMag : vec3(1.0, 0.0, 0.0);
@@ -4036,7 +4074,7 @@ vec4 segmentBend(TreeSegment s, uint variant) {
   axis = sinAngle > 1e-3 ? axis / sinAngle : normalize(cross(dir, abs(dir.y) < 0.9 ? vec3(0, 1, 0) : vec3(1, 0, 0)));
   vec3 sideAxis = cross(dir, axis);
   float freq = 1.1 / sqrt(max(s.stemLength, 0.05));
-  float phase = s.seed * 97.0 + 3.7 * float(variant);
+  float phase = s.seed * 97.0 + 3.7 * float(variant) + 5.3 * float(slot & 1u);
   float t = pc.perFrame.time;
   float n1 = noise1(t * freq + phase);
   float n2 = noise1(t * freq * 1.37 + phase + 17.0);
@@ -4055,16 +4093,16 @@ void main() {
   TreeSegment s = pc.segs.segments[i];
 
   if (pc.pass == 0u) {
-    for (uint v = 0u; v != kAnimVariants; v++)
+    for (uint v = 0u; v != kAnimSlots; v++)
       pc.anims.anims[v * pc.numSegments + i].bend = segmentBend(s, v);
     return;
   }
 
   // walk up the hierarchy: M = R_root * ... * R_parent, where R_k rotates around the rest position of p0; all the
   // variants at once (one walk over the segments)
-  vec4 q[kAnimVariants];
-  vec3 t[kAnimVariants];
-  for (uint v = 0u; v != kAnimVariants; v++) {
+  vec4 q[kAnimSlots];
+  vec3 t[kAnimSlots];
+  for (uint v = 0u; v != kAnimSlots; v++) {
     q[v] = vec4(0.0, 0.0, 0.0, 1.0);
     t[v] = vec3(0.0);
   }
@@ -4074,7 +4112,7 @@ void main() {
     TreeSegment ps = pc.segs.segments[k];
     // of an earlier dispatch: its transformation holds all of its ancestors'
     bool isDone = k < pc.first;
-    for (uint v = 0u; v != kAnimVariants; v++) {
+    for (uint v = 0u; v != kAnimSlots; v++) {
       SegmentAnim pa = pc.anims.anims[v * pc.numSegments + k];
       vec4 r = quatAxisAngle(pa.bend.xyz, pa.bend.w * attach);
       q[v] = quatMul(r, q[v]);
@@ -4089,9 +4127,18 @@ void main() {
     attach = ps.attachT;
     k = ps.parent;
   }
-  for (uint v = 0u; v != kAnimVariants; v++) {
+  for (uint v = 0u; v != kAnimSlots; v++) {
     pc.anims.anims[v * pc.numSegments + i].rot = q[v];
     pc.anims.anims[v * pc.numSegments + i].trans = vec4(t[v], 0.0);
+  }
+  for (uint v = 0u; v != kAnimVariants; v++) {
+    vec4 bx = pc.anims.anims[2u * v * pc.numSegments + i].bend;
+    vec4 bz = pc.anims.anims[(2u * v + 1u) * pc.numSegments + i].bend;
+    vec3 x = bx.xyz * bx.w, z = bz.xyz * bz.w;
+    vec4 qx = q[2u * v], qz = q[2u * v + 1u];
+    pc.poses.poses[v * pc.numSegments + i] =
+        SegmentPose(t[2u * v], packHalf2x16(vec2(x.z, z.x)), t[2u * v + 1u], packHalf2x16(z.yz),
+                    uvec4(packHalf2x16(qx.xy), packHalf2x16(vec2(qx.z, qz.x)), packHalf2x16(qz.yz), packHalf2x16(x.xy)));
   }
 }
 )";
@@ -4102,13 +4149,13 @@ const char* codeStemPC = R"(
 layout(push_constant) uniform constants {
   PerFrame perFrame;
   Segments segs;
-  SegmentAnims anims;
+  SegmentPoses poses;
   Trees trees;
   uint sides;      // 1: a shadow caster, drawn as a strip across the sunlight (see stemVertex())
   uint rings;
   TreeInstances inst;
   TreeDraws draws; // indexed by gl_DrawID
-  uint animStride; // segments per animation variant
+  uint poseStride; // segments per animation variant
   uvec2 cmds;      // TreeCmds: the indirect commands of the draws, their trees (see treesInDraw()); or 0: one tree
   uvec2 occlusion; // Occlusion: the previous frame's depth hides the segments behind it (the camera's passes), or 0
 } pc;
@@ -4129,6 +4176,7 @@ uint segmentsPerGroup() {
 struct StemPayload {
   uint inst[kTreeTaskSize];
   uint seg[kTreeTaskSize];
+  SegmentAnim anim[kTreeTaskSize]; // the segment's, in the wind at its tree (see treeAnim())
   uint count;
 };
 )";
@@ -4136,7 +4184,9 @@ struct StemPayload {
 // Stem task shader: thread i of a draw is segment i % count of its tree i / count
 const char* codeStemTask = R"(
 %PER_FRAME%
+%WIND_FUNC%
 %TREE_COMMON%
+%TREE_WIND%
 %CONSTS%
 %STEM_PC%
 %OCCLUSION_FUNC%
@@ -4147,7 +4197,7 @@ taskPayloadSharedEXT StemPayload payload;
 
 shared uint sVisible[kTreeTaskSize];
 
-bool segmentVisible(uint instIndex, uint segIndex) {
+bool segmentVisible(uint instIndex, uint segIndex, out SegmentAnim a) {
   TreeInstance inst = pc.inst.instances[instIndex];
   TreeSegment s = pc.segs.segments[segIndex];
   float scale = inst.posScale.w;
@@ -4165,7 +4215,7 @@ bool segmentVisible(uint instIndex, uint segIndex) {
   float r = max(length(s.p0 - mid), max(length(s.p0 + s.t0 / 3.0 - mid), length(s.p1 - s.t1 / 3.0 - mid)));
   TreeInfo tree = pc.trees.trees[s.tree];
   r += max(s.r0, s.r1) * (s.level < 0.5 ? 1.0 + abs(tree.params.w) : 1.0 + kCollarSwell);
-  SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + segIndex];
+  a = treeAnim(pc.poses, pc.poseStride, inst, treeWindWeights(pc.perFrame, inst, tree.base.xyz), segIndex);
   r += abs(a.bend.w) * distance(s.p0, s.p1);
   vec3 center = instTransform(inst, animatePoint(a, s.p0, 0.5, mid)) - pc.perFrame.cameraPos.xyz;
   float radius = r * scale;
@@ -4183,11 +4233,12 @@ void main() {
   uint lane = gl_LocalInvocationIndex;
   uint instIndex = 0u;
   uint segIndex = 0u;
+  SegmentAnim anim;
   bool visible = i < d.count * numTrees;
   if (visible) {
     instIndex = d.instFirst + i / d.count;
     segIndex = d.first + i % d.count;
-    visible = segmentVisible(instIndex, segIndex);
+    visible = segmentVisible(instIndex, segIndex, anim);
   }
 
   // the segments left, in their order (the depth prepass and the main pass draw the same triangles in the same order)
@@ -4202,6 +4253,7 @@ void main() {
   if (visible) {
     payload.inst[slot] = instIndex;
     payload.seg[slot] = segIndex;
+    payload.anim[slot] = anim;
   }
   if (lane == 0u)
     payload.count = count;
@@ -4245,7 +4297,7 @@ layout(triangles, max_vertices = STEM_MESH_OUTPUTS, max_primitives = STEM_MESH_O
 taskPayloadSharedEXT StemPayload payload;
 
 // vertex o of the output: vertex gridVertex of the grid of a segment of a tree
-void stemVertex(uint o, uint instIndex, uint segIndex, uint gridVertex) {
+void stemVertex(uint o, uint instIndex, uint segIndex, SegmentAnim a, uint gridVertex) {
   TreeInstance inst = pc.inst.instances[instIndex];
   TreeSegment s = pc.segs.segments[segIndex];
   float scale = inst.posScale.w;
@@ -4285,7 +4337,6 @@ void stemVertex(uint o, uint instIndex, uint segIndex, uint gridVertex) {
   vec3 radial = cos(theta) * N + sin(theta) * B;
   vec3 restPos = P + radial * r;
 
-  SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + segIndex];
   vec3 pos = instTransform(inst, animatePoint(a, s.p0, u, restPos));
   if (pc.sides == 1u) {
     // a shadow caster: seen from the sun, a tube is a strip as wide as it is; one quad per ring instead of a tube of
@@ -4332,7 +4383,8 @@ void main() {
   uint quads = pc.sides * pc.rings;
   SetMeshOutputsEXT(n * gridVerts, n * 2u * quads);
   for (uint v = gl_LocalInvocationIndex; v < n * gridVerts; v += kStemMeshThreads)
-    stemVertex(v, payload.inst[first + v / gridVerts], payload.seg[first + v / gridVerts], v % gridVerts);
+    stemVertex(v, payload.inst[first + v / gridVerts], payload.seg[first + v / gridVerts], payload.anim[first + v / gridVerts],
+               v % gridVerts);
   for (uint q = gl_LocalInvocationIndex; q < n * quads; q += kStemMeshThreads) {
     uint quad = q % quads;
     uint v = q / quads * gridVerts + quad / pc.sides * (pc.sides + 1u) + quad % pc.sides;
@@ -4585,13 +4637,13 @@ layout(std430, buffer_reference) readonly buffer LeafClusters { LeafCluster clus
 layout(push_constant) uniform constants {
   PerFrame perFrame;
   Segments segs;
-  SegmentAnims anims;
+  SegmentPoses poses;
   Trees trees;
   Leaves leaves;
   LeafShapes shapes;
   TreeInstances inst;
   TreeDraws draws; // indexed by gl_DrawID
-  uint animStride; // segments per animation variant
+  uint poseStride; // segments per animation variant
   uvec2 cmds;      // TreeCmds: the indirect commands of the draws, their trees (see treesInDraw()); or 0: one tree
   uvec2 occlusion; // Occlusion: the previous frame's depth hides the clusters behind it (the camera's passes), or 0
   LeafClusters clusters;
@@ -4613,6 +4665,7 @@ float leafLodOrder(TreeLeaf leaf) {
 // the clusters left: their trees, their first leaves and where their leaves start in the mesh workgroups' leaves
 struct LeafPayload {
   uint inst[kTreeTaskSize];
+  vec2 weights[kTreeTaskSize]; // the wind at the tree (see treeWindWeights())
   uint first[kTreeTaskSize];
   uint start[kTreeTaskSize + 1u];
   uint clusters;
@@ -4624,6 +4677,7 @@ const char* codeLeafTask = R"(
 %PER_FRAME%
 %WIND_FUNC%
 %TREE_COMMON%
+%TREE_WIND%
 %LEAF_SHAPE%
 %CONSTS%
 %LEAF_PC%
@@ -4636,7 +4690,7 @@ taskPayloadSharedEXT LeafPayload payload;
 shared uint sLeaves[kTreeTaskSize];
 
 // the leaves of a cluster to draw: the ones the leaf LOD keeps, if it is in sight (none otherwise)
-uint clusterLeaves(uint instIndex, LeafCluster c) {
+uint clusterLeaves(uint instIndex, LeafCluster c, out vec2 weights) {
   TreeInstance inst = pc.inst.instances[instIndex];
   float scale = inst.posScale.w;
   // the leaf LOD goes by the distance of a leaf's base in the rest pose: the nearest one keeps the most
@@ -4654,11 +4708,12 @@ uint clusterLeaves(uint instIndex, LeafCluster c) {
     return 0u;
   // the animated sphere: a segment moves its leaves rigidly, by its bend in the middle and up to half of it either way
   // along it; the center moves with the first one
-  uint anims = instVariant(inst) * pc.animStride + c.segFirst;
-  vec3 center = animatePoint(pc.anims.anims[anims], pc.segs.segments[c.segFirst].p0, 0.5, c.center);
+  TreeSegment first = pc.segs.segments[c.segFirst];
+  weights = treeWindWeights(pc.perFrame, inst, pc.trees.trees[first.tree].base.xyz);
+  vec3 center = animatePoint(treeAnim(pc.poses, pc.poseStride, inst, weights, c.segFirst), first.p0, 0.5, c.center);
   float sway = 0.0;
   for (uint k = 0u; k != c.counts >> 8u; k++) {
-    SegmentAnim a = pc.anims.anims[anims + k];
+    SegmentAnim a = treeAnim(pc.poses, pc.poseStride, inst, weights, c.segFirst + k);
     vec3 p0 = pc.segs.segments[c.segFirst + k].p0;
     sway = max(sway, distance(animatePoint(a, p0, 0.5, c.center), center) + 0.5 * abs(a.bend.w) * distance(c.center, p0));
   }
@@ -4683,11 +4738,12 @@ void main() {
   uint instIndex = 0u;
   uint first = 0u;
   uint n = 0u;
+  vec2 weights = vec2(0.0);
   if (i < d.count * numTrees) {
     instIndex = d.instFirst + i / d.count;
     LeafCluster c = pc.clusters.clusters[d.first + i % d.count];
     first = c.first;
-    n = clusterLeaves(instIndex, c);
+    n = clusterLeaves(instIndex, c, weights);
   }
 
   // the clusters left, in their order (the depth prepass and the main pass draw the same triangles in the same order)
@@ -4705,6 +4761,7 @@ void main() {
   }
   if (n != 0u) {
     payload.inst[slot] = instIndex;
+    payload.weights[slot] = weights;
     payload.first[slot] = first;
     payload.start[slot] = start;
   }
@@ -4740,6 +4797,7 @@ layout (location=11) perprimitiveEXT out vec4 v_Frame[];
 %PER_FRAME%
 %WIND_FUNC%
 %TREE_COMMON%
+%TREE_WIND%
 %LEAF_SHAPE%
 %CONSTS%
 %IMPOSTOR_FUNC%
@@ -4780,7 +4838,7 @@ vec3 seasonalLeafColor(int species, float S, float cv) {
 }
 // leaf i of the workgroup: its 4 corners and 2 triangles; false: not drawn (not grown, thinned out by the leaf LOD
 // or dropped by a shadow caster cross-fading into its impostor)
-bool leafVertices(uint i, uint instIndex, uint leafIndex) {
+bool leafVertices(uint i, uint instIndex, vec2 weights, uint leafIndex) {
   TreeLeaf leaf = pc.leaves.leaves[leafIndex];
   TreeInstance inst = pc.inst.instances[instIndex];
   TreeSegment seg = pc.segs.segments[leaf.segment];
@@ -4814,7 +4872,7 @@ bool leafVertices(uint i, uint instIndex, uint leafIndex) {
   float size = leaf.size * scale;
 
   LeafShape sh = pc.shapes.shapes[leaf.shape];
-  SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + leaf.segment];
+  SegmentAnim a = treeAnim(pc.poses, pc.poseStride, inst, weights, leaf.segment);
   vec2 wind = sampleWind(pc.perFrame, instTransform(inst, leaf.pos).xz);
   float t = pc.perFrame.time;
   mat4 view = pc.perFrame.view;
@@ -4889,7 +4947,7 @@ void main() {
     else
       hi = mid;
   }
-  bool drawn = leafVertices(i, payload.inst[lo], payload.first[lo] + j - payload.start[lo]);
+  bool drawn = leafVertices(i, payload.inst[lo], payload.weights[lo], payload.first[lo] + j - payload.start[lo]);
   gl_PrimitiveTriangleIndicesEXT[2u * i] = 4u * i + uvec3(0u, 1u, 2u);
   gl_PrimitiveTriangleIndicesEXT[2u * i + 1u] = 4u * i + uvec3(2u, 1u, 3u);
   gl_MeshPrimitivesEXT[2u * i].gl_CullPrimitiveEXT = !drawn;
@@ -6093,6 +6151,7 @@ static std::string makeShaderConstants() {
   addUint("kNumForestProtos", kNumForestProtos);
   addUint("kNumGiants", kNumGiants);
   addUint("kAnimVariants", kAnimVariants);
+  addUint("kAnimSlots", kAnimSlots);
   addUint("kLodBuckets", kLodBuckets);
   addUint("kFarBucket", kFarBucket);
   addFloat("kLeafKeepMin", kLeafKeepMin);
@@ -6664,6 +6723,15 @@ struct SegmentAnim {
   vec4 trans;
   vec4 bend;
 };
+
+struct SegmentPose {
+  vec3 transX;
+  uint32_t bendsX;
+  vec3 transZ;
+  uint32_t bendsZ;
+  uint32_t halves[4];
+};
+static_assert(sizeof(SegmentPose) == 48);
 
 struct TreeInfo {
   vec4 base;
@@ -7998,6 +8066,7 @@ VULKAN_APP_MAIN {
         {"%WIND_FUNC%", codeWindFunc},
         {"%NOISE_FUNC%", codeNoiseFunc},
         {"%TREE_COMMON%", codeTreeCommon},
+        {"%TREE_WIND%", codeTreeWind},
         {"%LEAF_SHAPE%", codeLeafShape},
         {"%HASH_FUNC%", codeHashFunc},
         {"%ATMOSPHERE_FUNC%", codeAtmosphereFunc},
@@ -8439,7 +8508,10 @@ VULKAN_APP_MAIN {
       createDeviceBuffer(treeSegments.size() * sizeof(TreeSegment), treeSegments.data(), "Buffer: tree segments");
 
   lvk::Holder<lvk::BufferHandle> bufSegmentAnims =
-      createDeviceBuffer(treeSegments.size() * sizeof(SegmentAnim) * (kAnimVariants + 1), nullptr, "Buffer: tree segment animation");
+      createDeviceBuffer(treeSegments.size() * sizeof(SegmentAnim) * kAnimSlots, nullptr, "Buffer: tree segment animation");
+  // the trees' poses: a variant after another, then the rest pose (zero)
+  lvk::Holder<lvk::BufferHandle> bufSegmentPoses =
+      createDeviceBuffer(treeSegments.size() * sizeof(SegmentPose) * (kAnimVariants + 1), nullptr, "Buffer: tree segment poses");
 
   lvk::Holder<lvk::BufferHandle> bufTreeInfos =
       createDeviceBuffer(treeInfos.size() * sizeof(TreeInfo), treeInfos.data(), "Buffer: tree infos");
@@ -8458,7 +8530,7 @@ VULKAN_APP_MAIN {
   initialInstances[kIdentityInstance] = {
       .posScale = vec4(0.0f, 0.0f, 0.0f, 1.0f), .rot = vec2(1.0f, 0.0f), .fade = 1.0f, .bits = 255u << 24};
   initialInstances[kBakeInstance] = initialInstances[kIdentityInstance];
-  initialInstances[kBakeInstance].bits |= kAnimVariants << 8; // the zero animation slot
+  initialInstances[kBakeInstance].bits |= kAnimVariants << 8; // the rest pose
   lvk::Holder<lvk::BufferHandle> bufTreeInstances =
       createDeviceBuffer(initialInstances.size() * sizeof(TreeInstance), initialInstances.data(), "Buffer: tree instances");
   initialInstances = {};
@@ -9464,15 +9536,15 @@ VULKAN_APP_MAIN {
 
   // mirror the push constants of codeStemPC and codeLeafPC
   struct StemPushConstants {
-    uint64_t perFrame, segs, anims, trees;
+    uint64_t perFrame, segs, poses, trees;
     uint32_t sides, rings;
     uint64_t inst, draws;
-    uint32_t animStride;
+    uint32_t poseStride;
     uint64_t cmds, occlusion;
   };
   struct LeafPushConstants {
-    uint64_t perFrame, segs, anims, trees, leaves, shapes, inst, draws;
-    uint32_t animStride;
+    uint64_t perFrame, segs, poses, trees, leaves, shapes, inst, draws;
+    uint32_t poseStride;
     uint64_t cmds, occlusion, clusters;
   };
   // strip: a shadow caster, one quad per ring (see stemVertex())
@@ -9488,13 +9560,13 @@ VULKAN_APP_MAIN {
     const StemPushConstants pc = {
         .perFrame = perFrame,
         .segs = ctx->gpuAddress(bufTreeSegments),
-        .anims = ctx->gpuAddress(bufSegmentAnims),
+        .poses = ctx->gpuAddress(bufSegmentPoses),
         .trees = ctx->gpuAddress(bufTreeInfos),
         .sides = stemSides(level, far, strip),
         .rings = stemRings(level, far),
         .inst = ctx->gpuAddress(bufTreeInstances),
         .draws = ctx->gpuAddress(bufTreeDraws) + draw * sizeof(TreeDraw),
-        .animStride = totalSegments,
+        .poseStride = totalSegments,
         .cmds = indirect ? ctx->gpuAddress(bufTreeIndirect) + draw * kIndirectStride : 0,
         .occlusion = occlusion ? ctx->gpuAddress(bufOcclusion) : 0,
     };
@@ -9508,13 +9580,13 @@ VULKAN_APP_MAIN {
     const LeafPushConstants pc = {
         .perFrame = perFrame,
         .segs = ctx->gpuAddress(bufTreeSegments),
-        .anims = ctx->gpuAddress(bufSegmentAnims),
+        .poses = ctx->gpuAddress(bufSegmentPoses),
         .trees = ctx->gpuAddress(bufTreeInfos),
         .leaves = ctx->gpuAddress(bufLeaves),
         .shapes = ctx->gpuAddress(bufLeafShapes),
         .inst = ctx->gpuAddress(bufTreeInstances),
         .draws = ctx->gpuAddress(bufTreeDraws) + draw * sizeof(TreeDraw),
-        .animStride = totalSegments,
+        .poseStride = totalSegments,
         .cmds = indirect ? ctx->gpuAddress(bufTreeIndirect) + draw * kIndirectStride : 0,
         .occlusion = occlusion ? ctx->gpuAddress(bufOcclusion) : 0,
         .clusters = ctx->gpuAddress(bufLeafClusters),
@@ -9632,7 +9704,7 @@ VULKAN_APP_MAIN {
     for (uint32_t i = 0; i != 3; i++)
       buffer.cmdClearColorImage(impostorAtlas[p][i], {.float32 = {0.0f, 0.0f, 0.0f, 0.0f}});
     lvk::TextureHandle sampled[] = {windTexture};
-    lvk::BufferHandle buffers[] = {bufSegmentAnims, bufBakePerFrame};
+    lvk::BufferHandle buffers[] = {bufSegmentPoses, bufBakePerFrame};
     for (uint32_t row = 0; row != kImpostorFrames; row++) {
       lvk::RenderPass renderPass = {.depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_DontCare, .clearDepth = 1.0f}};
       lvk::Framebuffer framebuffer = {.depthStencil = {bakeDepth}};
@@ -10354,9 +10426,9 @@ VULKAN_APP_MAIN {
     markPass("Wind");
 
     // 2. Compute pass: hierarchical tree animation (pass 0: per-segment bends, pass 1: accumulate the ancestors), for all
-    // animation variants; the slot after them stays zero (the rest pose)
+    // animation slots, and the poses of the variants; the pose after them stays zero (the rest pose)
     if (!animRestCleared) {
-      buffer.cmdFillBuffer(bufSegmentAnims, sizeof(SegmentAnim) * totalSegments * kAnimVariants, sizeof(SegmentAnim) * totalSegments, 0);
+      buffer.cmdFillBuffer(bufSegmentPoses, sizeof(SegmentPose) * totalSegments * kAnimVariants, sizeof(SegmentPose) * totalSegments, 0);
       animRestCleared = true;
     }
     {
@@ -10373,6 +10445,7 @@ VULKAN_APP_MAIN {
           uint64_t perFrame;
           uint64_t segs;
           uint64_t anims;
+          uint64_t poses;
           uint32_t numSegments;
           uint32_t pass;
           float treeWind;
@@ -10381,6 +10454,7 @@ VULKAN_APP_MAIN {
             .perFrame = ctx->gpuAddress(bufPerFrame),
             .segs = ctx->gpuAddress(bufTreeSegments),
             .anims = ctx->gpuAddress(bufSegmentAnims),
+            .poses = ctx->gpuAddress(bufSegmentPoses),
             .numSegments = totalSegments,
             .pass = pass,
             .treeWind = treeWind,
@@ -10393,7 +10467,7 @@ VULKAN_APP_MAIN {
         // (the previous frame's trees have read it)
         buffer.cmdDispatch({(count + 63) / 64, 1, 1},
                            {.sampledImages = {lvk::TextureHandle(windTexture)},
-                            .buffers = {lvk::BufferHandle(bufSegmentAnims)},
+                            .buffers = {lvk::BufferHandle(bufSegmentAnims), lvk::BufferHandle(bufSegmentPoses)},
                             .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer |
                                                 lvk::PipelineStageBits_Task | lvk::PipelineStageBits_Mesh});
       }
@@ -10718,7 +10792,7 @@ VULKAN_APP_MAIN {
       };
       std::vector<lvk::TextureHandle> shadowSampled(std::begin(terrainTextures), std::end(terrainTextures));
       shadowSampled.insert(shadowSampled.end(), impostorTextures.begin(), impostorTextures.end());
-      lvk::BufferHandle treeBuffers[] = {bufSegmentAnims, bufTreeInstances, bufTreeIndirect, bufImpostorBounds};
+      lvk::BufferHandle treeBuffers[] = {bufSegmentPoses, bufTreeInstances, bufTreeIndirect, bufImpostorBounds};
       buffer.cmdBeginRendering(
           lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
           shadowFramebuffer,
