@@ -5161,12 +5161,15 @@ layout (location=10) flat out vec3 v_Ground;  // under the tree: x = height of t
 %IMPOSTOR_FUNC%
 %CONSTS%
 
+layout(std430, buffer_reference) readonly buffer ImpostorBounds { vec4 bounds[]; };
+
 layout(push_constant) uniform constants {
   PerFrame perFrame;
   TreeInstances inst;
   ForestProtos protos;
   uint samp;
-  uint shadowPass; // the cards face the sun, orthographic
+  uint shadowPass;       // the cards face the sun, orthographic
+  ImpostorBounds bounds; // the covered part of every view of every prototype (see codeImpostorBoundsCompute)
 } pc;
 
 %LANDSCAPE_FUNC%
@@ -5184,9 +5187,6 @@ void main() {
   vec3 toViewer = pc.shadowPass != 0u ? instInverseRotate(inst, L) : normalize(eye);
   vec3 cr, cu;
   frameBasis(toViewer, cr, cu);
-  vec2 corner = vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1) * 2.0 - 1.0;
-  vec3 card = (cr * corner.x + cu * corner.y + toViewer) * R;
-  vec3 ray = pc.shadowPass != 0u ? -toViewer : normalize(card - eye);
 
   // the three views around the view direction, restricted to the upper hemisphere
   vec3 v = normalize(vec3(toViewer.x, max(toViewer.y, 0.0), toViewer.z) + vec3(0.0, 1e-4, 0.0));
@@ -5207,6 +5207,26 @@ void main() {
     frames[0] = frames[k];
     v_Weights = vec3(1.0, 0.0, 0.0);
   }
+  // the card: the sphere (in radii); the shadow maps: the part of it the covered texels of the view can be seen in, from
+  // the sun (their box across the sphere, along the view)
+  vec2 lo = vec2(-1.0), hi = vec2(1.0);
+  if (pc.shadowPass != 0u) {
+    uint frame = uint(frames[0].x) + uint(frames[0].y) * kImpostorFrames;
+    vec4 b = pc.bounds.bounds[instProto(inst) * kImpostorFrames * kImpostorFrames + frame];
+    vec3 d = hemiOctDecode(frames[0] / float(kImpostorFrames - 1u));
+    vec3 fr, fu;
+    frameBasis(d, fr, fu);
+    // the image plane of the view: x = 2u - 1 along fr, y = 1 - 2v along fu
+    vec3 mid = fr * (b.x + b.z - 1.0) + fu * (1.0 - b.y - b.w);
+    vec3 size = vec3(b.z - b.x, b.w - b.y, 1.0); // half of the box, in radii
+    vec2 extent = vec2(dot(abs(vec3(dot(fr, cr), dot(fu, cr), dot(d, cr))), size),
+                       dot(abs(vec3(dot(fr, cu), dot(fu, cu), dot(d, cu))), size));
+    lo = max(vec2(dot(mid, cr), dot(mid, cu)) - extent, -1.0);
+    hi = max(min(vec2(dot(mid, cr), dot(mid, cu)) + extent, 1.0), lo);
+  }
+  vec2 corner = mix(lo, hi, vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1));
+  vec3 card = (cr * corner.x + cu * corner.y + toViewer) * R;
+  vec3 ray = pc.shadowPass != 0u ? -toViewer : normalize(card - eye);
   vec2 uv[3];
   for (int k = 0; k != 3; k++) {
     vec3 d = hemiOctDecode(frames[k] / float(kImpostorFrames - 1u));
@@ -5363,6 +5383,49 @@ void main() {
   vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL - spread, L, V)) + sky) / PI + spec * specWeight * coherence;
   out_FragColor = vec4(outputRadiance(color, X + pc.perFrame.cameraPos.xyz), 1.0);
 #endif
+}
+)";
+
+// Impostor bounds: the texels of each baked view of a prototype with any coverage, one workgroup per view; the shadow
+// maps draw the cards only over them (see codeImpostorVS)
+const char* codeImpostorBoundsCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+%BINDLESS%
+%CONSTS%
+
+layout(std430, buffer_reference) writeonly buffer ImpostorBounds { vec4 bounds[]; };
+
+layout(push_constant) uniform constants {
+  ImpostorBounds bounds; // xy = the lowest uv, zw = the highest
+  uint tex;              // the atlas of the albedo and coverage
+  uint first;            // the bounds of its first view
+} pc;
+
+shared uvec4 sBounds[256];
+
+void main() {
+  uvec2 origin = gl_WorkGroupID.xy * kImpostorFrameRes;
+  uvec4 b = uvec4(kImpostorFrameRes, kImpostorFrameRes, 0u, 0u); // the texels [xy, zw)
+  for (uint y = gl_LocalInvocationID.y; y < kImpostorFrameRes; y += 16u)
+    for (uint x = gl_LocalInvocationID.x; x < kImpostorFrameRes; x += 16u)
+      if (texelFetch(kTextures2D[pc.tex], ivec2(origin + uvec2(x, y)), 0).a > 0.0)
+        b = uvec4(min(b.xy, uvec2(x, y)), max(b.zw, uvec2(x, y) + 1u));
+  uint i = gl_LocalInvocationIndex;
+  sBounds[i] = b;
+  barrier();
+  for (uint n = 128u; n != 0u; n >>= 1u) {
+    if (i < n)
+      sBounds[i] = uvec4(min(sBounds[i].xy, sBounds[i + n].xy), max(sBounds[i].zw, sBounds[i + n].zw));
+    barrier();
+  }
+  if (i == 0u) {
+    // a texel more on every side (the bilinear filter); nothing covered: a point in the middle
+    b = sBounds[0];
+    vec4 uv = vec4(vec2(b.xy) - 1.0, vec2(b.zw) + 1.0) / float(kImpostorFrameRes);
+    pc.bounds.bounds[pc.first + gl_WorkGroupID.x + gl_WorkGroupID.y * kImpostorFrames] =
+        b.x < b.z ? clamp(uv, 0.0, 1.0) : vec4(0.5);
+  }
 }
 )";
 
@@ -7652,6 +7715,7 @@ VULKAN_APP_MAIN {
       .resizable = true,
       .initialCameraPos = vec3(0.0f, 2.2f, 11.0f),
       .initialCameraTarget = vec3(0.0f, 2.0f, 0.0f),
+      .contextConfig = {.enableFragmentShadingRate = true}, // the impostors in the shadow map (see drawImpostors())
   };
   VULKAN_APP_DECLARE(app, cfg);
 
@@ -8299,6 +8363,10 @@ VULKAN_APP_MAIN {
       .debugName = "Texture: impostor bake depth (MSAA)",
   });
   lvk::Holder<lvk::BufferHandle> bufForestProtos = createDeviceBuffer(sizeof(forestProtos), forestProtos, "Buffer: forest prototypes");
+  // the covered part of every baked view (see codeImpostorBoundsCompute), until it is baked: all of it
+  const std::vector<vec4> impostorBounds(kNumForestProtos * kImpostorFrames * kImpostorFrames, vec4(0.0f, 0.0f, 1.0f, 1.0f));
+  lvk::Holder<lvk::BufferHandle> bufImpostorBounds =
+      createDeviceBuffer(impostorBounds.size() * sizeof(vec4), impostorBounds.data(), "Buffer: impostor bounds");
   lvk::Holder<lvk::SamplerHandle> impostorSampler = ctx->createSampler({
       .mipMap = lvk::SamplerMip_Linear,
       .wrapU = lvk::SamplerWrap_Clamp,
@@ -8789,6 +8857,7 @@ VULKAN_APP_MAIN {
   const ComputeProgram pipelineForest = createComputeProgram(codeForestCompute, "Pipeline: forest");
   const ComputeProgram pipelineForestIndirect = createComputeProgram(codeForestIndirectCompute, "Pipeline: forest indirect draws");
   const ComputeProgram pipelineHiZ = createComputeProgram(codeHiZCompute, "Pipeline: Hi-Z");
+  const ComputeProgram pipelineImpostorBounds = createComputeProgram(codeImpostorBoundsCompute, "Pipeline: impostor bounds");
   // occlusion culling of the forest against the previous frame's depth (the main pass, resolved to the farthest sample of
   // each pixel) as a pyramid of farthest depths; nothing to go by after a cut, a jump of the camera or a resize
   struct OcclusionParams {
@@ -9289,6 +9358,13 @@ VULKAN_APP_MAIN {
     }
   };
 
+  // the impostors in the near shadow map: its texels are several times finer than theirs, one fragment shades a block of
+  // them (if the device can)
+  const lvk::Dimensions impostorShadowRate = [ctx]() {
+    const ldr::Span<const lvk::Dimensions> rates = ctx->getSupportedFragmentShadingRates();
+    const lvk::Dimensions rate = {2u, 2u, 1};
+    return std::find(rates.begin(), rates.end(), rate) != rates.end() ? rate : lvk::Dimensions{};
+  }();
   auto drawImpostors =
       // list: 0 = the camera, 1 = the shadow map, 2 = the far shadow cascade
       [&](lvk::ICommandBuffer& buffer, lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, uint32_t list) {
@@ -9301,15 +9377,22 @@ VULKAN_APP_MAIN {
           uint64_t protos;
           uint32_t samp;
           uint32_t shadowPass;
+          uint64_t bounds;
         } pc = {
             .perFrame = ctx->gpuAddress(perFrameBuffer),
             .inst = ctx->gpuAddress(bufTreeInstances),
             .protos = ctx->gpuAddress(bufForestProtos),
             .samp = impostorSampler.index(),
             .shadowPass = list ? 1u : 0u,
+            .bounds = ctx->gpuAddress(bufImpostorBounds),
         };
         buffer.cmdPushConstants(pc);
+        const bool coarse = list == 1 && impostorShadowRate.width > 1;
+        if (coarse)
+          buffer.cmdSetFragmentShadingRate(impostorShadowRate);
         buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + list) * kIndirectStride, 1, kIndirectStride);
+        if (coarse)
+          buffer.cmdSetFragmentShadingRate({});
       };
 
   // Bakes the impostor of a prototype: kImpostorFrames^2 orthographic views of the upper hemisphere in the rest pose,
@@ -9382,6 +9465,21 @@ VULKAN_APP_MAIN {
     }
     for (uint32_t i = 0; i != 3; i++)
       buffer.cmdGenerateMipmap(impostorAtlas[p][i]);
+    // the covered part of each view (the shadow maps read it in their vertex shaders)
+    const struct {
+      uint64_t bounds;
+      uint32_t tex, first;
+    } boundsPC = {
+        .bounds = ctx->gpuAddress(bufImpostorBounds),
+        .tex = impostorAtlas[p][0].index(),
+        .first = p * kImpostorFrames * kImpostorFrames,
+    };
+    buffer.cmdBindComputePipeline(pipelineImpostorBounds);
+    buffer.cmdPushConstants(boundsPC);
+    buffer.cmdDispatch({kImpostorFrames, kImpostorFrames, 1},
+                       {.sampledImages = {lvk::TextureHandle(impostorAtlas[p][0])},
+                        .buffers = {lvk::BufferHandle(bufImpostorBounds)},
+                        .buffersSrcStages = lvk::PipelineStageBits_Vertex});
   };
   std::vector<lvk::TextureHandle> impostorTextures;
   for (uint32_t p = 0; p != kNumForestProtos; p++)
@@ -10397,7 +10495,7 @@ VULKAN_APP_MAIN {
       };
       std::vector<lvk::TextureHandle> shadowSampled(std::begin(terrainTextures), std::end(terrainTextures));
       shadowSampled.insert(shadowSampled.end(), impostorTextures.begin(), impostorTextures.end());
-      lvk::BufferHandle treeBuffers[] = {bufSegmentAnims, bufTreeInstances, bufTreeIndirect};
+      lvk::BufferHandle treeBuffers[] = {bufSegmentAnims, bufTreeInstances, bufTreeIndirect, bufImpostorBounds};
       buffer.cmdBeginRendering(
           lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
           shadowFramebuffer,
