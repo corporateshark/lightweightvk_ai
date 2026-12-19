@@ -3991,7 +3991,9 @@ void main() {
 // Tree animation compute shader (Kuth et al. 2025, Sec. 3.5): every segment rotates away from the wind with a chaotic
 // Perlin oscillation; the amplitude scales with the inverse radius and the frequency with the inverse square root of
 // the stem length. Pass 0 computes the bend of every segment, pass 1 accumulates the bends of all ancestors so that
-// children follow the animated transformation of their parents (an implicit skeleton with one bone per segment).
+// children follow the animated transformation of their parents (an implicit skeleton with one bone per segment). The
+// segments are sorted by level (a parent before its children): pass 1 is a dispatch per range of levels, each walking
+// up to the first ancestor of an earlier range and taking its transformation from there.
 const char* codeTreeAnimCompute = R"(
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -3999,6 +4001,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 %WIND_FUNC%
 %TREE_COMMON%
 %NOISE_FUNC%
+%CONSTS%
 
 layout(std430, buffer_reference) buffer SegmentAnimsRW { SegmentAnim anims[]; };
 
@@ -4009,7 +4012,8 @@ layout(push_constant) uniform constants {
   uint numSegments;
   uint pass;
   float treeWind;
-  uint numVariants;
+  uint first; // the range of segments of this dispatch (a thread per segment, all of its variants)
+  uint count;
 } pc;
 
 vec4 quatAxisAngle(vec3 axis, float angle) {
@@ -4045,34 +4049,50 @@ vec4 segmentBend(TreeSegment s, uint variant) {
 }
 
 void main() {
-  uint i = gl_GlobalInvocationID.x % pc.numSegments;
-  uint variant = gl_GlobalInvocationID.x / pc.numSegments;
-  if (variant >= pc.numVariants) return;
-  uint base = variant * pc.numSegments;
-
+  if (gl_GlobalInvocationID.x >= pc.count)
+    return;
+  uint i = pc.first + gl_GlobalInvocationID.x;
   TreeSegment s = pc.segs.segments[i];
 
   if (pc.pass == 0u) {
-    pc.anims.anims[base + i].bend = segmentBend(s, variant);
+    for (uint v = 0u; v != kAnimVariants; v++)
+      pc.anims.anims[v * pc.numSegments + i].bend = segmentBend(s, v);
     return;
   }
 
-  // walk up the hierarchy: M = R_root * ... * R_parent, where R_k rotates around the rest position of p0
-  vec4 q = vec4(0.0, 0.0, 0.0, 1.0);
-  vec3 t = vec3(0.0);
+  // walk up the hierarchy: M = R_root * ... * R_parent, where R_k rotates around the rest position of p0; all the
+  // variants at once (one walk over the segments)
+  vec4 q[kAnimVariants];
+  vec3 t[kAnimVariants];
+  for (uint v = 0u; v != kAnimVariants; v++) {
+    q[v] = vec4(0.0, 0.0, 0.0, 1.0);
+    t[v] = vec3(0.0);
+  }
   float attach = s.attachT;
   uint k = s.parent;
   for (int guard = 0; guard < 128 && k != 0xFFFFFFFFu; guard++) {
     TreeSegment ps = pc.segs.segments[k];
-    vec4 b = pc.anims.anims[base + k].bend;
-    vec4 r = quatAxisAngle(b.xyz, b.w * attach);
-    q = quatMul(r, q);
-    t = quatRotate(r, t - ps.p0) + ps.p0;
+    // of an earlier dispatch: its transformation holds all of its ancestors'
+    bool isDone = k < pc.first;
+    for (uint v = 0u; v != kAnimVariants; v++) {
+      SegmentAnim pa = pc.anims.anims[v * pc.numSegments + k];
+      vec4 r = quatAxisAngle(pa.bend.xyz, pa.bend.w * attach);
+      q[v] = quatMul(r, q[v]);
+      t[v] = quatRotate(r, t[v] - ps.p0) + ps.p0;
+      if (isDone) {
+        q[v] = quatMul(pa.rot, q[v]);
+        t[v] = quatRotate(pa.rot, t[v]) + pa.trans.xyz;
+      }
+    }
+    if (isDone)
+      break;
     attach = ps.attachT;
     k = ps.parent;
   }
-  pc.anims.anims[base + i].rot = q;
-  pc.anims.anims[base + i].trans = vec4(t, 0.0);
+  for (uint v = 0u; v != kAnimVariants; v++) {
+    pc.anims.anims[v * pc.numSegments + i].rot = q[v];
+    pc.anims.anims[v * pc.numSegments + i].trans = vec4(t[v], 0.0);
+  }
 }
 )";
 
@@ -4969,8 +4989,13 @@ void main() {
   float lobeScale;
   float sd = leafSD(sh, v_Local, q, lobeScale);
   float alpha = clamp(sd / px + 0.5, 0.0, 1.0);
-  float strand = strandSD(sh, q) * lobeScale;
   bool needles = sh.lobe.w > 0.5;
+#ifdef DEPTH_PREPASS
+  // the depth prepass: only the needles' opacity needs the strands
+  float strand = needles ? strandSD(sh, q) * lobeScale : 0.0;
+#else
+  float strand = strandSD(sh, q) * lobeScale;
+#endif
   if (needles) {
     // needles: opacity mapped from the strands, prefiltered to the average coverage once a pixel spans several needles
     float sharp = clamp(-strand / px + 0.5, 0.0, 1.0);
@@ -8389,6 +8414,7 @@ VULKAN_APP_MAIN {
         protoSegFirst[p][l] += levelOffset[l];
   }
   const uint32_t totalSegments = (uint32_t)treeSegments.size();
+  const uint32_t animLevelFirst[kMaxStemLevels] = {levelOffset[0], levelOffset[1], levelOffset[2], levelOffset[3]};
   const uint32_t totalLeaves = (uint32_t)treeLeaves.size();
   const std::vector<LeafShape> leafShapes = makeLeafShapes();
   // the leaves are drawn in clusters: the field trees' first, then each prototype's
@@ -10335,7 +10361,14 @@ VULKAN_APP_MAIN {
     }
     {
       buffer.cmdBindComputePipeline(pipelineTreeAnim);
-      for (uint32_t pass = 0; pass != 2; pass++) {
+      // pass 0 over all the segments; pass 1 over the levels 0-1, 2 and 3 in turn (see codeTreeAnimCompute)
+      const uint32_t ranges[][3] = {{0, 0, totalSegments},
+                                    {1, 0, animLevelFirst[2]},
+                                    {1, animLevelFirst[2], animLevelFirst[3]},
+                                    {1, animLevelFirst[3], totalSegments}};
+      for (const uint32_t* range : ranges) {
+        const uint32_t pass = range[0];
+        const uint32_t count = range[2] - range[1];
         const struct {
           uint64_t perFrame;
           uint64_t segs;
@@ -10343,7 +10376,7 @@ VULKAN_APP_MAIN {
           uint32_t numSegments;
           uint32_t pass;
           float treeWind;
-          uint32_t numVariants;
+          uint32_t first, count;
         } pc = {
             .perFrame = ctx->gpuAddress(bufPerFrame),
             .segs = ctx->gpuAddress(bufTreeSegments),
@@ -10351,11 +10384,14 @@ VULKAN_APP_MAIN {
             .numSegments = totalSegments,
             .pass = pass,
             .treeWind = treeWind,
-            .numVariants = kAnimVariants,
+            .first = range[1],
+            .count = count,
         };
+        if (count == 0)
+          continue;
         buffer.cmdPushConstants(pc);
         // (the previous frame's trees have read it)
-        buffer.cmdDispatch({(totalSegments * kAnimVariants + 63) / 64, 1, 1},
+        buffer.cmdDispatch({(count + 63) / 64, 1, 1},
                            {.sampledImages = {lvk::TextureHandle(windTexture)},
                             .buffers = {lvk::BufferHandle(bufSegmentAnims)},
                             .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer |
