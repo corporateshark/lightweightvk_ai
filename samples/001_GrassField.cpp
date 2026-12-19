@@ -587,8 +587,11 @@ struct TreeSegment {
   float attachT;              // where on the parent segment this one is attached [0..1]
   float stemRadius;           // base radius of the stem (bark cell size)
   float ao0, ao1;             // canopy occlusion at both ends
-  float seed, pad;
+  float seed;
+  float collar;               // where a branch leaves the bark of its parent (from its base), 0 for the other segments
 };
+
+const float kCollarSwell = 0.3; // how much thicker a branch is where it leaves its parent (its collar)
 
 // animated transform of a segment: parent chain (quaternion + translation) and its own bend (axis, angle) around p0
 struct SegmentAnim {
@@ -4138,7 +4141,7 @@ bool segmentVisible(uint instIndex, uint segIndex) {
   // trunk's lobes) and the sway (the bend turns the far end by up to its angle)
   float r = max(length(s.p0 - mid), max(length(s.p0 + s.t0 / 3.0 - mid), length(s.p1 - s.t1 / 3.0 - mid)));
   TreeInfo tree = pc.trees.trees[s.tree];
-  r += max(s.r0, s.r1) * (s.level < 0.5 ? 1.0 + abs(tree.params.w) : 1.0);
+  r += max(s.r0, s.r1) * (s.level < 0.5 ? 1.0 + abs(tree.params.w) : 1.0 + kCollarSwell);
   SegmentAnim a = pc.anims.anims[instVariant(inst) * pc.animStride + segIndex];
   r += abs(a.bend.w) * distance(s.p0, s.p1);
   vec3 center = instTransform(inst, animatePoint(a, s.p0, 0.5, mid)) - pc.perFrame.cameraPos.xyz;
@@ -4227,6 +4230,12 @@ void stemVertex(uint o, uint instIndex, uint segIndex, uint gridVertex) {
   uint side = gridVertex % (pc.sides + 1u);
   uint ring = gridVertex / (pc.sides + 1u);
   float u = float(ring) / float(pc.rings);
+  if (s.collar > 0.0 && pc.rings > 1u) {
+    // the first segment of a branch: its second ring where it leaves the bark of its parent, the others closer together
+    // after it (the collar)
+    float exit = s.collar / (s.arc1 - s.arc0);
+    u = ring == 0u ? 0.0 : exit + (1.0 - exit) * pow(float(ring - 1u) / float(pc.rings - 1u), 1.5);
+  }
   float theta = float(side) / float(pc.sides) * 6.2831853;
 
   // cubic Hermite spline between the two ring transforms
@@ -4241,6 +4250,10 @@ void stemVertex(uint o, uint instIndex, uint segIndex, uint gridVertex) {
   TreeInfo tree = pc.trees.trees[s.tree];
   float r = mix(s.r0, s.r1, u);
   float arc = mix(s.arc0, s.arc1, u);
+  // a branch collar (treegen): thicker where it leaves its parent, back to its own radius within a few of its radii
+  float collarX = max(arc - s.collar, 0.0) / (2.5 * s.stemRadius);
+  float swell = s.collar > 0.0 ? 1.0 + kCollarSwell * exp(-collarX * collarX) : 1.0;
+  r *= swell;
   if (s.level < 0.5) {
     // trunk lobes (Weber & Penn 1995), fading out with height
     float lobeFade = 1.0 - smoothstep(0.0, 0.3 * tree.extra.x, arc);
@@ -4259,7 +4272,7 @@ void stemVertex(uint o, uint instIndex, uint segIndex, uint gridVertex) {
     vec3 across = cross(Tw, normalize(pc.perFrame.lightDir.xyz));
     across = dot(across, across) > 1e-6 ? normalize(across) : instRotate(inst, animateVector(a, u, N));
     across *= side == 0u ? -1.0 : 1.0;
-    float rs = mix(s.r0, s.r1, u);
+    float rs = mix(s.r0, s.r1, u) * swell;
     if (s.level < 0.5) {
       // the trunk's lobes where the strip ends (the sway left out)
       vec3 ar = instInverseRotate(inst, across);
@@ -4369,6 +4382,19 @@ vec3 saturateD(vec3 x) {
 }
 
 // species: 0 = oak, 1 = maple, 2 = birch, 3 = spruce, 4 = apple
+// A healed socket of a lost branch (treegen) at t (in units of the socket's size): x = its sunken core, y = the wound
+// ring around it, z = the raised rim of the callus, w = its height (a shallow, healed core). A birch keeps a dark eye
+// that lies on its side
+vec4 barkSocket(vec2 t, float slant, float stretch, bool eye) {
+  t.x += slant * t.y;
+  float e = 0.94 * abs(t.x) + 1.24 * abs(t.y + 0.57 * t.x * t.x);
+  float d = 7.6 * (eye ? e : sqrt(1.44 * t.x * t.x + stretch * t.y * t.y));
+  float core = 1.0 - smoothstep(0.0, 1.0, (d - 0.27) * 2.6);
+  float wound = 1.0 - smoothstep(0.0, 1.0, abs(d - 0.53) * 6.0);
+  float rim = 1.0 - smoothstep(0.0, 1.0, abs(d - 0.86) * 2.75);
+  return vec4(core, wound, rim, 0.41 * rim - 0.22 * wound - 0.1 * core);
+}
+
 vec3 barkHeight(vec2 p, float period, uint species) {
   if (species == 2u) {
     // birch: smooth white papery bark with dark lenticels, horizontal dashes a few centimeters long, and black patches
@@ -4414,15 +4440,53 @@ void main() {
   float period = max(3.0, round(6.2831853 * v_StemRadius / cellSize));
   vec2 p = vec2(v_BarkUV.x * period, v_BarkUV.y / cellSize);
 
+  // the healed sockets of lost branches on a trunk or a limb: one in some of the cells of a grid on its surface (m),
+  // seamless around it, each within the middle of its cell; the grain bends around it
+  vec4 socket = vec4(0.0); // see barkSocket()
+  float healed = 0.0;      // inside the rim: the callus instead of the bark
+  if (v_StemRadius > 0.03) {
+    float around = 6.2831853 * v_StemRadius;
+    vec2 cell = vec2(around / max(1.0, round(around / 0.5)), 0.6);
+    vec2 m = vec2(v_BarkUV.x * around, v_BarkUV.y);
+    vec2 id = floor(m / cell);
+    vec2 key = vec2(mod(id.x, round(around / cell.x)), id.y) + fract(v_StemRadius * 731.3) * 97.0;
+    vec2 h1 = hash22(key);
+    vec2 h2 = hash22(key + 17.31);
+    vec2 h3 = hash22(key + 41.77);
+    float size = min(mix(0.025, 0.08, h2.x), min(0.17 * cell.x, 0.45 * v_StemRadius)) * 7.5; // the rim at 0.134 size
+    bool isSocket = h1.x < (species == 2u ? 0.5 : 0.35);
+    if (isSocket) {
+      vec2 c = (id + 0.35 + 0.3 * vec2(h1.y, h2.y)) * cell;
+      vec2 t = (m - c) / size;
+      float slant = (h3.x - 0.5) * 0.7;
+      float stretch = 0.81 + 0.34 * h3.y;
+      float tx = t.x + slant * t.y;
+      float d2 = 1.44 * tx * tx + stretch * t.y * t.y;
+      if (d2 < 0.105) {
+        float bend = 1.0 - smoothstep(0.0, 1.0, d2 / 0.105);
+        p -= vec2(0.75, -0.16) * (m - c) * bend * vec2(period / around, 1.0 / cellSize);
+        socket = barkSocket(t, slant, stretch, species == 2u);
+        // the bump of the callus: its height is 0.05 size (m), its gradient by differences (per m)
+        float fade = 1.0 - smoothstep(0.3, 1.0, fwidth(m.y) / (0.134 * size));
+        float eps = 0.004;
+        vec2 grad = vec2(barkSocket(t + vec2(eps, 0.0), slant, stretch, species == 2u).w - socket.w,
+                         barkSocket(t + vec2(0.0, eps), slant, stretch, species == 2u).w - socket.w) * (0.05 / eps);
+        N = normalize(N - fade * (grad.x * B + grad.y * T));
+        healed = 1.0 - smoothstep(0.75, 1.0, sqrt(d2) / 0.134);
+      }
+    }
+  }
+
   // fade out the bark detail once cells become smaller than a few pixels
   float detail = 1.0 - smoothstep(0.15, 0.6, fwidth(p.y));
   float h = 0.6;
   if (detail > 0.0) {
     vec3 bark = barkHeight(p, period, species);
     vec2 grad = bark.yz / cellSize;
-    N = normalize(N - detail * bumpDepth * (grad.x * B + grad.y * T));
+    N = normalize(N - detail * bumpDepth * (1.0 - 0.8 * healed) * (grad.x * B + grad.y * T));
     h = mix(0.6, bark.x, detail);
   }
+  h = clamp(mix(h, 0.55, 0.8 * healed) + 0.5 * socket.w, 0.0, 1.0);
 
   vec3 plate, crevice;
   if (species == 0u)      { plate = vec3(0.42, 0.36, 0.29); crevice = vec3(0.13, 0.10, 0.08); }
@@ -4431,6 +4495,10 @@ void main() {
   else if (species == 3u) { plate = vec3(0.38, 0.24, 0.16); crevice = vec3(0.14, 0.08, 0.06); }
   else                    { plate = vec3(0.40, 0.33, 0.27); crevice = vec3(0.17, 0.13, 0.10); }
   vec3 albedo = mix(crevice, plate, h);
+  if (species == 2u)
+    albedo = mix(albedo, vec3(0.07, 0.06, 0.06), 0.9 * max(max(socket.x, socket.y), 0.8 * socket.z));
+  else
+    albedo = mix(albedo, mix(crevice, plate, 0.55), 0.5 * socket.x) * (1.0 + 0.25 * socket.z - 0.12 * socket.y);
 
   if (species == 2u) {
     // birch: dark furrowed base, dark thin twigs
@@ -6484,7 +6552,8 @@ struct TreeSegment {
   float attachT;
   float stemRadius;
   float ao0, ao1;
-  float seed, pad;
+  float seed;
+  float collar;
 };
 static_assert(sizeof(TreeSegment) == 128);
 
@@ -7019,6 +7088,7 @@ class TreeBuilder {
     vec3 cloneTarget = vec3(0.0f);
     float cloneCorrection = 0.0f; // radians per sub-segment that bend a clone back
     bool dead = false; // a dead limb: no leaves
+    float collar = 0.0f; // see TreeSegment::collar
   };
 
   float rnd01() { return dist01_(rng_); }
@@ -7131,6 +7201,7 @@ class TreeBuilder {
           .ao0 = 1.0f,
           .ao1 = 1.0f,
           .seed = rnd01(),
+          .collar = k == 0 ? st.collar : 0.0f,
       });
       prev = segIds[k];
     }
@@ -7256,6 +7327,9 @@ class TreeBuilder {
             .lengthNorm = glm::clamp(childLength / maxLength, 0.0f, 1.2f),
             .density = broken ? 0.0f : (dead ? 0.35f : 1.0f),
             .dead = dead,
+            // out of the parent's bark, within its first segment
+            .collar = std::min(rHere / std::max(glm::length(glm::cross(childDir, pd)), 0.3f),
+                               0.6f * childLength / float(C.curveRes)),
         });
       }
     }
@@ -7314,6 +7388,7 @@ class TreeBuilder {
       clone.pos = endPos + away * (rEnd - rClone) - endDir * (0.6f * rEnd);
       clone.parent = path.segIds.back();
       clone.attachT = 1.0f;
+      clone.collar = 0.0f;
       clone.firstSub = nextSub;
       clone.arc = st.arc + float(path.numSubs()) * segLen;
       clone.density = std::min(1.0f, st.density * 1.5f / float(numStems));
