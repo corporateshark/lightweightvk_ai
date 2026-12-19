@@ -175,6 +175,9 @@ constexpr uint32_t kForestDraws = kNearSlots * kTreeDrawLevels;
 constexpr uint32_t kFieldDraws = kForestDraws; // tree draw ranges: forest, field trees, impostor bakes
 constexpr uint32_t kBakeDraws = kFieldDraws + kTreeDrawLevels;
 constexpr float kForestCell = 6.0f; // one candidate tree per cell
+constexpr uint32_t kForestBlock = 16; // cells per side of a block: a workgroup of the forest scattering (its local size)
+constexpr uint32_t kForestBoundsLevel = 2; // the terrain quadtree level of the blocks' height ranges (128 m nodes)
+constexpr float kMaxTreeScale = 2.0f; // no tree is scaled more (see codeForestCompute)
 constexpr uint32_t kImpostorFrames = 12; // kImpostorFrames x kImpostorFrames views of the upper hemisphere
 constexpr uint32_t kImpostorFrameRes = 128;
 constexpr uint32_t kImpostorAtlasSize = kImpostorFrames * kImpostorFrameRes;
@@ -5589,6 +5592,21 @@ bool sphereVisible(mat4 m, vec3 c, float r) {
   return sweptSphereVisible(m, c, r, vec3(0.0));
 }
 
+// a camera-relative box swept along dir, as sweptSphereVisible(): it is visible if anything inside it is
+bool sweptBoxVisible(mat4 m, vec3 bmin, vec3 bmax, vec3 dir) {
+  vec4 r0 = vec4(m[0][0], m[1][0], m[2][0], m[3][0]);
+  vec4 r1 = vec4(m[0][1], m[1][1], m[2][1], m[3][1]);
+  vec4 r2 = vec4(m[0][2], m[1][2], m[2][2], m[3][2]);
+  vec4 r3 = vec4(m[0][3], m[1][3], m[2][3], m[3][3]);
+  vec4 planes[5] = vec4[5](r3 + r0, r3 - r0, r3 + r1, r3 - r1, r3 - r2);
+  for (int i = 0; i != 5; i++) {
+    float d = dot(planes[i].xyz, mix(bmin, bmax, step(0.0, planes[i].xyz))) + planes[i].w;
+    if (max(d, d + dot(planes[i].xyz, dir)) < 0.0)
+      return false;
+  }
+  return true;
+}
+
 // a shadow caster whose shadow can fall into the view of m: the sphere swept away from the sun down to the shadow floor
 bool shadowVisible(PerFrame pf, mat4 m, vec3 c, float r) {
   vec3 L = normalize(pf.lightDir.xyz);
@@ -5610,6 +5628,7 @@ layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 layout(std430, buffer_reference) writeonly buffer TreeInstancesRW { TreeInstance instances[]; };
 layout(std430, buffer_reference) buffer ForestCounters { uint count[]; };
+layout(std430, buffer_reference) readonly buffer HeightBounds { vec2 minMax[]; };
 %OCCLUSION_FUNC%
 
 layout(push_constant) uniform constants {
@@ -5618,6 +5637,7 @@ layout(push_constant) uniform constants {
   ForestCounters counters;
   ForestProtos protos;
   Occlusion occlusion;
+  HeightBounds heights; // the terrain's (min, max) height of every node of a level of its quadtree (kForestBoundsNode)
   ivec2 cellOrigin;
   uint gridSize;
   float density;
@@ -5626,7 +5646,11 @@ layout(push_constant) uniform constants {
   float fadeBand;     // cross-fade between the geometry and the impostors before nearRange
   float farRange;     // the impostors end here, fading out over the last quarter
   float shadowSwitch; // shadow casters: geometry closer than this, impostors further away
+  float blockPad;     // how far a tree reaches from its cell and from the ground: the largest one
+  uint farCasters;    // the far cascade's cache is redrawn: its casters are wanted
 } pc;
+
+shared bool sBlockVisible;
 
 %CONSTS%
 %HASH_FUNC%
@@ -5640,6 +5664,52 @@ vec3 shadowFarCoords(vec3 s) {
   return s * pc.perFrame.shadowFarScale.xyz + pc.perFrame.shadowFarOffset.xyz;
 }
 
+// Whether any tree of the block of cells from cell0 can be kept (see main()): the box around them all (the terrain's
+// height range under it) in the view, or casting a shadow into it from the near shadow box, or in the far cascade. As the
+// tests of the trees, but of the box: it holds their bounding spheres. (Most of the blocks out of the view are in the far
+// cascade: they are scattered only when its cache is redrawn)
+bool blockVisible(ivec2 cell0) {
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  vec2 lo = vec2(cell0) * kForestCell;
+  vec2 hi = vec2(cell0 + int(kForestBlock)) * kForestCell;
+  if (distance(clamp(cam.xz, lo, hi), cam.xz) > pc.farRange)
+    return false;
+  lo -= pc.blockPad;
+  hi += pc.blockPad;
+  ivec2 n0 = clamp(ivec2(floor((lo + kFarHalf) / kForestBoundsNode)), ivec2(0), ivec2(kForestBoundsDim - 1u));
+  ivec2 n1 = clamp(ivec2(floor((hi + kFarHalf) / kForestBoundsNode)), ivec2(0), ivec2(kForestBoundsDim - 1u));
+  vec2 range = vec2(1e30, -1e30);
+  for (int y = n0.y; y <= n1.y; y++)
+    for (int x = n0.x; x <= n1.x; x++) {
+      vec2 mm = pc.heights.minMax[uint(y) * kForestBoundsDim + uint(x)];
+      range = vec2(min(range.x, mm.x), max(range.y, mm.y));
+    }
+  vec3 bmin = vec3(lo.x, range.x - pc.blockPad, lo.y) - cam;
+  vec3 bmax = vec3(hi.x, range.y + pc.blockPad, hi.y) - cam;
+  mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
+  if (sweptBoxVisible(viewProj, bmin, bmax, vec3(0.0)))
+    return true;
+  // the shadow maps are orthographic: the box's corners bound it in both
+  vec2 sMin = vec2(1e30), sMax = vec2(-1e30), fMin = vec2(1e30), fMax = vec2(-1e30);
+  for (int i = 0; i != 8; i++) {
+    vec3 c = vec3((i & 1) != 0 ? bmax.x : bmin.x, (i & 2) != 0 ? bmax.y : bmin.y, (i & 4) != 0 ? bmax.z : bmin.z);
+    vec4 sh = pc.perFrame.light * vec4(c, 1.0);
+    vec3 shf = shadowFarCoords(sh.xyz / sh.w);
+    sMin = min(sMin, sh.xy);
+    sMax = max(sMax, sh.xy);
+    fMin = min(fMin, shf.xy);
+    fMax = max(fMax, shf.xy);
+  }
+  bool isInFar = all(lessThan(fMin, vec2(1.0))) && all(greaterThan(fMax, vec2(0.0)));
+  if (isInFar && pc.farCasters != 0u)
+    return true;
+  bool isInNear = all(lessThan(sMin, vec2(1.0))) && all(greaterThan(sMax, vec2(0.0)));
+  // as shadowVisible(), swept as far as its highest point is swept
+  vec3 L = normalize(pc.perFrame.lightDir.xyz);
+  vec3 sweep = -L * min(max(bmax.y - pc.perFrame.shadowFloor, 0.0) / max(L.y, 0.02), 2000.0);
+  return isInNear && sweptBoxVisible(viewProj, bmin, bmax, sweep);
+}
+
 // d: distance to the nearest point of the bounding sphere, where the leaf LOD keeps the most leaves
 void pushGeometry(uint list, uint proto, float d, TreeInstance inst) {
   // the leaf LOD keeps (leafLodDist / d)^kLeafLodPower: bucket b where it keeps 2^-b .. 2^-(b+1)
@@ -5651,8 +5721,12 @@ void pushGeometry(uint list, uint proto, float d, TreeInstance inst) {
 }
 
 void main() {
+  // most of the blocks are behind the camera and out of the shadow maps: their trees are not scattered at all
+  if (gl_LocalInvocationIndex == 0u)
+    sBlockVisible = blockVisible(pc.cellOrigin + ivec2(gl_WorkGroupID.xy * kForestBlock));
+  barrier();
   ivec2 id = ivec2(gl_GlobalInvocationID.xy);
-  if (id.x >= int(pc.gridSize) || id.y >= int(pc.gridSize))
+  if (!sBlockVisible || id.x >= int(pc.gridSize) || id.y >= int(pc.gridSize))
     return;
   ivec2 cell = pc.cellOrigin + id;
   uvec2 h0 = pcg2d(uvec2(cell) * uvec2(1597334677u, 3812015801u) + uvec2(0x9e3779b9u, 0x7f4a7c15u));
@@ -5773,10 +5847,10 @@ void main() {
     }
   }
 
-  // the far cascade: every tree in it as an impostor
+  // the far cascade: every tree in it as an impostor (when its cache is redrawn)
   vec3 shf = shadowFarCoords(sh.xyz / sh.w);
   float rsf = rs * pc.perFrame.shadowFarScale.x;
-  if (shf.x > -rsf && shf.x < 1.0 + rsf && shf.y > -rsf && shf.y < 1.0 + rsf) {
+  if (pc.farCasters != 0u && shf.x > -rsf && shf.x < 1.0 + rsf && shf.y > -rsf && shf.y < 1.0 + rsf) {
     inst.fade = 0.0;
     uint i = atomicAdd(pc.counters.count[kNearSlots + 2u], 1u);
     if (i < kMaxFarShadowImpostors)
@@ -6012,6 +6086,9 @@ static std::string makeShaderConstants() {
   addUint("kForestDraws", kForestDraws);
   addUint("kTreeTaskSize", kTreeTaskSize);
   addFloat("kForestCell", kForestCell);
+  addUint("kForestBlock", kForestBlock);
+  addFloat("kForestBoundsNode", kLeafNodeSize * float(1u << kForestBoundsLevel));
+  addUint("kForestBoundsDim", (1u << (kTerrainLevels - 1)) >> kForestBoundsLevel);
   addUint("kImpostorFrames", kImpostorFrames);
   addUint("kImpostorFrameRes", kImpostorFrameRes);
   return s + "#endif\n";
@@ -8458,6 +8535,13 @@ VULKAN_APP_MAIN {
       .debugName = "Texture: impostor bake depth (MSAA)",
   });
   lvk::Holder<lvk::BufferHandle> bufForestProtos = createDeviceBuffer(sizeof(forestProtos), forestProtos, "Buffer: forest prototypes");
+  // the culling of the forest's blocks (see blockVisible()): the terrain's height ranges, and how far a tree reaches
+  const std::vector<vec2>& heightBounds = quadtree.minMax[kForestBoundsLevel];
+  lvk::Holder<lvk::BufferHandle> bufHeightBounds =
+      createDeviceBuffer(heightBounds.size() * sizeof(vec2), heightBounds.data(), "Buffer: terrain height bounds");
+  float forestBlockPad = 0.0f;
+  for (const vec4& s : protoSphere)
+    forestBlockPad = std::max(forestBlockPad, kMaxTreeScale * (glm::length(vec3(s)) + s.w) + 1.0f);
   // the covered part of every baked view (see codeImpostorBoundsCompute), until it is baked: all of it
   const std::vector<vec4> impostorBounds(kNumForestProtos * kImpostorFrames * kImpostorFrames, vec4(0.0f, 0.0f, 1.0f, 1.0f));
   lvk::Holder<lvk::BufferHandle> bufImpostorBounds =
@@ -10294,6 +10378,10 @@ VULKAN_APP_MAIN {
       buffer.cmdUpdateBuffer(bufOcclusion, occlusionParams);
     }
 
+    // the far cascade's cache: redrawn when its box moved or what its trees look like changed (see "the far cascade" below)
+    const std::array<float, 7> farShadowSettings = {forestEnabled ? 1.0f : 0.0f, forestDensity, forestNearRange,
+                                                    forestFadeBand, forestFarRange, season, snow};
+
     // 2c. Forest: the impostors follow the seasons (all prototypes at start-up, then the most outdated one per frame);
     // the trees are scattered over the canopy cover and sorted into geometry trees, impostors and shadow casters
     if (forestEnabled) {
@@ -10341,18 +10429,20 @@ VULKAN_APP_MAIN {
       const uint32_t gridSize = 2 * uint32_t(ceilf(forestFarRange / kForestCell)) + 1;
       const float L = leafLodDist;
       const struct {
-        uint64_t perFrame, inst, counters, protos, occlusion;
+        uint64_t perFrame, inst, counters, protos, occlusion, heights;
         glm::ivec2 cellOrigin;
         uint32_t gridSize;
         float density;
         float leafLodDist;
-        float nearRange, fadeBand, farRange, shadowSwitch;
+        float nearRange, fadeBand, farRange, shadowSwitch, blockPad;
+        uint32_t farCasters;
       } forestPC = {
           .perFrame = ctx->gpuAddress(bufPerFrame),
           .inst = ctx->gpuAddress(bufTreeInstances),
           .counters = ctx->gpuAddress(bufForestCounters),
           .protos = ctx->gpuAddress(bufForestProtos),
           .occlusion = ctx->gpuAddress(bufOcclusion),
+          .heights = ctx->gpuAddress(bufHeightBounds),
           .cellOrigin = glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kForestCell)) - glm::ivec2(gridSize / 2),
           .gridSize = gridSize,
           .density = forestDensity,
@@ -10361,12 +10451,14 @@ VULKAN_APP_MAIN {
           .fadeBand = forestFadeBand,
           .farRange = forestFarRange,
           .shadowSwitch = std::min(forestNearRange, shadowDistance) - 0.5f * forestFadeBand,
+          .blockPad = forestBlockPad,
+          .farCasters = farShadowMoved || farShadowCache.dirty || farShadowSettings != farShadowCache.settings ? 1u : 0u,
       };
       buffer.cmdBindComputePipeline(pipelineForest);
       buffer.cmdPushConstants(forestPC);
       // the instances and draws of the previous frame may still be read by its draws
       lvk::BufferHandle forestBuffers[] = {bufForestCounters, bufTreeInstances, bufPerFrame, bufOcclusion, bufHiZ};
-      buffer.cmdDispatch(numGroups(gridSize, gridSize, 16),
+      buffer.cmdDispatch(numGroups(gridSize, gridSize, kForestBlock),
                          {.sampledImages = terrainTextures,
                           .buffers = forestBuffers,
                           .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer |
@@ -10611,8 +10703,6 @@ VULKAN_APP_MAIN {
       // atlases), the field trees as geometry; and the airplane. The impostors stand still: they are drawn into the cache
       // only when its box moved or what they look like changed; every frame copies them, then draws what moves (the field
       // trees sway in the wind)
-      const std::array<float, 7> farShadowSettings = {forestEnabled ? 1.0f : 0.0f, forestDensity, forestNearRange,
-                                                      forestFadeBand, forestFarRange, season, snow};
       if (farShadowMoved || farShadowCache.dirty || farShadowSettings != farShadowCache.settings) {
         lvk::Framebuffer cacheFramebuffer = {
             .depthStencil = {shadowMapFarCache},
