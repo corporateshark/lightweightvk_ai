@@ -5207,22 +5207,42 @@ void main() {
     frames[0] = frames[k];
     v_Weights = vec3(1.0, 0.0, 0.0);
   }
-  // the card: the sphere (in radii); the shadow maps: the part of it the covered texels of the view can be seen in, from
-  // the sun (their box across the sphere, along the view)
+  // the card: the sphere (in radii), cut down to where the covered texels of the views can be seen (see the bounds below)
   vec2 lo = vec2(-1.0), hi = vec2(1.0);
-  if (pc.shadowPass != 0u) {
-    uint frame = uint(frames[0].x) + uint(frames[0].y) * kImpostorFrames;
-    vec4 b = pc.bounds.bounds[instProto(inst) * kImpostorFrames * kImpostorFrames + frame];
-    vec3 d = hemiOctDecode(frames[0] / float(kImpostorFrames - 1u));
-    vec3 fr, fu;
-    frameBasis(d, fr, fu);
-    // the image plane of the view: x = 2u - 1 along fr, y = 1 - 2v along fu
-    vec3 mid = fr * (b.x + b.z - 1.0) + fu * (1.0 - b.y - b.w);
-    vec3 size = vec3(b.z - b.x, b.w - b.y, 1.0); // half of the box, in radii
-    vec2 extent = vec2(dot(abs(vec3(dot(fr, cr), dot(fu, cr), dot(d, cr))), size),
-                       dot(abs(vec3(dot(fr, cu), dot(fu, cu), dot(d, cu))), size));
-    lo = max(vec2(dot(mid, cr), dot(mid, cu)) - extent, -1.0);
-    hi = max(min(vec2(dot(mid, cr), dot(mid, cu)) + extent, 1.0), lo);
+  float e = length(eye) / R; // the distance of the camera, in radii
+  if (pc.shadowPass != 0u || e > 2.0) {
+    lo = vec2(1.0);
+    hi = vec2(-1.0);
+    for (int k = 0; k != 3; k++) {
+      if (v_Weights[k] == 0.0)
+        continue;
+      uint frame = uint(frames[k].x) + uint(frames[k].y) * kImpostorFrames;
+      vec4 b = pc.bounds.bounds[instProto(inst) * kImpostorFrames * kImpostorFrames + frame];
+      vec3 d = hemiOctDecode(frames[k] / float(kImpostorFrames - 1u));
+      vec3 fr, fu;
+      frameBasis(d, fr, fu);
+      if (pc.shadowPass != 0u) {
+        // the sun: the box of the covered texels across the sphere (along the view), seen along the light
+        vec3 mid = fr * (b.x + b.z - 1.0) + fu * (1.0 - b.y - b.w); // the image plane: x = 2u - 1 along fr, y = 1 - 2v along fu
+        vec3 size = vec3(b.z - b.x, b.w - b.y, 1.0);                // half of the box, in radii
+        vec2 extent = vec2(dot(abs(vec3(dot(fr, cr), dot(fu, cr), dot(d, cr))), size),
+                           dot(abs(vec3(dot(fr, cu), dot(fu, cu), dot(d, cu))), size));
+        lo = vec2(dot(mid, cr), dot(mid, cu)) - extent;
+        hi = vec2(dot(mid, cr), dot(mid, cu)) + extent;
+      } else {
+        // the camera: the rays through the covered texels on the image plane of the view (the fragment shader looks every
+        // view up there), where they cross the card; a few texels more for the coverage the mips spread out
+        b = clamp(b + vec4(-4.0, -4.0, 4.0, 4.0) / float(kImpostorFrameRes), 0.0, 1.0);
+        for (int j = 0; j != 4; j++) {
+          vec3 q = fr * (2.0 * ((j & 1) != 0 ? b.z : b.x) - 1.0) + fu * (1.0 - 2.0 * ((j & 2) != 0 ? b.w : b.y));
+          vec2 x = vec2(dot(q, cr), dot(q, cu)) * ((e - 1.0) / (e - dot(q, toViewer)));
+          lo = min(lo, x);
+          hi = max(hi, x);
+        }
+      }
+    }
+    lo = max(lo, -1.0);
+    hi = max(min(hi, 1.0), lo);
   }
   vec2 corner = mix(lo, hi, vec2(gl_VertexIndex & 1, gl_VertexIndex >> 1));
   vec3 card = (cr * corner.x + cu * corner.y + toViewer) * R;
@@ -5386,8 +5406,8 @@ void main() {
 }
 )";
 
-// Impostor bounds: the texels of each baked view of a prototype with any coverage, one workgroup per view; the shadow
-// maps draw the cards only over them (see codeImpostorVS)
+// Impostor bounds: the texels of each baked view of a prototype with any coverage, one workgroup per view; the cards
+// are drawn only over them (see codeImpostorVS)
 const char* codeImpostorBoundsCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -9465,7 +9485,7 @@ VULKAN_APP_MAIN {
     }
     for (uint32_t i = 0; i != 3; i++)
       buffer.cmdGenerateMipmap(impostorAtlas[p][i]);
-    // the covered part of each view (the shadow maps read it in their vertex shaders)
+    // the covered part of each view (the impostor vertex shaders read it)
     const struct {
       uint64_t bounds;
       uint32_t tex, first;
@@ -10724,7 +10744,7 @@ VULKAN_APP_MAIN {
           cloudHistoryDepth[cloudCur],
       };
       std::vector<lvk::TextureHandle> mainSampled(std::begin(sampled), std::end(sampled));
-      lvk::BufferHandle mainBuffers[] = {bufSkyLight};
+      lvk::BufferHandle mainBuffers[] = {bufSkyLight, bufImpostorBounds};
       mainSampled.insert(mainSampled.end(), impostorTextures.begin(), impostorTextures.end());
       buffer.cmdBeginRendering(
           lvk::RenderPass{
