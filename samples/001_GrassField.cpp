@@ -3886,7 +3886,8 @@ const char* codeDepthOnlyFS = R"(
 void main() {}
 )";
 
-// SSAO compute shader: hemisphere sampling from depth buffer
+// SSAO compute shader: hemisphere sampling from depth buffer, at half resolution (see codeSSAOBlurCompute): a texel per
+// 2x2 pixels, at its first pixel; x = the ambient occlusion, y = the distance along the view axis
 const char* codeSSAOCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -3945,15 +3946,15 @@ const vec3 kernel[KERNEL_SIZE] = vec3[](
 
 void main() {
   ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
-  if (pos.x >= int(pc.width) || pos.y >= int(pc.height)) return;
+  if (2 * pos.x >= int(pc.width) || 2 * pos.y >= int(pc.height)) return;
 
   vec2 texelSize = 1.0 / vec2(pc.width, pc.height);
-  vec2 uv = (vec2(pos) + 0.5) * texelSize;
+  vec2 uv = (vec2(2 * pos) + 0.5) * texelSize;
 
   float depth = texture(
     nonuniformEXT(sampler2D(kTextures2D[pc.texDepth], kSamplers[pc.sampDepth])), uv).r;
   if (depth <= 0.0) {
-    imageStore(kTextures2DInOut[pc.texOut], pos, vec4(1.0));
+    imageStore(kTextures2DInOut[pc.texOut], pos, vec4(1.0, 6e4, 0.0, 1.0)); // the sky: far beyond everything
     return;
   }
 
@@ -4008,11 +4009,12 @@ void main() {
 
   float ao = 1.0 - (occlusion / float(KERNEL_SIZE)) * pc.intensity;
   ao = clamp(ao, 0.0, 1.0);
-  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(ao, ao, ao, 1.0));
+  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(ao, -P.z, 0.0, 1.0));
 }
 )";
 
-// SSAO blur compute shader: 5x5 box blur
+// SSAO blur compute shader: the half-resolution SSAO blurred up to the full resolution, 3x3 texels (6x6 pixels) weighted by
+// how close their depths are to the pixel's: the occlusion does not bleed across silhouettes
 const char* codeSSAOBlurCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -4025,23 +4027,36 @@ layout(push_constant) uniform constants {
   uint texOut;
   uint width;
   uint height;
+  uint texDepth;
+  float zNear;
 } pc;
 
 void main() {
   ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
   if (pos.x >= int(pc.width) || pos.y >= int(pc.height)) return;
 
-  vec2 texelSize = 1.0 / vec2(pc.width, pc.height);
-  float sum = 0.0;
-  for (int y = -2; y <= 2; y++) {
-    for (int x = -2; x <= 2; x++) {
-      vec2 uv = (vec2(pos) + vec2(x, y) + 0.5) * texelSize;
-      uv = clamp(uv, vec2(0.0), vec2(1.0));
-      sum += texture(
-        nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.sampIn])), uv).r;
+  float depth = texture(nonuniformEXT(sampler2D(kTextures2D[pc.texDepth], kSamplers[pc.sampIn])),
+                        (vec2(pos) + 0.5) / vec2(pc.width, pc.height)).r;
+  if (depth <= 0.0) {
+    imageStore(kTextures2DInOut[pc.texOut], pos, vec4(1.0));
+    return;
+  }
+  float z = pc.zNear / depth; // reversed-Z: the distance along the view axis
+  vec2 halfSize = vec2((pc.width + 1u) / 2u, (pc.height + 1u) / 2u);
+  // the texel holding this pixel and its neighbors; the depths within 5% count fully, past 20% not at all
+  vec2 base = floor(vec2(pos) / 2.0) + 0.5;
+  float sum = 0.0, weights = 0.0, plain = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      vec2 uv = clamp((base + vec2(x, y)) / halfSize, vec2(0.0), vec2(1.0));
+      vec2 s = texture(nonuniformEXT(sampler2D(kTextures2D[pc.texIn], kSamplers[pc.sampIn])), uv).rg;
+      float w = 1.0 - smoothstep(0.05, 0.2, abs(s.y - z) / z);
+      sum += s.x * w;
+      weights += w;
+      plain += s.x;
     }
   }
-  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(sum / 25.0, 0, 0, 1));
+  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(weights > 1e-3 ? sum / weights : plain / 9.0, 0, 0, 1));
 }
 )";
 
@@ -10205,7 +10220,7 @@ VULKAN_APP_MAIN {
           .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
           .debugName = "Texture: SSAO depth prepass",
       });
-      ssaoRaw = createStorageTexture({width, height}, lvk::Format_RGBA_F16, "Texture: SSAO raw");
+      ssaoRaw = createStorageTexture({(width + 1) / 2, (height + 1) / 2}, lvk::Format_RGBA_F16, "Texture: SSAO raw");
       ssaoBlurred = createStorageTexture({width, height}, lvk::Format_RGBA_F16, "Texture: SSAO blurred");
     }
 
@@ -11160,7 +11175,8 @@ VULKAN_APP_MAIN {
         };
         buffer.cmdBindComputePipeline(pipelineSSAO);
         buffer.cmdPushConstants(ssaoPC);
-        buffer.cmdDispatch(numGroups(width, height, 16), {.sampledImages = {ssaoDepthPrepass}, .storageImages = {ssaoRaw}});
+        buffer.cmdDispatch(numGroups((width + 1) / 2, (height + 1) / 2, 16),
+                           {.sampledImages = {ssaoDepthPrepass}, .storageImages = {ssaoRaw}});
       }
 
       // 7. SSAO blur (reads ssaoRaw as sampled texture, writes ssaoBlurred as storage)
@@ -11171,16 +11187,21 @@ VULKAN_APP_MAIN {
           uint32_t texOut;
           uint32_t width;
           uint32_t height;
+          uint32_t texDepth;
+          float zNear;
         } blurPC = {
             .texIn = ssaoRaw.index(),
             .sampIn = ssaoSampler.index(),
             .texOut = ssaoBlurred.index(),
             .width = width,
             .height = height,
+            .texDepth = ssaoDepthPrepass.index(),
+            .zNear = kNearPlane,
         };
         buffer.cmdBindComputePipeline(pipelineSSAOBlur);
         buffer.cmdPushConstants(blurPC);
-        buffer.cmdDispatch(numGroups(width, height, 16), {.sampledImages = {ssaoRaw}, .storageImages = {ssaoBlurred}});
+        lvk::TextureHandle blurSampled[] = {ssaoRaw, ssaoDepthPrepass};
+        buffer.cmdDispatch(numGroups(width, height, 16), {.sampledImages = blurSampled, .storageImages = {ssaoBlurred}});
       }
       markPass("SSAO");
     }
