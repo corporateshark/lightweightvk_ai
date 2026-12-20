@@ -155,6 +155,12 @@ constexpr uint32_t kLodBuckets = 6;
 constexpr uint32_t kFarBucket = 3;
 constexpr float kLeafKeepMin = 0.03f; // the leaf LOD keeps at least this much (scaled up): the last bucket (1/32)
 constexpr float kLeafLodPower = 2.0f; // the leaf LOD keeps (leafLodDist / distance)^kLeafLodPower
+// the leaf outlines (see codeLeafAtlasCompute): a tile per leaf shape (the fruits are discs), its bounding box inside a
+// border of kLeafAtlasPad texels: the mip levels do not blend the tiles
+constexpr uint32_t kLeafAtlasTile = 256;
+constexpr uint32_t kLeafAtlasPad = 8;
+constexpr uint32_t kLeafAtlasMips = 5; // down to a 16x16 tile (a border of 1 texel)
+constexpr uint32_t kLeafAtlasShapes = 6;
 constexpr uint32_t kTreeLists = 2; // geometry trees seen by the camera, geometry trees casting shadows
 constexpr uint32_t kTreeDrawLevels = kMaxStemLevels + 1; // stem levels + leaves
 constexpr uint32_t kMaxNearTrees = 4096; // per list, prototype and bucket (a 400 m shadow box needs ~1300)
@@ -306,6 +312,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint sampImpostor;
   uint texShadowFar;        // the far shadow cascade: the trees only (the terrain shadows itself through texTerrainShadow)
   float shadowFloor;        // the lowest ground around the near shadow box (camera-relative): the shadows end there
+  uint texLeafAtlas;        // the leaf outlines (see codeLeafAtlasCompute)
 };
 )";
 
@@ -4970,6 +4977,38 @@ void main() {
 }
 )";
 
+// Compute shader: the leaf atlas, a tile per leaf shape: the coverage of each texel by the outline (4x4 samples). The depth
+// prepass reads it instead of evaluating the outline (see leafSD()) for every layer of leaves
+const char* codeLeafAtlasCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+layout (set = 0, binding = 2, r16f) uniform image2D kTextures2DInOut[];
+
+%CONSTS%
+%LEAF_SHAPE%
+
+layout(push_constant) uniform constants {
+  LeafShapes shapes;
+  uint texOut;
+} pc;
+
+void main() {
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+  uint shape = uint(pos.x) / kLeafAtlasTile;
+  if (shape >= kLeafAtlasShapes || pos.y >= int(kLeafAtlasTile))
+    return;
+  LeafShape sh = pc.shapes.shapes[shape];
+  vec2 texel = (sh.bbox.zw - sh.bbox.xy) / float(kLeafAtlasTile - 2u * kLeafAtlasPad);
+  vec2 corner = sh.bbox.xy + (vec2(pos.x - int(shape * kLeafAtlasTile), pos.y) - float(kLeafAtlasPad)) * texel;
+  vec2 q;
+  float lobeScale;
+  float covered = 0.0;
+  for (int j = 0; j != 4; j++)
+    for (int i = 0; i != 4; i++)
+      covered += leafSD(sh, corner + (vec2(i, j) + 0.5) * 0.25 * texel, q, lobeScale) > 0.0 ? 1.0 : 0.0;
+  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(covered / 16.0));
+}
+)";
+
 // Leaf fragment shader: per-pixel Bezier leaf outline, strands, cellular detail and two-sided foliage lighting
 const char* codeLeafFS = R"(
 #extension GL_EXT_mesh_shader : require
@@ -4998,6 +5037,7 @@ layout (location=2) out vec4 out_Depth;  // x = depth in the view, y = transluce
 
 %PER_FRAME%
 %LEAF_SHAPE%
+%CONSTS%
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
@@ -5058,15 +5098,24 @@ void main() {
   }
 
   LeafShape sh = pc.shapes.shapes[v_Shape];
+  bool needles = sh.lobe.w > 0.5;
+#ifdef DEPTH_PREPASS
+  // the depth prepass: the outline's coverage from the leaf atlas (see codeLeafAtlasCompute), its edge sharpened to a
+  // pixel (the parts thinner than a pixel keep their coverage); only the needles' opacity needs the strands (one lobe:
+  // in the leaf's own coordinates)
+  vec2 size = sh.bbox.zw - sh.bbox.xy;
+  float inner = float(kLeafAtlasTile - 2u * kLeafAtlasPad);
+  vec2 uv = (vec2(float(v_Shape * kLeafAtlasTile + kLeafAtlasPad), float(kLeafAtlasPad)) + (v_Local - sh.bbox.xy) / size * inner) /
+            vec2(float(kLeafAtlasTile * kLeafAtlasShapes), float(kLeafAtlasTile));
+  float coverage = textureBindless2D(pc.perFrame.texLeafAtlas, pc.perFrame.sampImpostor, uv).x;
+  float alpha = max(clamp((coverage - 0.5) / max(fwidth(coverage), 1e-4) + 0.5, 0.0, 1.0), coverage);
+  float strand = needles ? strandSD(sh, v_Local) : 0.0;
+  vec2 q = v_Local;
+#else
   vec2 q;
   float lobeScale;
   float sd = leafSD(sh, v_Local, q, lobeScale);
   float alpha = clamp(sd / px + 0.5, 0.0, 1.0);
-  bool needles = sh.lobe.w > 0.5;
-#ifdef DEPTH_PREPASS
-  // the depth prepass: only the needles' opacity needs the strands
-  float strand = needles ? strandSD(sh, q) * lobeScale : 0.0;
-#else
   float strand = strandSD(sh, q) * lobeScale;
 #endif
   if (needles) {
@@ -6165,8 +6214,9 @@ struct PerFrame {
   uint32_t sampImpostor;
   uint32_t texShadowFar;
   float shadowFloor;
+  uint32_t texLeafAtlas;
 };
-static_assert(sizeof(PerFrame) == 5 * 64 + 6 * 16 + 31 * 4 + 32 + 4); // (padded to 8 bytes)
+static_assert(sizeof(PerFrame) == 5 * 64 + 6 * 16 + 32 * 4 + 32);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -6216,6 +6266,9 @@ static std::string makeShaderConstants(bool coarseRates) {
   addUint("kFarBucket", kFarBucket);
   addFloat("kLeafKeepMin", kLeafKeepMin);
   addFloat("kLeafLodPower", kLeafLodPower);
+  addUint("kLeafAtlasTile", kLeafAtlasTile);
+  addUint("kLeafAtlasPad", kLeafAtlasPad);
+  addUint("kLeafAtlasShapes", kLeafAtlasShapes);
   addUint("kTreeLists", kTreeLists);
   addUint("kTreeDrawLevels", kTreeDrawLevels);
   addUint("kMaxStemLevels", kMaxStemLevels);
@@ -8593,6 +8646,33 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::BufferHandle> bufLeafShapes =
       createDeviceBuffer(leafShapes.size() * sizeof(LeafShape), leafShapes.data(), "Buffer: leaf shapes");
 
+  // the leaf atlas (see codeLeafAtlasCompute): its first level computed, the others filtered from it
+  static_assert(kLeafAtlasShapes == LeafShape_Fruit);
+  lvk::Holder<lvk::TextureHandle> leafAtlas = ctx->createTexture({
+      .format = lvk::Format_R_F16,
+      .dimensions = {kLeafAtlasTile * kLeafAtlasShapes, kLeafAtlasTile},
+      .usage = lvk::TextureUsageBits_Sampled,
+      .numMipLevels = kLeafAtlasMips,
+      .debugName = "Texture: leaf atlas",
+  });
+  {
+    const ComputeProgram program = createComputeProgram(codeLeafAtlasCompute, "Pipeline: leaf atlas");
+    lvk::Holder<lvk::TextureHandle> level =
+        createStorageTexture({kLeafAtlasTile * kLeafAtlasShapes, kLeafAtlasTile}, lvk::Format_R_F16, "Texture: leaf atlas level 0");
+    lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+    buffer.cmdBindComputePipeline(program.pipeline);
+    const struct {
+      uint64_t shapes;
+      uint32_t texOut;
+    } pc = {ctx->gpuAddress(bufLeafShapes), level.index()};
+    buffer.cmdPushConstants(pc);
+    lvk::TextureHandle images[] = {level};
+    buffer.cmdDispatch(numGroups(kLeafAtlasTile * kLeafAtlasShapes, kLeafAtlasTile, 16), {.storageImages = images});
+    buffer.cmdCopyImage(level, leafAtlas, {kLeafAtlasTile * kLeafAtlasShapes, kLeafAtlasTile, 1});
+    buffer.cmdGenerateMipmap(leafAtlas);
+    ctx->wait(ctx->submit(buffer));
+  }
+
   lvk::Holder<lvk::BufferHandle> bufLeafClusters =
       createDeviceBuffer(leafClusters.size() * sizeof(LeafCluster), leafClusters.data(), "Buffer: leaf clusters");
 
@@ -10397,6 +10477,7 @@ VULKAN_APP_MAIN {
         .sampImpostor = impostorSampler.index(),
         .texShadowFar = shadowMapFar.index(),
         .shadowFloor = shadowFloor - cameraPos.y,
+        .texLeafAtlas = leafAtlas.index(),
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
