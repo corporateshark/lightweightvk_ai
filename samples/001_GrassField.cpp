@@ -163,6 +163,10 @@ constexpr uint32_t kIdentityInstance = kNearSlots * kMaxNearTrees; // the field 
 constexpr uint32_t kBakeInstance = kIdentityInstance + 1; // the impostor bake: the rest pose (an animation slot of zeros)
 constexpr uint32_t kImpostorBase = kBakeInstance + 1;
 constexpr uint32_t kMaxImpostors = 1u << 20;
+// the camera's impostors are drawn nearest first, in buckets of distance (1.5 per octave from 100 m): the crowns in
+// front fill the depth first, the cards behind them are rejected before they are shaded. A bucket covers a ring 2.5 times
+// the area of the one before it: each holds twice as many as the one before, the last one half of them all
+constexpr uint32_t kImpostorBuckets = 8;
 constexpr uint32_t kShadowImpostorBase = kImpostorBase + kMaxImpostors;
 constexpr uint32_t kMaxShadowImpostors = 1u << 16;
 constexpr uint32_t kFarShadowImpostorBase = kShadowImpostorBase + kMaxShadowImpostors;
@@ -170,7 +174,7 @@ constexpr uint32_t kFarShadowImpostorBase = kShadowImpostorBase + kMaxShadowImpo
 constexpr uint32_t kMaxFarShadowImpostors = 1u << 20;
 constexpr uint32_t kNumTreeInstances = kFarShadowImpostorBase + kMaxFarShadowImpostors;
 // near slots, impostors, shadow impostors, far shadow impostors; then the geometry trees and the impostors occlusion culled
-constexpr uint32_t kForestCounters = kNearSlots + 5;
+constexpr uint32_t kForestCounters = kNearSlots + 5 + kImpostorBuckets;
 // indirect draws: per list, draw level, prototype and bucket; then the impostors, the shadow and the far shadow impostors
 constexpr uint32_t kForestDraws = kNearSlots * kTreeDrawLevels;
 constexpr uint32_t kFieldDraws = kForestDraws; // tree draw ranges: forest, field trees, impostor bakes
@@ -5736,6 +5740,16 @@ layout(push_constant) uniform constants {
 shared bool sBlockVisible;
 
 %CONSTS%
+
+// the camera's impostors of a distance bucket (see kImpostorBuckets): the first two hold kMaxImpostors >> 7 each, every
+// next one twice as many, the last one half of them all
+uint impostorBucketSize(uint b) {
+  return kMaxImpostors >> (kImpostorBuckets - max(b, 1u));
+}
+
+uint impostorBucketFirst(uint b) {
+  return b == 0u ? 0u : impostorBucketSize(b);
+}
 %HASH_FUNC%
 %TERRAIN_FUNC%
 
@@ -5955,9 +5969,11 @@ void main() {
     if (occluded) {
       atomicAdd(pc.counters.count[kNearSlots + 4u], 1u);
     } else {
-      uint i = atomicAdd(pc.counters.count[kNearSlots], 1u);
-      if (i < kMaxImpostors)
-        pc.inst.instances[kImpostorBase + i] = inst;
+      atomicAdd(pc.counters.count[kNearSlots], 1u);
+      uint bucket = min(uint(max(log2(d / 100.0), 0.0) * 1.5), kImpostorBuckets - 1u);
+      uint i = atomicAdd(pc.counters.count[kNearSlots + 5u + bucket], 1u);
+      if (i < impostorBucketSize(bucket))
+        pc.inst.instances[kImpostorBase + impostorBucketFirst(bucket) + i] = inst;
     }
   }
 }
@@ -5982,6 +5998,16 @@ layout(push_constant) uniform constants {
 
 %CONSTS%
 
+// the camera's impostors of a distance bucket (see kImpostorBuckets): the first two hold kMaxImpostors >> 7 each, every
+// next one twice as many, the last one half of them all
+uint impostorBucketSize(uint b) {
+  return kMaxImpostors >> (kImpostorBuckets - max(b, 1u));
+}
+
+uint impostorBucketFirst(uint b) {
+  return b == 0u ? 0u : impostorBucketSize(b);
+}
+
 void main() {
   uint i = gl_GlobalInvocationID.x;
   if (i < kForestDraws) {
@@ -5999,6 +6025,10 @@ void main() {
     pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 1u], kMaxShadowImpostors), 0u, kShadowImpostorBase);
   } else if (i == kForestDraws + 2u) {
     pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 2u], kMaxFarShadowImpostors), 0u, kFarShadowImpostorBase);
+  } else if (i < kForestDraws + 3u + kImpostorBuckets) {
+    uint b = i - kForestDraws - 3u;
+    pc.cmds.cmds[i] = uvec4(4u, min(pc.counters.count[kNearSlots + 5u + b], impostorBucketSize(b)), 0u,
+                            kImpostorBase + impostorBucketFirst(b));
   }
 }
 )";
@@ -6163,6 +6193,7 @@ static std::string makeShaderConstants() {
   addUint("kNearSlots", kNearSlots);
   addUint("kImpostorBase", kImpostorBase);
   addUint("kMaxImpostors", kMaxImpostors);
+  addUint("kImpostorBuckets", kImpostorBuckets);
   addUint("kShadowImpostorBase", kShadowImpostorBase);
   addUint("kMaxShadowImpostors", kMaxShadowImpostors);
   addUint("kFarShadowImpostorBase", kFarShadowImpostorBase);
@@ -8577,7 +8608,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::BufferHandle> bufTreeIndirect = ctx->createBuffer({
       .usage = lvk::BufferUsageBits_Storage | lvk::BufferUsageBits_Indirect,
       .storage = lvk::StorageType_Device,
-      .size = kIndirectStride * (kForestDraws + 3),
+      .size = kIndirectStride * (kForestDraws + 3 + kImpostorBuckets),
       .debugName = "Buffer: forest indirect draws",
   });
   lvk::Holder<lvk::BufferHandle> bufBakePerFrame =
@@ -9667,7 +9698,10 @@ VULKAN_APP_MAIN {
         const bool coarse = list == 1 && impostorShadowRate.width > 1;
         if (coarse)
           buffer.cmdSetFragmentShadingRate(impostorShadowRate);
-        buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + list) * kIndirectStride, 1, kIndirectStride);
+        if (list == 0) // the camera's: nearest first
+          buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + 3) * kIndirectStride, kImpostorBuckets, kIndirectStride);
+        else
+          buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + list) * kIndirectStride, 1, kIndirectStride);
         if (coarse)
           buffer.cmdSetFragmentShadingRate({});
       };
@@ -10526,10 +10560,11 @@ VULKAN_APP_MAIN {
       // statistics from a previous frame
       memcpy(forestStats, ctx->getMappedPtr(bufForestCounters), sizeof(forestStats));
       {
-        bool overflow = forestStats[kNearSlots] > kMaxImpostors || forestStats[kNearSlots + 1] > kMaxShadowImpostors ||
-                        forestStats[kNearSlots + 2] > kMaxFarShadowImpostors;
+        bool overflow = forestStats[kNearSlots + 1] > kMaxShadowImpostors || forestStats[kNearSlots + 2] > kMaxFarShadowImpostors;
         for (uint32_t i = 0; i != kNearSlots; i++)
           overflow |= forestStats[i] > kMaxNearTrees;
+        for (uint32_t i = 0; i != kImpostorBuckets; i++)
+          overflow |= forestStats[kNearSlots + 5 + i] > (kMaxImpostors >> (kImpostorBuckets - std::max(i, 1u)));
         static bool warned = false;
         if (overflow && !warned)
           LLOGW("Forest: a tree list is full, trees are dropped\n");
@@ -10585,7 +10620,7 @@ VULKAN_APP_MAIN {
       buffer.cmdPushConstants(indirectPC);
       lvk::BufferHandle indirectBuffers[] = {bufForestCounters, bufTreeIndirect};
       buffer.cmdDispatch(
-          {(kForestDraws + 3 + 63) / 64, 1, 1},
+          {(kForestDraws + 3 + kImpostorBuckets + 63) / 64, 1, 1},
           {.buffers = indirectBuffers,
            .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Task | lvk::PipelineStageBits_DrawIndirect});
     }
