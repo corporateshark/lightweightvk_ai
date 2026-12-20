@@ -9861,139 +9861,153 @@ VULKAN_APP_MAIN {
       ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
       ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
       ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
-      ImGui::Text("Camera");
-      if (ImGui::Button("Fly-by (F)"))
-        startFlyby(0.0f);
-      ImGui::SameLine();
-      ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
-      ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
-      ImGui::SameLine();
-      ImGui::Checkbox("Airplane", &airplaneEnabled);
-      for (size_t i = 0; i != presets.size(); i++) {
-        if (i)
+      // one page per subject
+      if (ImGui::BeginTabBar("Pages")) {
+        if (ImGui::BeginTabItem("Rendering")) {
+          ImGui::Text("Camera");
+          if (ImGui::Button("Fly-by (F)"))
+            startFlyby(0.0f);
           ImGui::SameLine();
-        ImGui::PushID((int)i); // the preset names repeat other labels ("Forest")
-        if (ImGui::Button(presets[i].name))
-          applyPreset((int)i);
-        ImGui::PopID();
+          ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
+          ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
+          ImGui::SameLine();
+          ImGui::Checkbox("Airplane", &airplaneEnabled);
+          for (size_t i = 0; i != presets.size(); i++) {
+            if (i)
+              ImGui::SameLine();
+            ImGui::PushID((int)i); // the preset names repeat other labels ("Forest")
+            if (ImGui::Button(presets[i].name))
+              applyPreset((int)i);
+            ImGui::PopID();
+          }
+          ImGui::Text("Position: %.0f, %.0f, %.0f (%.1f m above ground)",
+                      cameraPos.x,
+                      cameraPos.y,
+                      cameraPos.z,
+                      cameraPos.y - groundHeight(cameraPos.x, cameraPos.z));
+          ImGui::Separator();
+          ImGui::Checkbox("Auto Exposure", &autoExposure);
+          if (autoExposure)
+            ImGui::SliderFloat("Exposure Compensation", &exposureCompensation, -3.0f, 3.0f, "%+.1f EV");
+          else
+            ImGui::SliderFloat("Exposure", &exposure, 0.5f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
+          ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
+          ImGui::Separator();
+          ImGui::Checkbox("SSAO", &ssaoEnabled);
+          if (ssaoEnabled) {
+            ImGui::SliderFloat("SSAO Radius", &ssaoRadius, 0.1f, 2.0f);
+            ImGui::SliderFloat("SSAO Bias", &ssaoBias, 0.001f, 0.1f, "%.3f");
+            ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
+          }
+          ImGui::Separator();
+          ImGui::BeginDisabled(!hasCoarseRate);
+          ImGui::Checkbox("Coarse Shading (2x2) - VK_KHR_fragment_shading_rate", &coarseShading);
+          ImGui::EndDisabled();
+          ImGui::Separator();
+          ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
+          ImGui::SameLine();
+          ImGui::Checkbox("FPS", &showFps);
+          ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Sun")) {
+          ImGui::SliderFloat("Sun Elevation", &sunElevation, -5.0f, 89.0f, "%.0f deg");
+          ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
+          ImGui::Separator();
+          ImGui::SliderFloat("Shadow Distance", &shadowDistance, 20.0f, 400.0f, "%.0f m");
+          ImGui::SliderFloat("Tree Shadow Distance", &shadowDistanceFar, 100.0f, 1500.0f, "%.0f m");
+          ImGui::SliderFloat("Depth Bias", &depthBiasMeters, 0.0f, 0.3f, "%.3f m");
+          ImGui::Checkbox("Show Shadow Map", &showShadowMap);
+          if (showShadowMap) {
+            ImGui::Image(shadowMap.index(), ImVec2(256, 256));
+            ImGui::SameLine();
+            ImGui::Image(shadowMapFar.index(), ImVec2(256, 256));
+          }
+          ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Sky")) {
+          ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
+          ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
+          ImGui::Separator();
+          ImGui::Checkbox("Clouds", &cloudsEnabled);
+          ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
+          ImGui::SliderFloat("Cloud Density", &cloudDensity, 0.005f, 0.2f, "%.3f / m", ImGuiSliderFlags_Logarithmic);
+          ImGui::SliderFloat("Cloud Base", &cloudBase, 1000.0f, 8000.0f, "%.0f m");
+          ImGui::SliderFloat("Cloud Thickness", &cloudThickness, 300.0f, 6000.0f, "%.0f m");
+          ImGui::SliderFloat("Cloud Wind Speed", &cloudWindSpeed, 0.0f, 60.0f, "%.0f m/s");
+          ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
+          ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
+          ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
+          ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Terrain & Forest")) {
+          ImGui::SliderFloat("Terrain LOD Distance", &terrainLodBase, 80.0f, 400.0f, "%.0f m");
+          ImGui::Text("%u patches (%u in the shadow map), %.2fM triangles",
+                      (uint32_t)terrainNodes.size(),
+                      (uint32_t)terrainNodesShadow.size(),
+                      float(terrainNodes.size() * kPatchQuads * kPatchQuads * 2) * 1e-6f);
+          ImGui::Separator();
+          char seasonFormat[32];
+          snprintf(seasonFormat, sizeof(seasonFormat), "%%.2f (%s)", seasonName(season));
+          ImGui::SliderFloat("Season", &season, 0.0f, 3.999f, seasonFormat);
+          ImGui::Checkbox("Cycle Seasons", &animateSeasons);
+          if (animateSeasons)
+            ImGui::SliderFloat("Season Speed", &seasonSpeed, 0.01f, 0.5f);
+          ImGui::Separator();
+          ImGui::Checkbox("Forest", &forestEnabled);
+          ImGui::SameLine();
+          ImGui::Checkbox("Occlusion Culling", &occlusionCulling);
+          ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
+          ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 800.0f, "%.0f m");
+          ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
+          ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
+          ImGui::SliderFloat("Leaf LOD Distance", &leafLodDist, 5.0f, 60.0f);
+          ImGui::Separator();
+          ImGui::Text("%u trees: %u oak, %u maple, %u birch, %u spruce, %u apple",
+                      (uint32_t)treeInfos.size(),
+                      speciesCount[Species_Oak],
+                      speciesCount[Species_Maple],
+                      speciesCount[Species_Birch],
+                      speciesCount[Species_Spruce],
+                      speciesCount[Species_Apple]);
+          ImGui::Text("%u stem segments, %u leaves", totalSegments, totalLeaves);
+          uint32_t near[kTreeLists] = {};
+          for (uint32_t i = 0; i != kNearSlots; i++)
+            near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
+          ImGui::Text("Geometry trees %u (shadow %u), impostors %u (shadow %u, far %u)",
+                      near[0],
+                      near[1],
+                      forestStats[kNearSlots],
+                      forestStats[kNearSlots + 1],
+                      forestStats[kNearSlots + 2]);
+          ImGui::Text("Occluded: geometry trees %u, impostors %u", forestStats[kNearSlots + 3], forestStats[kNearSlots + 4]);
+          ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Grass")) {
+          ImGui::Checkbox("Grass", &grassEnabled);
+          ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
+          ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
+          ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
+          ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
+          ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
+          ImGui::SliderFloat("Max Blade Widening", &grassMaxWidening, 1.0f, 8.0f);
+          ImGui::Text("Blades: %.2fM (depth %.2fM, shadow %.2fM)",
+                      grassBlades[0] * 1e-6f,
+                      grassBlades[1] * 1e-6f,
+                      grassBlades[2] * 1e-6f);
+          ImGui::EndTabItem();
+        }
+        if (ImGui::BeginTabItem("Wind")) {
+          ImGui::SliderFloat("Wind Strength", &windStrength, 0.0f, 2.0f);
+          ImGui::SliderFloat("Wind Direction", &windAngle, 0.0f, 360.0f, "%.0f deg");
+          ImGui::SliderFloat("Wind Frequency", &windFrequency, 1.0f, 16.0f, "%.0f");
+          ImGui::SliderFloat("Wind Speed", &windSpeed, 0.5f, 5.0f);
+          ImGui::SliderFloat("Gust Strength", &gustStrength, 0.0f, 1.0f);
+          ImGui::SliderFloat("Gust Frequency", &gustFrequency, 1.0f, 4.0f, "%.0f");
+          ImGui::SliderFloat("Tree Wind Response", &treeWind, 0.0f, 3.0f);
+          ImGui::EndTabItem();
+        }
+        ImGui::EndTabBar();
       }
-      ImGui::Text("Position: %.0f, %.0f, %.0f (%.1f m above ground)",
-                  cameraPos.x,
-                  cameraPos.y,
-                  cameraPos.z,
-                  cameraPos.y - groundHeight(cameraPos.x, cameraPos.z));
-      ImGui::Separator();
-      ImGui::Text("Terrain / Atmosphere");
-      ImGui::SliderFloat("Terrain LOD Distance", &terrainLodBase, 80.0f, 400.0f, "%.0f m");
-      ImGui::Text("%u patches (%u in the shadow map), %.2fM triangles",
-                  (uint32_t)terrainNodes.size(),
-                  (uint32_t)terrainNodesShadow.size(),
-                  float(terrainNodes.size() * kPatchQuads * kPatchQuads * 2) * 1e-6f);
-      ImGui::Checkbox("Auto Exposure", &autoExposure);
-      if (autoExposure)
-        ImGui::SliderFloat("Exposure Compensation", &exposureCompensation, -3.0f, 3.0f, "%+.1f EV");
-      else
-        ImGui::SliderFloat("Exposure", &exposure, 0.5f, 60.0f, "%.1f", ImGuiSliderFlags_Logarithmic);
-      ImGui::SliderFloat("Bloom", &bloomStrength, 0.0f, 0.2f, "%.3f");
-      ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
-      ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
-      ImGui::Separator();
-      ImGui::Text("Clouds");
-      ImGui::Checkbox("Clouds", &cloudsEnabled);
-      ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
-      ImGui::SliderFloat("Cloud Density", &cloudDensity, 0.005f, 0.2f, "%.3f / m", ImGuiSliderFlags_Logarithmic);
-      ImGui::SliderFloat("Cloud Base", &cloudBase, 1000.0f, 8000.0f, "%.0f m");
-      ImGui::SliderFloat("Cloud Thickness", &cloudThickness, 300.0f, 6000.0f, "%.0f m");
-      ImGui::SliderFloat("Cloud Wind Speed", &cloudWindSpeed, 0.0f, 60.0f, "%.0f m/s");
-      ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
-      ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
-      ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
-      ImGui::Separator();
-      ImGui::Text("Grass");
-      ImGui::Checkbox("Grass", &grassEnabled);
-      ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
-      ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
-      ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
-      ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
-      ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
-      ImGui::SliderFloat("Max Blade Widening", &grassMaxWidening, 1.0f, 8.0f);
-      ImGui::Text("Blades: %.2fM (depth %.2fM, shadow %.2fM)", grassBlades[0] * 1e-6f, grassBlades[1] * 1e-6f, grassBlades[2] * 1e-6f);
-      ImGui::Separator();
-      ImGui::Text("Wind");
-      ImGui::SliderFloat("Wind Strength", &windStrength, 0.0f, 2.0f);
-      ImGui::SliderFloat("Wind Direction", &windAngle, 0.0f, 360.0f, "%.0f deg");
-      ImGui::SliderFloat("Wind Frequency", &windFrequency, 1.0f, 16.0f, "%.0f");
-      ImGui::SliderFloat("Wind Speed", &windSpeed, 0.5f, 5.0f);
-      ImGui::SliderFloat("Gust Strength", &gustStrength, 0.0f, 1.0f);
-      ImGui::SliderFloat("Gust Frequency", &gustFrequency, 1.0f, 4.0f, "%.0f");
-      ImGui::Separator();
-      ImGui::Text("Trees");
-      char seasonFormat[32];
-      snprintf(seasonFormat, sizeof(seasonFormat), "%%.2f (%s)", seasonName(season));
-      ImGui::SliderFloat("Season", &season, 0.0f, 3.999f, seasonFormat);
-      ImGui::Checkbox("Cycle Seasons", &animateSeasons);
-      if (animateSeasons)
-        ImGui::SliderFloat("Season Speed", &seasonSpeed, 0.01f, 0.5f);
-      ImGui::SliderFloat("Tree Wind Response", &treeWind, 0.0f, 3.0f);
-      ImGui::SliderFloat("Leaf LOD Distance", &leafLodDist, 5.0f, 60.0f);
-      ImGui::Text("%u trees: %u oak, %u maple, %u birch, %u spruce, %u apple",
-                  (uint32_t)treeInfos.size(),
-                  speciesCount[Species_Oak],
-                  speciesCount[Species_Maple],
-                  speciesCount[Species_Birch],
-                  speciesCount[Species_Spruce],
-                  speciesCount[Species_Apple]);
-      ImGui::Text("%u stem segments, %u leaves", totalSegments, totalLeaves);
-      ImGui::Separator();
-      ImGui::Text("Forest");
-      ImGui::Checkbox("Forest", &forestEnabled);
-      ImGui::SameLine();
-      ImGui::Checkbox("Occlusion Culling", &occlusionCulling);
-      ImGui::SliderFloat("Forest Density", &forestDensity, 0.1f, 1.0f);
-      ImGui::SliderFloat("Geometry Range", &forestNearRange, 40.0f, 800.0f, "%.0f m");
-      ImGui::SliderFloat("Cross-fade Band", &forestFadeBand, 1.0f, 60.0f, "%.0f m");
-      ImGui::SliderFloat("Impostor Range", &forestFarRange, 500.0f, 6000.0f, "%.0f m");
-      {
-        uint32_t near[kTreeLists] = {};
-        for (uint32_t i = 0; i != kNearSlots; i++)
-          near[i / (kNumForestProtos * kLodBuckets)] += forestStats[i];
-        ImGui::Text("Geometry trees %u (shadow %u), impostors %u (shadow %u, far %u)",
-                    near[0],
-                    near[1],
-                    forestStats[kNearSlots],
-                    forestStats[kNearSlots + 1],
-                    forestStats[kNearSlots + 2]);
-        ImGui::Text("Occluded: geometry trees %u, impostors %u", forestStats[kNearSlots + 3], forestStats[kNearSlots + 4]);
-      }
-      ImGui::Separator();
-      ImGui::Text("Sun / Shadow");
-      ImGui::SliderFloat("Sun Elevation", &sunElevation, -5.0f, 89.0f, "%.0f deg");
-      ImGui::SliderFloat("Sun Azimuth", &sunAzimuth, 0.0f, 360.0f, "%.0f deg");
-      ImGui::SliderFloat("Shadow Distance", &shadowDistance, 20.0f, 400.0f, "%.0f m");
-      ImGui::SliderFloat("Tree Shadow Distance", &shadowDistanceFar, 100.0f, 1500.0f, "%.0f m");
-      ImGui::SliderFloat("Depth Bias", &depthBiasMeters, 0.0f, 0.3f, "%.3f m");
-      ImGui::Checkbox("Show Shadow Map", &showShadowMap);
-      if (showShadowMap) {
-        ImGui::Image(shadowMap.index(), ImVec2(256, 256));
-        ImGui::SameLine();
-        ImGui::Image(shadowMapFar.index(), ImVec2(256, 256));
-      }
-      ImGui::Separator();
-      ImGui::Text("SSAO");
-      ImGui::Checkbox("Enable SSAO", &ssaoEnabled);
-      if (ssaoEnabled) {
-        ImGui::SliderFloat("SSAO Radius", &ssaoRadius, 0.1f, 2.0f);
-        ImGui::SliderFloat("SSAO Bias", &ssaoBias, 0.001f, 0.1f, "%.3f");
-        ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
-      }
-      ImGui::Separator();
-      ImGui::BeginDisabled(!hasCoarseRate);
-      ImGui::Checkbox("Coarse Shading (2x2) - VK_KHR_fragment_shading_rate", &coarseShading);
-      ImGui::EndDisabled();
-      ImGui::Separator();
-      ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
-      ImGui::SameLine();
-      ImGui::Checkbox("FPS", &showFps);
       ImGui::End();
     }
     // the FPS and the timings in the fly-by too
