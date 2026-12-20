@@ -167,6 +167,11 @@ constexpr uint32_t kMaxImpostors = 1u << 20;
 // front fill the depth first, the cards behind them are rejected before they are shaded. A bucket covers a ring 2.5 times
 // the area of the one before it: each holds twice as many as the one before, the last one half of them all
 constexpr uint32_t kImpostorBuckets = 8;
+// coarse shading (2x2 fragments, where the device has them): the camera's impostors from this bucket on (635 m), the
+// grass and the terrain beyond these distances; the depth and the coverage stay per sample
+constexpr uint32_t kCoarseImpostorBucket = 4;
+constexpr float kCoarseGrassDist = 10.0f;
+constexpr float kCoarseTerrainDist = 100.0f;
 constexpr uint32_t kShadowImpostorBase = kImpostorBase + kMaxImpostors;
 constexpr uint32_t kMaxShadowImpostors = 1u << 16;
 constexpr uint32_t kFarShadowImpostorBase = kShadowImpostorBase + kMaxShadowImpostors;
@@ -1447,6 +1452,9 @@ void main() {
   v_WorldPos = pos;
   v_ShadowCoords = pc.perFrame.light * vec4(pos - cam, 1.0);
   gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(pos - cam, 1.0);
+#ifdef COARSE_RATES
+  gl_PrimitiveShadingRateEXT = dist > kCoarseTerrainDist ? 5 : 0; // 2x2 or 1x1 (see the main pass)
+#endif
 }
 )";
 
@@ -3797,6 +3805,9 @@ void main() {
   for (uint k = 0u; k != tpb; k++) {
     uint a = baseVertex + k;
     gl_PrimitiveTriangleIndicesEXT[baseTri + k] = (k & 1u) == 0u ? uvec3(a, a + 1u, a + 2u) : uvec3(a + 1u, a, a + 2u);
+#ifdef COARSE_RATES
+    gl_MeshPrimitivesEXT[baseTri + k].gl_PrimitiveShadingRateEXT = d > kCoarseGrassDist ? 5 : 0; // 2x2 or 1x1 (see the main pass)
+#endif
   }
 }
 )";
@@ -5474,6 +5485,14 @@ layout(push_constant) uniform constants {
 %CROWN_FUNC%
 #endif
 
+#ifdef COARSE
+// a 2x2 fragment's derivatives span 2 pixels: the coverage from the texels of 1 pixel (a mip level up, the crowns would
+// thin out into the dither; the other maps can take it)
+const float kCoverageBias = -1.0;
+#else
+const float kCoverageBias = 0.0;
+#endif
+
 void main() {
   vec2 uv[3] = vec2[3](v_UV01.xy, v_UV01.zw, v_UV2);
   float border = 0.5 / float(kImpostorFrameRes);
@@ -5495,7 +5514,7 @@ void main() {
     vec2 t = (vec2(f % kImpostorFrames, f / kImpostorFrames) + clamp(uv[k], border, 1.0 - border)) / float(kImpostorFrames);
     if (k == 0) t0 = t;
     float w = v_Weights[k] * (all(greaterThanEqual(uv[k], vec2(0.0))) && all(lessThanEqual(uv[k], vec2(1.0))) ? 1.0 : 0.0);
-    albedo += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t);
+    albedo += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t, kCoverageBias);
     normal += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.y], kSamplers[pc.samp])), t);
     depth += w * texture(nonuniformEXT(sampler2D(kTextures2D[v_Tex.z], kSamplers[pc.samp])), t).xyz;
   }
@@ -5503,7 +5522,7 @@ void main() {
   float coverage = albedo.a;
 #ifndef SHADOW_PASS
   // magnified (close to the geometry range): sharp edges; minified: the prefiltered coverage
-  float lod = textureQueryLod(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t0).y;
+  float lod = textureQueryLod(nonuniformEXT(sampler2D(kTextures2D[v_Tex.x], kSamplers[pc.samp])), t0).y + kCoverageBias;
   float sharp = clamp((coverage - 0.5) / max(fwidth(coverage), 1e-4) + 0.5, 0.0, 1.0);
   float alpha = mix(coverage, sharp, clamp(-lod, 0.0, 1.0));
 #endif
@@ -5523,7 +5542,15 @@ void main() {
   gl_FragDepth = clip.z / clip.w;
 #else
   float geometry = v_Inst.z;
-  int mask = coverageMask(gl_FragCoord.xy, geometry, geometry + (1.0 - geometry) * alpha * v_Inst.w, v_Frames.w);
+  float to = geometry + (1.0 - geometry) * alpha * v_Inst.w;
+#ifdef COARSE
+  // a 2x2 fragment (the far buckets, see drawImpostors()): the samples of its pixels follow one another in the mask
+  int mask = 0;
+  for (int k = 0; k != 4; k++)
+    mask |= coverageMask(gl_FragCoord.xy + vec2(k & 1, k >> 1) - 0.5, geometry, to, v_Frames.w) << (4 * k);
+#else
+  int mask = coverageMask(gl_FragCoord.xy, geometry, to, v_Frames.w);
+#endif
   if (mask == 0)
     discard;
   gl_SampleMask[0] = mask;
@@ -6154,8 +6181,11 @@ static_assert(sizeof(CloudParams) == 96);
 constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
 
 // GLSL constants shared by the shaders (injected as %CONSTS%); the floats round-trip exactly
-static std::string makeShaderConstants() {
+// coarseRates: the primitives choose their shading rates (COARSE_RATES)
+static std::string makeShaderConstants(bool coarseRates) {
   std::string s = "#ifndef CONSTS_GLSL\n#define CONSTS_GLSL\n";
+  if (coarseRates)
+    s += "#define COARSE_RATES\n";
   auto addUint = [&s](const char* name, uint32_t value) {
     s += std::string("const uint ") + name + " = " + std::to_string(value) + "u;\n";
   };
@@ -6205,6 +6235,8 @@ static std::string makeShaderConstants() {
   addFloat("kForestBoundsNode", kLeafNodeSize * float(1u << kForestBoundsLevel));
   addUint("kForestBoundsDim", (1u << (kTerrainLevels - 1)) >> kForestBoundsLevel);
   addUint("kImpostorFrames", kImpostorFrames);
+  addFloat("kCoarseGrassDist", kCoarseGrassDist);
+  addFloat("kCoarseTerrainDist", kCoarseTerrainDist);
   addUint("kImpostorFrameRes", kImpostorFrameRes);
   return s + "#endif\n";
 }
@@ -8081,7 +8113,15 @@ VULKAN_APP_MAIN {
   }
 
   // Inject shared GLSL snippets into %PLACEHOLDER%s; snippets may contain other snippets (repeated ones have include guards)
-  const std::string shaderConstants = makeShaderConstants();
+  // coarse shading (see kCoarseImpostorBucket) if the device has 2x2 fragments
+  const lvk::Dimensions coarseRate = [ctx]() {
+    const ldr::Span<const lvk::Dimensions> rates = ctx->getSupportedFragmentShadingRates();
+    const lvk::Dimensions rate = {2u, 2u, 1};
+    return std::find(rates.begin(), rates.end(), rate) != rates.end() ? rate : lvk::Dimensions{};
+  }();
+  const bool hasCoarseRate = coarseRate.width > 1;
+  bool coarseShading = hasCoarseRate; // the far impostors, the grass and the terrain (the UI can turn it off)
+  const std::string shaderConstants = makeShaderConstants(hasCoarseRate);
   auto buildShader = [&shaderConstants](const char* src) -> std::string {
     struct Snippet {
       const char* placeholder;
@@ -8824,6 +8864,8 @@ VULKAN_APP_MAIN {
       createShaderVariant("#define IMPOSTOR_BAKE\n", codeLeafFS, lvk::Stage_Frag, "Shader Module: leaf impostor bake (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smImpostorVert = createShader(codeImpostorVS, lvk::Stage_Vert, "Shader Module: impostor (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smImpostorFrag = createShader(codeImpostorFS, lvk::Stage_Frag, "Shader Module: impostor (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smImpostorCoarseFrag =
+      createShaderVariant("#define COARSE\n", codeImpostorFS, lvk::Stage_Frag, "Shader Module: impostor coarse (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smImpostorShadowFrag =
       createShaderVariant("#define SHADOW_PASS\n", codeImpostorFS, lvk::Stage_Frag, "Shader Module: impostor shadow (frag)");
 
@@ -9153,6 +9195,16 @@ VULKAN_APP_MAIN {
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
       .debugName = "Pipeline: impostor",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineImpostorCoarse = ctx->createRenderPipeline({
+      .topology = lvk::Topology_TriangleStrip,
+      .smVert = smImpostorVert,
+      .smFrag = smImpostorCoarseFrag,
+      .color = {{.format = kHDRFormat}},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: impostor coarse",
   });
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowImpostor = ctx->createRenderPipeline({
       .topology = lvk::Topology_TriangleStrip,
@@ -9666,13 +9718,6 @@ VULKAN_APP_MAIN {
     }
   };
 
-  // the impostors in the near shadow map: its texels are several times finer than theirs, one fragment shades a block of
-  // them (if the device can)
-  const lvk::Dimensions impostorShadowRate = [ctx]() {
-    const ldr::Span<const lvk::Dimensions> rates = ctx->getSupportedFragmentShadingRates();
-    const lvk::Dimensions rate = {2u, 2u, 1};
-    return std::find(rates.begin(), rates.end(), rate) != rates.end() ? rate : lvk::Dimensions{};
-  }();
   auto drawImpostors =
       // list: 0 = the camera, 1 = the shadow map, 2 = the far shadow cascade
       [&](lvk::ICommandBuffer& buffer, lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, uint32_t list) {
@@ -9695,13 +9740,24 @@ VULKAN_APP_MAIN {
             .bounds = ctx->gpuAddress(bufImpostorBounds),
         };
         buffer.cmdPushConstants(pc);
-        const bool coarse = list == 1 && impostorShadowRate.width > 1;
+        // the near shadow map's texels are several times finer than the impostors': one fragment shades a block of them
+        const bool coarse = list == 1 && hasCoarseRate;
         if (coarse)
-          buffer.cmdSetFragmentShadingRate(impostorShadowRate);
-        if (list == 0) // the camera's: nearest first
-          buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + 3) * kIndirectStride, kImpostorBuckets, kIndirectStride);
-        else
+          buffer.cmdSetFragmentShadingRate(coarseRate);
+        if (list == 0) {
+          // the camera's: nearest first, the far buckets coarse (their own shader: the coverage of 4 pixels)
+          const uint32_t fine = coarseShading ? kCoarseImpostorBucket : kImpostorBuckets;
+          buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + 3) * kIndirectStride, fine, kIndirectStride);
+          if (fine != kImpostorBuckets) {
+            buffer.cmdBindRenderPipeline(pipelineImpostorCoarse);
+            buffer.cmdPushConstants(pc);
+            buffer.cmdSetFragmentShadingRate(coarseRate);
+            buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + 3 + fine) * kIndirectStride, kImpostorBuckets - fine, kIndirectStride);
+            buffer.cmdSetFragmentShadingRate({});
+          }
+        } else {
           buffer.cmdDrawIndirect(bufTreeIndirect, (kForestDraws + list) * kIndirectStride, 1, kIndirectStride);
+        }
         if (coarse)
           buffer.cmdSetFragmentShadingRate({});
       };
@@ -9930,6 +9986,10 @@ VULKAN_APP_MAIN {
         ImGui::SliderFloat("SSAO Bias", &ssaoBias, 0.001f, 0.1f, "%.3f");
         ImGui::SliderFloat("SSAO Intensity", &ssaoIntensity, 0.5f, 3.0f);
       }
+      ImGui::Separator();
+      ImGui::BeginDisabled(!hasCoarseRate);
+      ImGui::Checkbox("Coarse Shading (2x2) - VK_KHR_fragment_shading_rate", &coarseShading);
+      ImGui::EndDisabled();
       ImGui::Separator();
       ImGui::Checkbox("GPU and CPU Timings", &profileGpu);
       ImGui::SameLine();
@@ -11073,10 +11133,15 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Equal, .isDepthWriteEnabled = false});
         drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf, 0);
         markPass("Trees");
+        // the grass and the terrain choose the rates of their primitives (COARSE_RATES)
+        if (coarseShading)
+          buffer.cmdSetFragmentShadingRate({1u, 1u, 1}, lvk::ShadingRateCombinerOp_Replace);
         drawGrass(pipelineGrass, bufPerFrame, 0, grassRange);
         markPass("Grass");
         drawTerrain(pipelineTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
         markPass("Terrain");
+        if (coarseShading)
+          buffer.cmdSetFragmentShadingRate({});
 
         // sky: a fullscreen triangle at depth 0, visible only where nothing else was drawn
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_GreaterEqual, .isDepthWriteEnabled = false});
