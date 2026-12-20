@@ -6651,7 +6651,8 @@ struct TimeWindow {
       dragged = false;
     if (ImGui::BeginTable(title, 3)) {
       ImGui::TableSetupColumn("Stage");
-      ImGui::TableSetupColumn("ms");
+      // as wide as "00.00": the window keeps its width as the times change
+      ImGui::TableSetupColumn("ms", ImGuiTableColumnFlags_WidthFixed, ImGui::CalcTextSize("00.00").x);
       ImGui::TableSetupColumn("History", ImGuiTableColumnFlags_WidthFixed, 12.0f * ImGui::GetFontSize());
       ImGui::TableHeadersRow();
       drawRows(rows, numRows);
@@ -6687,7 +6688,10 @@ struct TimeWindow {
         ImGui::TextColored(row.color, "%s", row.name);
       }
       ImGui::TableSetColumnIndex(1);
-      ImGui::TextColored(row.color, "%6.2f", numValues ? values[numValues - 1] : 0.0f);
+      const float ms = numValues ? values[numValues - 1] : 0.0f;
+      // right-aligned: the digits of the font are equally wide (9.995 prints as "10.00")
+      ImGui::SetCursorPosX(ImGui::GetCursorPosX() + ImGui::CalcTextSize(ms < 9.995f ? "0" : "").x);
+      ImGui::TextColored(row.color, "%.2f", ms);
       ImGui::TableSetColumnIndex(2);
 #if defined(LVK_WITH_IMPLOT)
       const float sparklineHeight = ImGui::GetTextLineHeight() * 1.5f;
