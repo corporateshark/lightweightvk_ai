@@ -3419,7 +3419,7 @@ layout(push_constant) uniform constants {
   uint gridSize;
   uint counterSlot;
   float tileSize;        // meters
-  float density;         // blades per square meter up close
+  float density;         // blades per square meter up close (see grassKeep())
   float bladesPerPixel;  // target blade density on screen, the world density follows the pixel footprint
   float range;           // no grass beyond
   vec2 lodDist;          // 3 -> 2 -> 1 blade segments
@@ -3427,6 +3427,7 @@ layout(push_constant) uniform constants {
   float pixelAngle;      // main camera: angle covered by a pixel (radians)
   uvec2 camera;          // PerFrame of the main camera in the shadow pass (the shadows that fall into its view), or 0
   uvec2 occlusion;       // Occlusion: the previous frame's depth hides the tiles behind it (the camera's passes), or 0
+  float baseDensity;     // blades per square meter beyond the near grass
 } pc;
 )";
 
@@ -3484,11 +3485,16 @@ vec2 grassCover(vec2 p, float h) {
 // Fraction of the candidates kept at distance d, where cosView = cosine between the view ray and the vertical.
 // The density follows the ground area covered by a pixel, (d * pixelAngle)^2 / cosView: about the same number of blades
 // per pixel at any distance, and many more when the ground is seen from above. At grazing angles every blade covers more
-// pixels with its height, so the footprint stretch is limited.
+// pixels with its height, so the footprint stretch is limited. The dense grass up close thins out to the base density from
+// 4 to 12 m (only there are the blades seen one by one)
+float grassNearCap(float d) {
+  return mix(1.0, pc.baseDensity / pc.density, smoothstep(4.0, 12.0, d));
+}
+
 float grassKeep(float d, float cosView) {
   float pixel = d * pc.pixelAngle;
   float footprint = pixel * pixel / max(cosView, 0.15);
-  return min(pc.bladesPerPixel / (pc.density * footprint + 1e-9), 1.0);
+  return min(pc.bladesPerPixel / (pc.density * footprint + 1e-9), grassNearCap(d));
 }
 
 )";
@@ -3709,7 +3715,7 @@ void main() {
   float kept = pc.density * pc.tileSize * pc.tileSize * keep * cover.x;
   float fade = clamp((kept - float(idx)) / max(0.25 * kept, 1.0), 0.0, 1.0);
   h *= cover.y * fade * (1.0 - smoothstep(0.75 * pc.range, pc.range, d));
-  w *= min(inversesqrt(max(keep, 1e-4)), pc.maxWidening);
+  w *= min(inversesqrt(max(keep / grassNearCap(d), 1e-4)), pc.maxWidening); // (thinned out from the base density)
   w = max(w, 0.75 * d * pc.pixelAngle); // no blades thinner than a pixel (they would alias)
   bool visible = lane < bladesPerGroup(tile.segments) && idx < tile.numBlades && h > 0.01;
 
@@ -6204,6 +6210,7 @@ struct GrassPushConstants {
   float pixelAngle;
   uint64_t camera;
   uint64_t occlusion;
+  float baseDensity;
 };
 
 struct PerFrame {
@@ -9394,7 +9401,7 @@ VULKAN_APP_MAIN {
   // forest
   bool forestEnabled = !noForest;
   float forestDensity = 0.85f; // trees per cell of full canopy cover
-  float forestNearRange = 400.0f; // geometry trees end here (where the grass does)
+  float forestNearRange = 400.0f; // geometry trees end here
   float forestFadeBand = 24.0f; // cross-fade between the geometry and the impostors
   float forestFarRange = 4000.0f; // impostors end here
   float impostorSeason[kNumForestProtos]; // season of the last bake
@@ -9402,9 +9409,10 @@ VULKAN_APP_MAIN {
   std::fill(impostorSeason, impostorSeason + kNumForestProtos, -100.0f);
   // grass
   bool grassEnabled = !noGrass;
-  float grassDensity = 400.0f; // blades per square meter
+  float grassDensity = 400.0f;      // blades per square meter
+  float grassNearDensity = 1200.0f; // up close (see grassKeep())
   float grassBladesPerPixel = 1.0f;
-  float grassRange = 400.0f;
+  float grassRange = 600.0f;
   float grassShadowRange = 40.0f;
   float grassLodDist = 12.0f;
   float grassMaxWidening = 4.0f;
@@ -10109,6 +10117,7 @@ VULKAN_APP_MAIN {
         if (ImGui::BeginTabItem("Grass")) {
           ImGui::Checkbox("Grass", &grassEnabled);
           ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
+          ImGui::SliderFloat("Near Grass Density", &grassNearDensity, 50.0f, 2000.0f, "%.0f / m2");
           ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
           ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
           ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
@@ -10622,7 +10631,7 @@ VULKAN_APP_MAIN {
           .gridSize = gridSize,
           .counterSlot = grassCounterSlot * 3 + pass,
           .tileSize = grassTileSize,
-          .density = grassDensity,
+          .density = std::max(grassNearDensity, grassDensity),
           .bladesPerPixel = grassBladesPerPixel * (pass == 2 ? 0.3f : 1.0f), // sparser shadow casters
           .range = range,
           .lodDist = vec2(grassLodDist, 3.0f * grassLodDist),
@@ -10630,6 +10639,7 @@ VULKAN_APP_MAIN {
           .pixelAngle = 2.0f / (projMatrix[1][1] * float(height)),
           .camera = pass == 2 ? ctx->gpuAddress(bufPerFrame) : 0,
           .occlusion = pass == 2 ? 0 : ctx->gpuAddress(bufOcclusion),
+          .baseDensity = grassDensity,
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
