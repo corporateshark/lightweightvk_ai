@@ -3441,15 +3441,29 @@ const uint kTilesPerTask = 32u;
 // GRASS_MESH_VERTICES vertices (255: 85, 51 or 36 blades of 1, 2 or 3 segments). The main pass, whose vertices carry
 // attributes, is faster with smaller workgroups (see kGrassMeshMain)
 const uint kMaxMeshVertices = GRASS_MESH_VERTICES;
+const uint kMaxMeshPrimitives = GRASS_MESH_PRIMITIVES;
+
+// segments: the blade LOD, kGrassFolded set: folded along its midrib (3 vertices across instead of 2; up close only)
+const uint kGrassFolded = 16u;
+
+uint bladeVertices(uint segments) {
+  uint S = segments & 15u;
+  return (segments & kGrassFolded) != 0u ? 3u * S + 1u : 2u * S + 1u;
+}
+
+uint bladeTriangles(uint segments) {
+  uint S = segments & 15u;
+  return (segments & kGrassFolded) != 0u ? 4u * S - 2u : 2u * S - 1u;
+}
 
 uint bladesPerGroup(uint segments) {
-  return kMaxMeshVertices / (2u * segments + 1u);
+  return min(kMaxMeshVertices / bladeVertices(segments), kMaxMeshPrimitives / bladeTriangles(segments));
 }
 
 struct GrassTile {
   ivec2 tile;
   uint numBlades;  // candidates processed in this tile
-  uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices)
+  uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices), kGrassFolded
   uint firstGroup; // first mesh workgroup of this tile
 };
 
@@ -3579,7 +3593,7 @@ void main() {
       float cosViewMax = min(max(abs(bmin.y), abs(bmax.y)) / max(dMin, 1e-3), 1.0);
       tile.numBlades = uint(ceil(maxBlades * grassKeep(dMin, cosViewMax) * min(1.25 * coverMax, 1.0)));
       float dCenter = length(0.5 * (bmin + bmax));
-      tile.segments = dCenter < pc.lodDist.x ? 3u : dCenter < pc.lodDist.y ? 2u : 1u;
+      tile.segments = dCenter < pc.lodDist.x ? (dCenter < 6.0 ? 3u | kGrassFolded : 3u) : dCenter < pc.lodDist.y ? 2u : 1u;
       groups = (tile.numBlades + bladesPerGroup(tile.segments) - 1u) / bladesPerGroup(tile.segments);
     }
   }
@@ -3721,9 +3735,10 @@ void main() {
 
   uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
   barrier();
-  uint S = tile.segments;
-  uint vpb = 2u * S + 1u;
-  uint tpb = 2u * S - 1u;
+  uint S = tile.segments & 15u;
+  bool fold = (tile.segments & kGrassFolded) != 0u;
+  uint vpb = bladeVertices(tile.segments);
+  uint tpb = bladeTriangles(tile.segments);
   uint count = sVisible;
   SetMeshOutputsEXT(count * vpb, count * tpb);
   if (gl_LocalInvocationIndex == 0u && pc.counters != uvec2(0u))
@@ -3788,10 +3803,12 @@ void main() {
 
   uint baseVertex = slot * vpb;
   for (uint v = 0u; v != vpb; v++) {
-    uint segment = v / 2u;
-    bool tip = v == 2u * S;
+    // a row of 2 vertices across (3: the midrib between them) per segment, then the tip
+    uint across = fold ? 3u : 2u;
+    uint segment = v / across;
+    bool tip = v == across * S;
     float t = tip ? 1.0 : float(segment) / float(S); // 0 at the base, 1 at the tip
-    float widthScale = tip ? 0.0 : ((v & 1u) == 0u ? -1.0 : 1.0);
+    float widthScale = tip ? 0.0 : (fold ? float(v % 3u) - 1.0 : ((v & 1u) == 0u ? -1.0 : 1.0));
     float bladeWidth = w * (1.0 - t * taperRate);
 
     // main bending: smooth cubic arc from the wind
@@ -3820,6 +3837,13 @@ void main() {
     vec3 rel = vec3(xz.x - cam.x + halfW * widthDir.x + bendDir.x * arcH,
                     ground - cam.y + cos(arcAngle) * t * h + detailVertical * detailAtten,
                     xz.y - cam.z + halfW * widthDir.y + bendDir.y * arcH);
+    vec3 tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
+    // the fold (Jahrmann and Wimmer 2017): the midrib sinks behind the blade's upper side, less towards the tip, so that its
+    // two halves meet at about 110 degrees
+    vec3 foldN = normalize(cross(vec3(widthDir.x, 0.0, widthDir.y), tangent));
+    foldN = foldN.y < 0.0 ? -foldN : foldN;
+    if (fold && !tip && widthScale == 0.0)
+      rel -= foldN * (0.35 * bladeWidth * (1.0 - t));
 
     vec3 color = mix(baseColor, tipColor, t);
     color = mix(color, vec3(0.42, 0.36, 0.18) * (0.35 + 0.65 * t), dry);
@@ -3832,8 +3856,7 @@ void main() {
     // the blade's own surface (its random orientation, not the camera-facing quad): the normal of the bent blade,
     // rounded across its width (Wohllaib 2021); far away it tends to the average of the blades, the ground's normal
     vec3 bladeSide = vec3(mix(vec2(-bladeDir.y, bladeDir.x), ownSide, ownOrientation), 0.0).xzy;
-    vec3 tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
-    vec3 bladeN = normalize(cross(bladeSide, tangent) + bladeSide * (widthScale * 0.5));
+    vec3 bladeN = normalize(cross(bladeSide, tangent) + bladeSide * (widthScale * (fold ? 0.9 : 0.5)));
     bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
     v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), smoothstep(8.0, 40.0, d)));
     v_WorldPos[o] = cam + rel;
@@ -3842,7 +3865,17 @@ void main() {
   uint baseTri = slot * tpb;
   for (uint k = 0u; k != tpb; k++) {
     uint a = baseVertex + k;
-    gl_PrimitiveTriangleIndicesEXT[baseTri + k] = (k & 1u) == 0u ? uvec3(a, a + 1u, a + 2u) : uvec3(a + 1u, a, a + 2u);
+    uvec3 tri = (k & 1u) == 0u ? uvec3(a, a + 1u, a + 2u) : uvec3(a + 1u, a, a + 2u);
+    if (fold) {
+      // the two halves of a segment: 2 triangles each; the last segment: a triangle per half up to the tip
+      uint row = baseVertex + 3u * (k / 4u);
+      uint halfIndex = (k / 2u) & 1u;
+      bool last = k >= 4u * (S - 1u);
+      uint l = row + halfIndex;
+      tri = last ? uvec3(row + (k & 1u), row + (k & 1u) + 1u, baseVertex + 3u * S)
+                 : ((k & 1u) == 0u ? uvec3(l, l + 1u, l + 3u) : uvec3(l + 1u, l + 4u, l + 3u));
+    }
+    gl_PrimitiveTriangleIndicesEXT[baseTri + k] = tri;
 #ifdef COARSE_RATES
     gl_MeshPrimitivesEXT[baseTri + k].gl_PrimitiveShadingRateEXT = d > kCoarseGrassDist ? 5 : 0; // 2x2 or 1x1 (see the main pass)
 #endif
@@ -8959,8 +8992,8 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smPostFrag = createShader(codePostFS, lvk::Stage_Frag, "Shader Module: post (frag)");
   // the grass's mesh workgroups (vertices, triangles and invocations for as many blades of 1 segment as fit): as large as they
   // get in the depth passes, smaller in the main pass, whose vertices carry attributes
-  const char* kGrassMeshDepth = "#define GRASS_MESH_VERTICES 255\n#define GRASS_MESH_PRIMITIVES 180\n#define GRASS_MESH_THREADS 96\n";
-  const char* kGrassMeshMain = "#define GRASS_MESH_VERTICES 128\n#define GRASS_MESH_PRIMITIVES 90\n#define GRASS_MESH_THREADS 64\n";
+  const char* kGrassMeshDepth = "#define GRASS_MESH_VERTICES 255\n#define GRASS_MESH_PRIMITIVES 250\n#define GRASS_MESH_THREADS 96\n";
+  const char* kGrassMeshMain = "#define GRASS_MESH_VERTICES 128\n#define GRASS_MESH_PRIMITIVES 120\n#define GRASS_MESH_THREADS 64\n";
   lvk::Holder<lvk::ShaderModuleHandle> smGrassTask =
       createShaderVariant(kGrassMeshMain, codeGrassTask, lvk::Stage_Task, "Shader Module: grass (task)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassMesh =
