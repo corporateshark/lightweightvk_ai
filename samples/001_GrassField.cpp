@@ -100,6 +100,9 @@
 
 constexpr float kFieldSize = 20.0f;
 constexpr uint32_t kWindTexSize = 256;
+// the grass's motion (see codeGrassFieldCompute): a field of kGrassField^2 cells of kGrassFieldCell meters around the camera
+constexpr uint32_t kGrassField = 256;
+constexpr float kGrassFieldCell = 0.25f;
 constexpr uint32_t kMSAASamples = 4;
 constexpr lvk::Format kHDRFormat = lvk::Format_RGBA_F16; // the main pass: exposed scene radiance, compressed for the resolve
 constexpr uint32_t kBloomLevels = 6; // half resolution and below
@@ -3427,6 +3430,8 @@ layout(push_constant) uniform constants {
   float pixelAngle;      // main camera: angle covered by a pixel (radians)
   uvec2 camera;          // PerFrame of the main camera in the shadow pass (the shadows that fall into its view), or 0
   uvec2 occlusion;       // Occlusion: the previous frame's depth hides the tiles behind it (the camera's passes), or 0
+  ivec2 fieldOrigin;     // the grass's motion: the cell of its texel (0, 0) (see codeGrassFieldCompute)
+  uint texField;
   float baseDensity;     // blades per square meter beyond the near grass
 } pc;
 )";
@@ -3651,6 +3656,28 @@ taskPayloadSharedEXT GrassPayload payload;
 
 shared uint sVisible;
 
+layout (set = 0, binding = 0) uniform utexture2D kTextures2DU[];
+
+// the grass's motion at xz (see codeGrassFieldCompute): x = the displacement of the blade tips in the wind, y = the push
+// of the walker times its collision strength; bilinear (the cells are packed half floats). Out of the field: the wind
+mat2 grassMotion(vec2 xz) {
+  vec2 f = xz / kGrassFieldCell - 0.5 - vec2(pc.fieldOrigin);
+  vec2 i0 = floor(f);
+  vec2 fr = f - i0;
+  mat2 m = mat2(0.0);
+  for (int k = 0; k != 4; k++) {
+    ivec2 c = clamp(ivec2(i0) + ivec2(k & 1, k >> 1), ivec2(0), ivec2(kGrassField - 1u));
+    uvec4 s = texelFetch(nonuniformEXT(kTextures2DU[pc.texField]), c, 0);
+    float wk = ((k & 1) != 0 ? fr.x : 1.0 - fr.x) * ((k >> 1) != 0 ? fr.y : 1.0 - fr.y);
+    m[0] += wk * unpackHalf2x16(s.x);
+    m[1] += wk * unpackHalf2x16(s.z) * smoothstep(0.0, 0.3, uintBitsToFloat(s.w));
+  }
+  // the field ends at 32 m: the wind takes over before
+  vec2 fromCenter = abs(f + 0.5 - 0.5 * float(kGrassField)) * kGrassFieldCell;
+  float inField = 1.0 - smoothstep(24.0, 30.0, max(fromCenter.x, fromCenter.y));
+  return mat2(mix(sampleWind(pc.perFrame, xz), m[0], inField), m[1] * inField);
+}
+
 vec2 rand2(inout uvec2 state) {
   state = pcg2d(state ^ uvec2(0x9e3779b9u, 0x85ebca6bu));
   return vec2(state >> 8u) * (1.0 / 16777216.0);
@@ -3747,7 +3774,9 @@ void main() {
     return;
 
   // per-blade terms
-  vec2 windDisplacement = sampleWind(pc.perFrame, xz);
+  mat2 motion = grassMotion(xz);
+  vec2 windDisplacement = motion[0];
+  vec2 trodden = motion[1];
   // wind-alignment attenuation: blades facing into/away from wind bend less than blades perpendicular to it (Jahrmann-Wimmer)
   vec2 bladeDir = normalize(mix(vec2(cos(phase), sin(phase)), tuftOut, 0.75 * tuftWeight));
   float windLen = length(windDisplacement);
@@ -3822,7 +3851,7 @@ void main() {
     float detailAtten = t * t / stiffness;
 
     // arc-based bending: rest curvature + wind + lean + flutter, converted to an arc angle around the root
-    vec2 totalBendXZ = bladeDir * curvature + tuftOut * (0.6 * h * tuftSpread) + windDisplacement * bendFactor +
+    vec2 totalBendXZ = bladeDir * curvature + tuftOut * (0.6 * h * tuftSpread) + windDisplacement * bendFactor + trodden * (1.4 * h) +
                        vec2(lean * 0.3) * alignment +
                        vec2(detailLateral, detailLateral * 0.7) * detailAtten + viewBend;
     float bendMag = length(totalBendXZ);
@@ -4130,6 +4159,71 @@ void main() {
 // children follow the animated transformation of their parents (an implicit skeleton with one bone per segment). The
 // segments are sorted by level (a parent before its children): pass 1 is a dispatch per range of levels, each walking
 // up to the first ancestor of an earlier range and taking its transformation from there.
+// Compute shader: the grass's motion (Jahrmann and Wimmer 2017, Sec. 5), kept from frame to frame in a field of cells
+// around the camera (the blades themselves are not stored: they follow the cell they grow in). A cell's tip displacement
+// x is a damped spring pulled towards the wind (the recovery force): the gusts arrive late and overshoot. A walker at the
+// camera pushes the blades it steps on away from it (eq. 15): they lie down and their recovery is suppressed (eq. 3) by the
+// collision strength, which fades over a few seconds (eq. 2). The field scrolls with the camera: a cell is read from where
+// it was in the previous frame, a new one starts in the wind. RGBA32UI: x, its velocity and the push (half floats), the
+// collision strength (the bits of a float; integers: the packed halves are not flushed as denormals)
+const char* codeGrassFieldCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+%PER_FRAME%
+%WIND_FUNC%
+%CONSTS%
+layout (set = 0, binding = 0) uniform utexture2D kTextures2DU[];
+layout (set = 0, binding = 2, rgba32ui) uniform uimage2D kTextures2DInOutU[];
+
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  ivec2 origin;   // the cell of the texel (0, 0)
+  vec4 walker;    // xz, radius (meters), 1 or 0 (no walker)
+  ivec2 shift;    // origin - the previous origin: a texel's cell was at texel + shift
+  uint texPrev;
+  uint texOut;
+  float dt;
+  uint valid;     // 0: the previous field is not there
+} pc;
+
+void main() {
+  ivec2 i = ivec2(gl_GlobalInvocationID.xy);
+  if (any(greaterThanEqual(i, ivec2(kGrassField))))
+    return;
+  vec2 p = (vec2(pc.origin + i) + 0.5) * kGrassFieldCell;
+  vec2 w = sampleWind(pc.perFrame, p);
+  vec2 x = w, v = vec2(0.0), push = vec2(0.0);
+  float eta = 0.0;
+  ivec2 j = i + pc.shift;
+  if (pc.valid != 0u && all(greaterThanEqual(j, ivec2(0))) && all(lessThan(j, ivec2(kGrassField)))) {
+    uvec4 s = texelFetch(nonuniformEXT(kTextures2DU[pc.texPrev]), j, 0);
+    x = unpackHalf2x16(s.x);
+    v = unpackHalf2x16(s.y);
+    push = unpackHalf2x16(s.z);
+    eta = uintBitsToFloat(s.w);
+  }
+  // the walker: the blades under its feet are pushed away from it
+  vec2 d = p - pc.walker.xy;
+  if (pc.walker.w > 0.0 && dot(d, d) < pc.walker.z * pc.walker.z) {
+    push = length(d) > 1e-3 ? normalize(d) : vec2(1.0, 0.0);
+    eta = 1.0;
+  }
+  // the recovery: about 1.2 Hz, a third of the critical damping; a trodden blade barely recovers until its collision
+  // strength has faded (5 seconds)
+  const float omega = 2.0 * 3.14159265 * 1.2;
+  float k = omega * omega * max(1.0 - eta, 0.1);
+  float c = 2.0 * 0.3 * sqrt(k);
+  uint steps = uint(ceil(pc.dt * 240.0));
+  float h = pc.dt / float(max(steps, 1u));
+  for (uint n = 0u; n != steps; n++) {
+    v += (k * (w - x) - c * v) * h;
+    x += v * h;
+  }
+  eta = max(eta - pc.dt / 5.0, 0.0);
+  imageStore(kTextures2DInOutU[pc.texOut], i, uvec4(packHalf2x16(x), packHalf2x16(v), packHalf2x16(push), floatBitsToUint(eta)));
+}
+)";
+
 const char* codeTreeAnimCompute = R"(
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -6243,6 +6337,8 @@ struct GrassPushConstants {
   float pixelAngle;
   uint64_t camera;
   uint64_t occlusion;
+  glm::ivec2 fieldOrigin;
+  uint32_t texField;
   float baseDensity;
 };
 
@@ -6369,6 +6465,8 @@ static std::string makeShaderConstants(bool coarseRates) {
   addUint("kForestBoundsDim", (1u << (kTerrainLevels - 1)) >> kForestBoundsLevel);
   addUint("kImpostorFrames", kImpostorFrames);
   addFloat("kCoarseGrassDist", kCoarseGrassDist);
+  addUint("kGrassField", kGrassField);
+  addFloat("kGrassFieldCell", kGrassFieldCell);
   addFloat("kCoarseTerrainDist", kCoarseTerrainDist);
   addUint("kImpostorFrameRes", kImpostorFrameRes);
   return s + "#endif\n";
@@ -6811,7 +6909,7 @@ struct GpuStage {
   const char* passes[5];
 };
 const GpuStage kGpuStages[] = {
-    {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Tree animation", "Forest"}},
+    {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Grass motion", "Tree animation", "Forest"}},
     {"Lighting", ImVec4(1.0f, 0.85f, 0.3f, 1.0f), {"Terrain light", "Atmosphere LUTs", "Clouds"}},
     {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow near", "Shadow far"}},
     {"Depth, SSAO, Hi-Z", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO", "Hi-Z"}},
@@ -8895,6 +8993,14 @@ VULKAN_APP_MAIN {
 
   // Wind displacement texture (256x256 RGBA16F storage image)
   lvk::Holder<lvk::TextureHandle> windTexture = createStorageTexture({kWindTexSize, kWindTexSize}, lvk::Format_RGBA_F16, "Texture: wind");
+  // the grass's motion (see codeGrassFieldCompute): the previous frame's field and this one's, in turn
+  lvk::Holder<lvk::TextureHandle> grassField[] = {
+      createStorageTexture({kGrassField, kGrassField}, lvk::Format_RGBA_UI32, "Texture: grass motion 0"),
+      createStorageTexture({kGrassField, kGrassField}, lvk::Format_RGBA_UI32, "Texture: grass motion 1"),
+  };
+  uint32_t grassFieldFrame = 0;
+  glm::ivec2 grassFieldOrigin(0);
+  bool grassFieldValid = false;
 
   lvk::Holder<lvk::SamplerHandle> windSampler = ctx->createSampler({
       .wrapU = lvk::SamplerWrap_Repeat,
@@ -9035,6 +9141,7 @@ VULKAN_APP_MAIN {
 
   // Pipelines
   const ComputeProgram pipelineWind = createComputeProgram(codeWindCompute, "Pipeline: wind compute");
+  const ComputeProgram pipelineGrassField = createComputeProgram(codeGrassFieldCompute, "Pipeline: grass motion");
 
   const ComputeProgram pipelineTreeAnim = createComputeProgram(codeTreeAnimCompute, "Pipeline: tree animation compute");
 
@@ -10636,6 +10743,12 @@ VULKAN_APP_MAIN {
     if (!terrainNodesShadow.empty())
       buffer.cmdUpdateBuffer(bufTerrainNodesShadow, 0, terrainNodesShadow.size() * sizeof(TerrainNode), terrainNodesShadow.data());
 
+    // the grass's motion: this frame's field (see codeGrassFieldCompute)
+    const glm::ivec2 fieldOrigin =
+        glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kGrassFieldCell)) - glm::ivec2(kGrassField / 2);
+    const lvk::TextureHandle grassFieldPrev = grassField[grassFieldFrame & 1];
+    const lvk::TextureHandle grassFieldCur = grassField[(grassFieldFrame + 1) & 1];
+
     auto drawTerrain =
         [&](lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, lvk::BufferHandle nodes, uint32_t numNodes) {
           if (!numNodes)
@@ -10672,13 +10785,15 @@ VULKAN_APP_MAIN {
           .pixelAngle = 2.0f / (projMatrix[1][1] * float(height)),
           .camera = pass == 2 ? ctx->gpuAddress(bufPerFrame) : 0,
           .occlusion = pass == 2 ? 0 : ctx->gpuAddress(bufOcclusion),
+          .fieldOrigin = fieldOrigin,
+          .texField = grassFieldCur.index(),
           .baseDensity = grassDensity,
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
       buffer.cmdDrawMeshTasks({(gridSize * gridSize + 31) / 32, 1, 1});
     };
-    lvk::TextureHandle terrainTextures[] = {windTexture, texHeight, texHeightFar, texAttrib, texAttribFar};
+    lvk::TextureHandle terrainTextures[] = {windTexture, texHeight, texHeightFar, texAttrib, texAttribFar, grassFieldCur};
 
     // 1. Compute pass: generate wind texture
     {
@@ -10700,6 +10815,41 @@ VULKAN_APP_MAIN {
       buffer.cmdDispatch(numGroups(kWindTexSize, kWindTexSize, 16), {.storageImages = {lvk::TextureHandle(windTexture)}});
     }
     markPass("Wind");
+
+    // 1b. Compute pass: the grass's motion, from the previous frame's (a walker at the camera when it is at eye level, not
+    // flying by)
+    {
+      const glm::ivec2 shift = fieldOrigin - grassFieldOrigin;
+      const bool walking = !flyby.active && cameraPos.y - groundHeight(cameraPos.x, cameraPos.z) < 3.0f;
+      const bool valid = grassFieldValid && abs(shift.x) < int(kGrassField) && abs(shift.y) < int(kGrassField);
+      const struct {
+        uint64_t perFrame;
+        glm::ivec2 origin;
+        vec4 walker; // (at 16 bytes, as in GLSL)
+        glm::ivec2 shift;
+        uint32_t texPrev;
+        uint32_t texOut;
+        float dt;
+        uint32_t valid;
+      } pc = {
+          .perFrame = ctx->gpuAddress(bufPerFrame),
+          .origin = fieldOrigin,
+          .walker = vec4(cameraPos.x, cameraPos.z, 0.45f, walking ? 1.0f : 0.0f),
+          .shift = shift,
+          .texPrev = grassFieldPrev.index(),
+          .texOut = grassFieldCur.index(),
+          .dt = std::min(deltaSeconds, 0.1f),
+          .valid = valid ? 1u : 0u,
+      };
+      buffer.cmdBindComputePipeline(pipelineGrassField);
+      buffer.cmdPushConstants(pc);
+      lvk::TextureHandle fieldSampled[] = {grassFieldPrev, windTexture};
+      buffer.cmdDispatch(numGroups(kGrassField, kGrassField, 16), {.sampledImages = fieldSampled, .storageImages = {grassFieldCur}});
+      grassFieldOrigin = fieldOrigin;
+      grassFieldValid = true;
+      grassFieldFrame++;
+    }
+    markPass("Grass motion");
 
     // 2. Compute pass: hierarchical tree animation (pass 0: per-segment bends, pass 1: accumulate the ancestors), for all
     // animation slots, and the poses of the variants; the pose after them stays zero (the rest pose)
@@ -11282,6 +11432,7 @@ VULKAN_APP_MAIN {
       };
       lvk::TextureHandle sampled[] = {
           windTexture,
+          grassFieldCur,
           ssaoEnabled ? lvk::TextureHandle(ssaoBlurred) : lvk::TextureHandle(whiteTex),
           texHeight,
           texHeightFar,
