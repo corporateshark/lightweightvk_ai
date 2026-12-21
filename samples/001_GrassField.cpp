@@ -3840,20 +3840,19 @@ void main() {
   float season = pc.perFrame.season;
   float dry = max(smoothstep(2.9, 3.7, season), 1.0 - smoothstep(0.6, 1.4, season)) * (0.4 + 0.4 * cv);
 
+  // a row of 2 vertices across (3: the midrib between them) per segment, then the tip: all but the offset across the blade
+  // is computed once per row
   uint baseVertex = slot * vpb;
-  for (uint v = 0u; v != vpb; v++) {
-    // a row of 2 vertices across (3: the midrib between them) per segment, then the tip
-    uint across = fold ? 3u : 2u;
-    uint segment = v / across;
-    bool tip = v == across * S;
-    float t = tip ? 1.0 : float(segment) / float(S); // 0 at the base, 1 at the tip
-    float widthScale = tip ? 0.0 : (fold ? float(v % 3u) - 1.0 : ((v & 1u) == 0u ? -1.0 : 1.0));
+  uint across = fold ? 3u : 2u;
+  for (uint r = 0u; r <= S; r++) {
+    bool tip = r == S;
+    float t = float(r) / float(S); // 0 at the base, 1 at the tip
     float bladeWidth = w * (1.0 - taper * pow(t, taperPower));
 
     // main bending: smooth cubic arc from the wind
     float bendFactor = t * t * t * alignment / stiffness;
     // detail flutter: 4 smooth triangle waves at different frequencies (Crysis)
-    float vtxPhase = float(segment) * 0.37 * 3.0 / float(S) + objPhase;
+    float vtxPhase = float(r) * 0.37 * 3.0 / float(S) + objPhase;
     vec4 waves = abs(fract((vec4(vtxPhase, objPhase, vtxPhase, objPhase) + time) * vec4(1.975, 0.793, 0.375, 0.193)) * 2.0 - 1.0);
     waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0;
     float detailLateral = (waves.x + waves.y) * 0.015;
@@ -3868,38 +3867,46 @@ void main() {
     float arcAngle = clamp(bendMag / max(h, 0.01), 0.0, 1.3) * t;
     vec2 bendDir = bendMag > 0.001 ? totalBendXZ / bendMag : vec2(1.0, 0.0);
     float arcH = sin(arcAngle) * t * h;
-    float halfW = widthScale * bladeWidth * 0.5;
     float ct = cos(twist * t), st = sin(twist * t);
     vec2 ownSide = vec2(ct * side.x - st * side.y, st * side.x + ct * side.y);
     vec2 widthDir = normalize(mix(camRightXZ, normalize(mix(ownSide, camRightXZ, 0.35)), ownOrientation));
 
-    vec3 rel = vec3(xz.x - cam.x + halfW * widthDir.x + bendDir.x * arcH,
-                    ground - cam.y + cos(arcAngle) * t * h + detailVertical * detailAtten,
-                    xz.y - cam.z + halfW * widthDir.y + bendDir.y * arcH);
+    vec3 center = vec3(xz.x - cam.x + bendDir.x * arcH,
+                       ground - cam.y + cos(arcAngle) * t * h + detailVertical * detailAtten,
+                       xz.y - cam.z + bendDir.y * arcH);
     vec3 tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
     // the fold (Jahrmann and Wimmer 2017): the midrib sinks behind the blade's upper side, less towards the tip, so that its
     // two halves meet at about 110 degrees
     vec3 foldN = normalize(cross(vec3(widthDir.x, 0.0, widthDir.y), tangent));
     foldN = foldN.y < 0.0 ? -foldN : foldN;
-    if (fold && !tip && widthScale == 0.0)
-      rel -= foldN * (0.35 * bladeWidth * (1.0 - t));
 
     vec3 color = mix(baseColor, tipColor, t);
     color = mix(color, vec3(0.42, 0.36, 0.18) * (0.35 + 0.65 * t), dry);
     color = mix(color, vec3(0.80, 0.84, 0.90), pc.perFrame.snow * smoothstep(0.2, 1.0, t) * 0.75);
-
-    uint o = baseVertex + v;
-    v_Color[o] = color;
-    v_Height[o] = t; // the height in the canopy
-    v_BendAmount[o] = windLen * bendFactor;
     // the blade's own surface (its random orientation, not the camera-facing quad): the normal of the bent blade,
     // rounded across its width (Wohllaib 2021); far away it tends to the average of the blades, the ground's normal
     vec3 bladeSide = vec3(mix(vec2(-bladeDir.y, bladeDir.x), ownSide, ownOrientation), 0.0).xzy;
-    vec3 bladeN = normalize(cross(bladeSide, tangent) + bladeSide * (widthScale * (fold ? 0.9 : 0.5)));
-    bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
-    v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), smoothstep(8.0, 40.0, d)));
-    v_WorldPos[o] = cam + rel;
-    gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
+    vec3 sideN = cross(bladeSide, tangent);
+    float toGround = smoothstep(8.0, 40.0, d);
+
+    uint n = tip ? 1u : across;
+    for (uint j = 0u; j != n; j++) {
+      float widthScale = tip ? 0.0 : (fold ? float(j) - 1.0 : (j == 0u ? -1.0 : 1.0));
+      float halfW = widthScale * bladeWidth * 0.5;
+      vec3 rel = center + vec3(halfW * widthDir.x, 0.0, halfW * widthDir.y);
+      if (fold && !tip && j == 1u)
+        rel -= foldN * (0.35 * bladeWidth * (1.0 - t));
+      vec3 bladeN = normalize(sideN + bladeSide * (widthScale * (fold ? 0.9 : 0.5)));
+      bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
+
+      uint o = baseVertex + r * across + j;
+      v_Color[o] = color;
+      v_Height[o] = t; // the height in the canopy
+      v_BendAmount[o] = windLen * bendFactor;
+      v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), toGround));
+      v_WorldPos[o] = cam + rel;
+      gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
+    }
   }
   uint baseTri = slot * tpb;
   for (uint k = 0u; k != tpb; k++) {
