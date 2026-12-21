@@ -235,6 +235,12 @@ vec3 evalSkyRadiance(SkyLight s, vec3 n, float roughness) {
             s.sh[8].rgb * (0.546274 * (n.x * n.x - n.y * n.y))) * b2;
   return max(e, vec3(0.0));
 }
+
+// the mean radiance all around (the sky and the ground): what the air scatters under a rain's cloud deck, which the
+// sunlight only crosses diffused
+vec3 meanSkyRadiance(SkyLight s) {
+  return (evalSkyLight(s, vec3(0.0, 1.0, 0.0)) + evalSkyLight(s, vec3(0.0, -1.0, 0.0))) / (2.0 * 3.14159265);
+}
 #endif
 )";
 
@@ -254,7 +260,9 @@ layout(std430, buffer_reference) buffer Clouds {
   uint texCloud;      // the clouds seen by the camera (half resolution): rgb = scattered light, a = transmittance
   uint texCloudDepth; // r = distance to the clouds (km)
   uint sampClamp;
-  uint pad;
+  uint texPanorama;   // the clouds all around (equirectangular, see the sky light), or ~0u: rgb = scattered light, a = transmittance
+  float overcast;     // [0..1] the rain's cloud deck: the light beneath it is dimmer and greyer
+  uint pad[2];
 };
 #endif
 )";
@@ -316,6 +324,11 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texShadowFar;        // the far shadow cascade: the trees only (the terrain shadows itself through texTerrainShadow)
   float shadowFloor;        // the lowest ground around the near shadow box (camera-relative): the shadows end there
   uint texLeafAtlas;        // the leaf outlines (see codeLeafAtlasCompute)
+  // rain (see the weather): the surfaces lag behind it, wet within a minute, dry in a few
+  float rain;               // [0..1] how hard it rains
+  float wetness;            // [0..1] how wet the surfaces are
+  float puddles;            // [0..1] how much water stands in the hollows
+  uint pad;
 };
 )";
 
@@ -985,6 +998,23 @@ float fbmValue(vec2 p, int octaves) {
   }
   return s;
 }
+
+// the water standing on the ground after rain [0..1]: in the hollows (curvature > 0) of flat, wet ground (the topographic
+// wetness index) and in the dips of its microrelief, three scales of it: where the water gathers (~30 m), the puddles
+// (~9 m), the small ones and the ragged shores (~2.5 m, faded out below the pixel footprint); a few large puddles among
+// many small ones. level [0..1] rises with the rain. The shore widens with the footprint: far away, the puddles smaller
+// than a pixel blend into the ground instead of flickering
+float puddleShare(vec2 p, float wetIndex, float slope, float curvature, float level, float footprint) {
+  if (level <= 0.0)
+    return 0.0;
+  float flatGround = 1.0 - smoothstep(0.02, 0.06, slope);
+  if (flatGround <= 0.0)
+    return 0.0;
+  float dips = 0.45 * noised(p * 0.035 + vec2(-4.7, 2.3)).x + 0.35 * noised(p * 0.11).x +
+               0.2 * noised(p * 0.4 + vec2(3.1, 7.7)).x * (1.0 - smoothstep(0.5, 2.0, footprint));
+  float depth = level * (0.25 * wetIndex + max(curvature, 0.0)) + 0.45 * dips - 0.24;
+  return flatGround * smoothstep(0.0, 0.06 + 0.08 * footprint, depth);
+}
 #endif
 )";
 
@@ -1573,6 +1603,97 @@ float windGust(vec2 p) {
   return clamp(strength * 1.2 * (0.6 + 0.8 * fronts), 0.0, 1.0);
 }
 
+// the rain on a puddle: the slope of its surface (a bump map). The rings of the drops: four offset grids of 25 cm cells,
+// a drop in a cell every ~0.8 s (fewer in lighter rain), its ring spreading out to ~20 cm across, slowing down, a train
+// of ~3 cm waves that fades. Between them the chop of the smaller drops (two layers of noise drifting apart, ~8 and ~4 cm
+// waves), reaching further. Both gone once smaller than a few pixels
+vec2 rainRipples(vec2 p, float t, float rain, float footprint) {
+  vec2 slope = vec2(0.0);
+  float rings = (1.0 - smoothstep(0.006, 0.025, footprint)) * rain;
+  if (rings > 0.0) {
+    for (int layer = 0; layer != 4; layer++) {
+      vec2 q = p * 4.0 + float(layer) * vec2(0.37, 0.71);
+      vec2 corner = floor(q);
+      ivec2 cell = ivec2(corner) + ivec2(layer * 7919, layer * 3571);
+      float h0 = hashCell(cell);
+      float h1 = hashCell(cell + ivec2(0, 104729));
+      float phase = t * 1.25 + 7.0 * h0 + 3.0 * h1;
+      if (fract(h1 * 17.3 + floor(phase) * 0.618) > rain)
+        continue; // no drop in this cell this time
+      float age = fract(phase); // since the drop fell
+      vec2 d = q - (corner + 0.3 + 0.4 * vec2(h0, h1)); // in cells
+      float r = length(d);
+      float x = r - 0.4 * sqrt(age); // behind the front
+      slope += d / max(r, 1e-4) * (sin(x * 55.0) * exp(-x * x * 120.0) * (1.0 - age) * (1.0 - age));
+    }
+    slope *= 0.6 * rings;
+  }
+  float chop = (1.0 - smoothstep(0.01, 0.04, footprint)) * rain;
+  if (chop > 0.0)
+    slope += (0.024 * noised(p * 12.0 + vec2(1.7, 0.9) * t).yz + 0.025 * noised(p * 25.0 + vec2(-2.3, 1.1) * t).yz) * chop;
+  return slope;
+}
+
+// the sky's radiance in a direction from p: the sky-view LUT behind the clouds of the panorama
+vec3 skyRadiance(vec3 p, vec3 dir) {
+  float r = cameraRadius(p);
+  bool hitsGround = raySphere(vec3(0.0, r, 0.0), dir, kRb) > 0.0;
+  vec3 sunDir = normalize(pc.perFrame.lightDir.xyz);
+  vec2 dirH = dir.xz / max(length(dir.xz), 1e-5);
+  vec2 sunH = sunDir.xz / max(length(sunDir.xz), 1e-5);
+  vec3 L = sampleLut(pc.perFrame.texSkyView, pc.perFrame.sampAtmosphere, skyViewUv(hitsGround, dir.y, dot(dirH, sunH), r));
+  Clouds c = pc.perFrame.clouds;
+  if (c.texPanorama != ~0u) {
+    vec2 uv = vec2(atan(dir.z, dir.x) / (2.0 * PI) + 0.5, acos(clamp(dir.y, -1.0, 1.0)) / PI);
+    vec4 cloud = textureBindless2DLod(c.texPanorama, c.sampClamp, uv, 0.0);
+    L = L * cloud.a + cloud.rgb;
+  }
+  return L;
+}
+
+// the mirror image in a puddle along R: the grass on its banks, the forest canopy and the hills (the heightfield, marched
+// out to ~7 km, fading into the haze) in front of the sky. site = the puddle's wetness index, slope, curvature and pixel
+// footprint: the banks nearby are where the water ends (see puddleShare())
+// how far the reflected ray at distance t is below the banks' top (> 0: it hit them); cover = the forest cover there
+float underBanks(vec3 p, vec3 R, float t, float ground0, vec4 site, out float cover) {
+  vec3 q = p + R * t;
+  vec2 lod = terrainLod(0.05 * t);
+  float ground = terrainMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, pc.perFrame.sampTerrain, q.xz, lod).r;
+  cover = terrainMap(pc.perFrame.texAttrib, pc.perFrame.texAttribFar, pc.perFrame.sampTerrain, q.xz, lod).g;
+  float blades = t < 6.0 ? 0.2 * (1.0 - cover) * (1.0 - puddleShare(q.xz, site.x, site.y, site.z, pc.perFrame.puddles, site.w)) : 0.0;
+  // the water is level: the hollow it fills does not rise around it, the hills further away do
+  return (ground - ground0) * smoothstep(10.0, 30.0, t) + max(18.0 * cover, blades) - 0.002 * t - (q.y - p.y);
+}
+
+vec3 puddleReflection(vec3 p, vec3 R, vec4 site) {
+  R = normalize(vec3(R.x, max(R.y, 0.01), R.z));
+  vec3 sky = skyRadiance(p, R);
+  float ground0 = terrainMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, pc.perFrame.sampTerrain, p.xz, vec2(0.0)).r;
+  float t = 1.0;
+  float cover;
+  for (int i = 0; i != 24; i++) {
+    float t0 = t;
+    t *= 1.45;
+    if (underBanks(p, R, t, ground0, site, cover) > 0.0) {
+      // where the ray meets them: a few halvings of the step (no staircase along their edges)
+      for (int k = 0; k != 3; k++) {
+        float mid = 0.5 * (t0 + t);
+        if (underBanks(p, R, mid, ground0, site, cover) > 0.0)
+          t = mid;
+        else
+          t0 = mid;
+      }
+      vec3 q = p + R * t;
+      // a dark wet meadow or the darker crowns, lit from above
+      vec3 albedo = mix(vec3(0.045, 0.065, 0.02), vec3(0.02, 0.03, 0.012), smoothstep(0.1, 0.5, cover));
+      vec3 L = normalize(pc.perFrame.lightDir.xyz);
+      vec3 bank = albedo / PI * (skyIrradiance(vec3(0.0, 1.0, 0.0)) + sunIrradiance(q) * max(L.y, 0.0));
+      return mix(bank, sky, 1.0 - exp(-t / 5000.0));
+    }
+  }
+  return sky;
+}
+
 void main() {
   vec2 xz = v_WorldPos.xz;
   float footprint = max(length(dFdx(v_WorldPos)), length(dFdy(v_WorldPos))); // world-space size of a pixel
@@ -1665,6 +1786,9 @@ void main() {
   // vegetation (the grass beyond its range, the forest floor) is lit like the grass: blades facing all directions, light
   // transmitted through the ones lit from behind; it is no mirror either
   float vegetation = (1.0 - rockAmount) * (1.0 - snowCover);
+  // rain: water stands in the hollows (the grass thins out in it, see grassCover()), a smooth mirror of the sky
+  float puddle = puddleShare(xz, wet, slope, curvature, pc.perFrame.puddles, footprint) * (1.0 - snowCover);
+  vegetation *= 1.0 - puddle;
   // a canopy of blades: from above, the darker bases and the ground between them; at grazing angles, the tips. The wind
   // bends them over in waves, showing their paler sides (and a sheen)
   float grass = vegetation * meadowShare;
@@ -1672,12 +1796,35 @@ void main() {
   float gust = grass > 0.0 ? grass * windGust(xz) : 0.0;
   a *= mix(1.0, mix(0.8, 1.12, smoothstep(0.3, 0.95, grazing)) * (1.0 + 0.3 * gust), grass);
   a = mix(a, a * vec3(1.05, 1.03, 0.85) + vec3(0.004, 0.004, 0.0), grass * smoothstep(0.5, 0.95, grazing)); // yellower tips
+  // the wet ground (less of the rain gets through the canopy): soil soaks it up, the blades and the rock get a film
+  float wetGround = pc.perFrame.wetness * (1.0 - 0.6 * forest) * (1.0 - snowCover);
+  a = wetAlbedo(a, wetGround, mix(mix(0.9, 0.3, grass), 0.4, rockAmount));
+  roughness = wetRoughness(roughness, wetGround);
+  if (puddle > 0.0) {
+    vec2 ripple = rainRipples(xz, pc.perFrame.time, pc.perFrame.rain, footprint);
+    N = normalize(mix(N, normalize(vec3(-ripple.x, 1.0, -ripple.y)), puddle));
+    a *= 1.0 - 0.5 * puddle; // the soaked ground under the water
+  }
   // (the blades stand upright on a slope: its shading is softened, though less than a flat leaf layer's would be)
   float diffuse = mix(max(dot(N, L), 0.0), max(0.0, (dot(N, L) + 0.15) / 1.15), vegetation);
   float trans = vegetation * (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0));
   float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25 + 0.5 * gust, vegetation);
   vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * skyIrradiance(N) * multiBounceAO(ao, a)) / PI +
                E * specular + skySpecular(N, V, roughness, 0.03, ao) * mix(1.0, 0.25, vegetation);
+  if (puddle > 0.0) {
+    // the water's surface (n = 1.33): a sharp mirror, more so at grazing angles, over the ground seen through it
+    // beyond the rings' reach the rain still roughens it: a dimmer mirror at grazing angles (Schlick with the roughness)
+    float agitated = 0.5 * pc.perFrame.rain * smoothstep(0.003, 0.03, footprint);
+    float F = 0.02 + (1.0 - agitated - 0.02) * pow(1.0 - max(dot(N, V), 0.0), 5.0);
+    // far away the rain-roughened water shows the sky alone, not worth the march
+    vec3 R = reflect(-V, N);
+    float far = smoothstep(0.03, 0.06, footprint);
+    vec3 mirror = far > 0.0 ? skyRadiance(v_WorldPos, normalize(vec3(R.x, max(R.y, 0.01), R.z))) : vec3(0.0);
+    if (far < 1.0)
+      mirror = mix(puddleReflection(v_WorldPos, R, vec4(wet, slope, curvature, footprint)), mirror, far);
+    vec3 water = color * (1.0 - F) + F * mirror + E * specularGGX(N, V, L, 0.05, 0.02);
+    color = mix(color, water, puddle);
+  }
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
 )";
@@ -1943,6 +2090,7 @@ const char* codeSkyViewLutCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
 %BINDLESS%
+%SKY_LIGHT%
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
 layout(push_constant) uniform constants {
@@ -1954,6 +2102,8 @@ layout(push_constant) uniform constants {
   uint texMultiScat;
   uint samp;
   float haze;
+  float overcast; // see Clouds
+  SkyLight skyLight;
 } pc;
 
 #define ATMOSPHERE_HAZE pc.haze
@@ -1990,6 +2140,7 @@ void main() {
   vec3 L = vec3(0.0);
   vec3 T = vec3(1.0);
   integrateSegment(ro, rd, 0.0, atmosphereRayLength(ro, rd), 32, sunDir, pc.texTransmittance, pc.texMultiScat, pc.samp, L, T);
+  L = mix(L, meanSkyRadiance(pc.skyLight) * (1.0 - T), pc.overcast);
   imageStore(kTextures2DInOut[pc.texOut], xy, vec4(L, 1.0));
 }
 )";
@@ -2004,6 +2155,7 @@ layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout (set = 0, binding = 2, rgba16f) uniform image3D kTextures3DInOut[];
 layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
 
+%SKY_LIGHT%
 %CLOUD_PARAMS%
 
 layout(push_constant) uniform constants {
@@ -2023,6 +2175,7 @@ layout(push_constant) uniform constants {
   uint sampTerrain;
   float haze;
   Clouds clouds;
+  SkyLight skyLight;
 } pc;
 
 #define ATMOSPHERE_HAZE pc.haze
@@ -2058,6 +2211,7 @@ void main() {
   vec3 L = vec3(0.0);   // shadowed
   vec3 Lun = vec3(0.0); // without the terrain shadows
   vec3 T = vec3(1.0);
+  vec3 overcastLight = meanSkyRadiance(pc.skyLight);
   float t0 = 0.0;
   for (uint z = 0u; z < kAerialLutSize; z++) {
     float s = (float(z) + 0.5) / float(kAerialLutSize);
@@ -2074,12 +2228,13 @@ void main() {
         vec3 sunT = sampleLut(pc.texTransmittance, pc.samp, transmittanceUv(r, sunCos));
         float earthShadow = raySphere(p, sunDir, kRb) > 0.0 ? 0.0 : 1.0;
         vec3 ms = sampleLut(pc.texMultiScat, pc.samp, multiScatUv(r, sunCos));
-        vec3 sun = earthShadow * sunT * (m.scatR * pR + m.scatM * pM);
-        vec3 ambient = ms * (m.scatR + m.scatM);
+        Clouds clouds = pc.clouds;
+        // no sunlight under a rain's deck, also beyond the cloud shadow map
+        vec3 sun = earthShadow * sunT * (m.scatR * pR + m.scatM * pM) * (1.0 - clouds.overcast);
+        vec3 ambient = mix(ms, overcastLight, clouds.overcast) * (m.scatR + m.scatM);
         vec3 sampleT = exp(-m.ext * dt);
         vec3 w = T * (1.0 - sampleT) / m.ext;
         vec3 pw = pc.cameraPos.xyz + rd * (t * 1000.0);
-        Clouds clouds = pc.clouds;
         L += w * (sun * sunVisibility(pw) * cloudShadow(clouds, pw, sunDir) + ambient);
         Lun += w * (sun + ambient);
         T *= sampleT;
@@ -2125,6 +2280,16 @@ vec2 cloudWeather(Clouds c, vec2 xz) {
   return vec2(cov, clamp(m.r * 1.6 - 0.35 + c.layer.z * 0.4, 0.0, 1.0));
 }
 
+// where a rain's deck has spread [0..1]: patches of tens of km that grow with the overcast and join up (one smooth noise
+// decides where first), so the sky clouds over front by front
+float cloudDeck(Clouds c, vec2 xz) {
+  if (c.overcast <= 0.0)
+    return 0.0;
+  vec2 q = (xz + c.wind.xy * 0.3) / kCloudWeatherPeriod;
+  float field = cloudNoise(c.texShape, c.sampRepeat, vec3(q.y * 1.3 + 0.4, 0.21, q.x * 1.3 + 0.7)).g;
+  return smoothstep(0.0, 0.15, 1.3 * c.overcast - field);
+}
+
 // flat bases at the condensation level; above, a dome: the stronger the updraft (the shape noise), the higher it climbs,
 // so every cloud grows as tall as it is strong, its tops rounded, up to a height set by the weather
 float cloudProfile(float h, float tall) {
@@ -2142,7 +2307,9 @@ float cloudShape(Clouds c, vec3 p, float h, vec2 weather) {
   vec4 n = cloudNoise(c.texShape, c.sampRepeat, vec3(p.x + c.wind.x, p.y + c.wind.z, p.z + c.wind.y) / kCloudShapePeriod);
   float fbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
   float base = cloudRemap(n.r, fbm - 1.0, 1.0, 0.0, 1.0);
-  return clamp(cloudRemap(base * profile, 1.0 - weather.x, 1.0, 0.0, 1.0), 0.0, 1.0) * weather.x;
+  float shape = clamp(cloudRemap(base * profile, 1.0 - weather.x, 1.0, 0.0, 1.0), 0.0, 1.0) * weather.x;
+  // a rain's deck: no gaps (and no detail, see cloudDetail())
+  return c.overcast > 0.0 ? max(shape, 0.6 * cloudDeck(c, p.xz) * profile) : shape;
 }
 
 // the mean erosion of cloudDetail(): the density without the detail, density() and verticalDepth()
@@ -2166,6 +2333,9 @@ float cloudDetail(Clouds c, vec3 p, float h, float shape) {
   float puffs = clamp(h * 6.0, 0.0, 1.0);
   // the billows push the boundary out and in about the same mean (the clouds keep their size)
   float erosion = mix(fbm * 0.4, 0.2 + (0.5 - billow) * 0.5 + (0.5 - fbm) * 0.1, puffs);
+  // a rain's deck is smooth: the small noise repeats every 800 m, eroded evenly over a whole sky it shows a pattern
+  if (c.overcast > 0.0)
+    erosion *= 1.0 - cloudDeck(c, p.xz);
   // droplets fill a cloud evenly: the density rises steeply at the edges
   return clamp(cloudRemap(shape, erosion, 1.0, 0.0, 1.0) * 6.0, 0.0, 1.0);
 }
@@ -2381,6 +2551,16 @@ vec3 leafTransmission(vec3 aT, float NdotL, vec3 L, vec3 V) {
   return aT * max(-NdotL, 0.0) * (0.7 + 0.3 * lobe);
 }
 
+// rain (Lagarde 2013, "Water drop 3b: physically based wet surfaces"): water fills the pores of a surface (soil, bark:
+// porosity ~1) and darkens it, a film of water over it makes it glossier
+vec3 wetAlbedo(vec3 a, float wet, float porosity) {
+  return a * mix(1.0, 0.35, wet * porosity);
+}
+
+float wetRoughness(float roughness, float wet) {
+  return mix(roughness, 0.12, 0.8 * wet);
+}
+
 // the air between the camera and a distance along the pixel's ray: the light it scatters towards the camera and its
 // transmittance; extrapolated beyond the last slice
 void airInFront(vec2 uv, float distKm, out vec3 inscatter, out vec3 T) {
@@ -2441,7 +2621,7 @@ layout(std430, buffer_reference) writeonly buffer SkyLightOut {
 
 layout(push_constant) uniform constants {
   vec4 sunDir;       // xyz = world direction towards the sun, w = camera radius (km)
-  vec4 groundAlbedo; // average albedo of the landscape
+  vec4 groundAlbedo; // rgb = average albedo of the landscape, w = the share of the sunlight reaching it through the clouds
   SkyLightOut result;
   uint texSkyView;
   uint texTransmittance;
@@ -2517,7 +2697,7 @@ void main() {
   }
   // the ground: lit by the sun and the sky, a Lambertian reflector
   vec3 sunT = sampleLut(pc.texTransmittance, pc.samp, transmittanceUv(r, sunDir.y));
-  vec3 Lg = pc.groundAlbedo.rgb / PI * (sunT * max(sunDir.y, 0.0) + sUp[0]);
+  vec3 Lg = pc.groundAlbedo.rgb / PI * (sunT * (max(sunDir.y, 0.0) * pc.groundAlbedo.w) + sUp[0]);
   for (uint i = t; i < kDirs; i += 256u) {
     vec3 d = direction(i);
     if (raySphere(ro, d, kRb) > 0.0) {
@@ -3042,14 +3222,23 @@ void main() {
           vec3 E = sunAt(pp, sunDir);
           float mu0 = max(dot(sunDir, pp) / length(pp), 0.0);
           vec3 sun = E * (phase0 * exp(-tau) + sunMultiple(tau, tauUp, tauDown, mu0));
+          // a rain's deck is deeper than the marches above reach: the sunlight comes through it diffused (two-stream,
+          // g = 0.85: the diffuse transmission of the cloud above), white (the sunlight above the haze)
+          if (c.overcast > 0.0) {
+            float above = min(0.5 * c.layer.w * max(c.layer.y - alt, 0.0), 60.0);
+            float white = dot(E, vec3(0.2126, 0.7152, 0.0722));
+            sun = mix(sun, vec3(white * (mu0 / PI) / (1.0 + 0.11 * above)), cloudDeck(c, p.xz));
+          }
           vec3 ambient = skyAbove * skyShare(tauUp, tauDown) + skyBelow * skyShare(tauDown, tauUp);
           vec3 S = sigma * (sun + ambient); // the albedo of the droplets is ~1
           float Ts = exp(-sigma * dt);
           L += T * (S - S * Ts) / sigma;
           tSum += T * (1.0 - Ts) * ts;
           T *= Ts;
-          if (T < 0.004)
+          if (T < 0.004) {
+            T = 0.0; // opaque: the sun's disk must not shine through what is left
             break;
+          }
         }
       }
       t += dt;
@@ -3405,7 +3594,7 @@ void main() {
       vec3 limb = pow(vec3(max(mu, 1e-4)), kAlpha) * (kAlpha + 2.0) * 0.5; // normalized: the disk's mean is 1
       float edge = 1.0 - smoothstep(1.0 - 0.15, 1.0, a);
       vec3 sunT = sampleLut(pc.perFrame.texTransmittance, pc.perFrame.sampAtmosphere, transmittanceUv(r, sunDir.y));
-      L += sunT * edge * limb / (PI * kSunRadius * kSunRadius);
+      L += sunT * edge * limb / (PI * kSunRadius * kSunRadius) * (1.0 - pc.perFrame.clouds.overcast); // no disk under the deck
     }
   }
   L = cloudsInFront(L, gl_FragCoord.xy * pc.perFrame.viewport.zw);
@@ -3495,6 +3684,7 @@ vec2 grassCover(vec2 p, float h) {
   cover *= clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
   cover *= 1.0 - terrainFarBlend(p);
   cover *= 1.0 - 0.5 * pc.perFrame.snow; // seasonal snow buries the short grass
+  cover *= 1.0 - puddleShare(p, wet, slope, curvature, pc.perFrame.puddles, 0.0); // the water of the puddles
   // sparse and short under a dense canopy, tall and lush where it is wet, shorter on dry ground
   float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x) * mix(0.8, 1.25, wet);
   heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
@@ -3957,7 +4147,7 @@ void main() {
   if (dot(N, V) < 0.0 && dist < 40.0)
     N = -N;
   float NdotL = dot(N, L);
-  vec3 a = linearAlbedo(v_Color);
+  vec3 a = wetAlbedo(linearAlbedo(v_Color), pc.perFrame.wetness, 0.2);
   vec3 aT = a * kLeafTransmission;
 
   // the canopy: the blades above shade the ones below (Beer-Lambert in a turbid medium of randomly oriented blades,
@@ -3983,7 +4173,7 @@ void main() {
   // sky seen in reflection is behind the blades around: the canopy's gap fraction along the reflected direction
   vec3 R = reflect(-V, N);
   float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyVisibility(v_WorldPos, 4.0);
-  float roughness = mix(0.4, 0.7, smoothstep(8.0, 40.0, dist));
+  float roughness = wetRoughness(mix(0.4, 0.7, smoothstep(8.0, 40.0, dist)), pc.perFrame.wetness);
   float sheen = 1.0 - smoothstep(8.0, 30.0, dist);
   vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
                E * specularGGX(N, V, L, roughness, 0.04) * sheen + skySpecular(N, V, roughness, 0.04, 1.0) * specGap;
@@ -4238,6 +4428,87 @@ void main() {
   }
   eta = max(eta - pc.dt / 5.0, 0.0);
   imageStore(kTextures2DInOutU[pc.texOut], i, uvec4(packHalf2x16(x), packHalf2x16(v), packHalf2x16(push), floatBitsToUint(eta)));
+}
+)";
+
+// Rain: streaks of falling drops in a box around the camera, drawn over the scene (depth tested, blended). Each drop falls
+// through the box forever, wrapping around it: the drops stay put in the world as the camera moves. A drop is blurred
+// along its path relative to the camera over a frame (a streak), drawn at least a pixel wide, fainter as it is widened.
+// The streaks of consecutive frames join up, so the eye cannot pair a drop with another one above it (and see it rise).
+// The rain stays put in the world up to a running pace; a faster camera carries it along (no drops rushing at the lens)
+const char* codeRainPC = R"(
+layout(push_constant) uniform constants {
+  vec4 fall;   // xyz = velocity of the drops (m/s), w = exposure (s): a frame
+  vec4 box;    // xyz = size of the box (m), w = opacity of a streak
+  vec4 motion; // xyz = the camera's velocity relative to the rain (m/s)
+  vec4 drift;  // xyz = how far the camera has carried the rain along (m)
+  PerFrame perFrame;
+} pc;
+)";
+
+const char* codeRainVS = R"(
+layout (location=0) out vec3 v_WorldPos;
+layout (location=1) out float v_Across;
+layout (location=2) flat out float v_Alpha;
+layout (location=3) out float v_Along;
+
+%PER_FRAME%
+%RAIN_PC%
+%HASH_FUNC%
+
+void main() {
+  uint drop = uint(gl_VertexIndex) / 6u;
+  // two triangles: corner 0 = the drop now, 1 = a shutter time ago, both on either side
+  const uint kCorners[6] = uint[6](0u, 1u, 2u, 0u, 2u, 3u);
+  uint corner = kCorners[uint(gl_VertexIndex) % 6u];
+  uvec2 h0 = pcg2d(uvec2(drop, 0x52a1u));
+  uvec2 h1 = pcg2d(h0 ^ uvec2(0x9e3779b9u, drop));
+  vec3 r = vec3(h0, h1.x) * (1.0 / 4294967296.0);
+  float size = float(h1.y) * (1.0 / 4294967296.0); // the bigger drops fall faster
+  vec3 vel = pc.fall.xyz * vec3(1.0, 0.75 + 0.5 * size, 1.0);
+  vec3 box = pc.box.xyz;
+  vec3 q = r + fract(pc.perFrame.time * vel / box) - (pc.perFrame.cameraPos.xyz - pc.drift.xyz) / box;
+  vec3 head = (fract(q + 0.5) - 0.5) * box; // camera-relative
+  vec3 tail = head - (vel - pc.motion.xyz) * pc.fall.w;
+  vec3 center = 0.5 * (head + tail);
+  float d = length(center);
+  vec3 side = normalize(cross(head - tail, center) + vec3(1e-6, 0.0, 0.0));
+  float pixel = d * 2.0 / (pc.perFrame.proj[1][1] * pc.perFrame.viewport.y);
+  float diameter = 0.0015 * (1.0 + size);
+  float width = max(diameter, 1.5 * pixel);
+  // fade in at the box's border and right in front of the camera
+  vec3 edge = abs(head) / box;
+  float fade = (1.0 - smoothstep(0.35, 0.5, max(edge.x, edge.z))) * (1.0 - smoothstep(0.35, 0.5, edge.y)) * smoothstep(0.3, 1.0, d);
+  v_Across = (corner == 2u || corner == 3u) ? 1.0 : -1.0;
+  v_Along = (corner == 1u || corner == 2u) ? 0.0 : 1.0;
+  vec3 rel = (corner == 1u || corner == 2u ? tail : head) + side * (0.5 * width * v_Across);
+  v_Alpha = pc.box.w * fade * diameter / width;
+  v_WorldPos = rel + pc.perFrame.cameraPos.xyz;
+  gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(rel, 1.0);
+}
+)";
+
+const char* codeRainFS = R"(
+layout (location=0) in vec3 v_WorldPos;
+layout (location=1) in float v_Across;
+layout (location=2) flat in float v_Alpha;
+layout (location=3) in float v_Along;
+layout (location=0) out vec4 out_FragColor;
+
+%PER_FRAME%
+%RAIN_PC%
+%SHADOW_FUNC%
+%AERIAL_FUNC%
+
+void main() {
+  vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
+  vec3 L = normalize(pc.perFrame.lightDir.xyz);
+  // a drop is a tiny lens: it shows a wide view of the sky (about its mean radiance), and it scatters the sunlight
+  // forward, a glint against the sun
+  vec3 color = skyIrradiance(vec3(0.0, 1.0, 0.0)) / PI + sunIrradiance(v_WorldPos) * (0.3 * pow(max(dot(-V, L), 0.0), 16.0));
+  // fainter towards the tail: the eye reads which way the drop moves
+  float profile = (1.0 - v_Across * v_Across) * mix(0.3, 1.0, v_Along);
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), v_Alpha * profile);
 }
 )";
 
@@ -4823,8 +5094,8 @@ void main() {
                             : mix(crownSunStatistics(crownAO), 1.0, w);
   vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords, crownPath + 0.5) * crown * canopySunlight(laiAbove, w);
   float ao = sampleSSAO() * crownAO * skyVisibility(v_WorldPos) * exp(-0.8 * laiAbove);
-  vec3 a = linearAlbedo(albedo);
-  float roughness = mix(0.8, 0.5, snowCover);
+  vec3 a = wetAlbedo(linearAlbedo(albedo), pc.perFrame.wetness * (1.0 - snowCover), 0.8); // wet bark turns dark
+  float roughness = wetRoughness(mix(0.8, 0.5, snowCover), pc.perFrame.wetness * (1.0 - snowCover));
   // bark inside a crown: also the green light its leaves scatter
   vec3 color = a / PI * (E * max(dot(N, L), 0.0) + skyIrradiance(N) * multiBounceAO(ao, a) + crownBounce(sunOpen, crownAO)) +
                E * specularGGX(N, V, L, roughness, 0.04) + skySpecular(N, V, roughness, 0.04, ao);
@@ -5368,7 +5639,7 @@ void main() {
   // thin leaves: diffuse reflection on the lit side, diffuse transmission (yellower, partly forward scattered) from behind;
   // the sky through the gaps of the crown (v_AO); the waxy cuticle (n ~ 1.5) reflects the sun and the sky
   float NdotL = dot(N, L);
-  vec3 a = linearAlbedo(albedo);
+  vec3 a = wetAlbedo(linearAlbedo(albedo), pc.perFrame.wetness, 0.1);
   vec3 aT = a * kLeafTransmission;
   float crownRel = (v_WorldPos.y - pc.perFrame.cameraPos.y - v_Sphere.y + v_Sphere.w) / (2.0 * v_Sphere.w);
   float laiAbove = v_Crown.w != 0u ? crownLaiAbove(v_WorldPos, 4.0, crownRel) : canopyLaiAbove(v_WorldPos, 2.0);
@@ -5405,7 +5676,7 @@ void main() {
   // the sky through the gaps, and the sunlight the leaves around scatter (onto both sides)
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + crownBounce(sunOpen, v_AO) * (a + aT);
   // rougher once a leaf is a few pixels; a spray of needles faces every way: no coherent reflection off its card
-  float roughness = needles ? 0.9 : mix(0.5, 0.7, clamp(px * 4.0, 0.0, 1.0)) + 0.1 * vein;
+  float roughness = needles ? 0.9 : wetRoughness(mix(0.5, 0.7, clamp(px * 4.0, 0.0, 1.0)) + 0.1 * vein, pc.perFrame.wetness);
   // the needles of a shoot shade and mask each other (a shoot's silhouette is ~half its needle area): only a fraction of
   // their surfaces reflect towards the camera
   vec3 spec = backFace ? vec3(0.0)
@@ -5809,7 +6080,8 @@ void main() {
 
   // the same lighting as the leaves (the bark does not transmit)
   float NdotL = dot(N, L);
-  vec3 a = linearAlbedo(base);
+  vec3 a = wetAlbedo(linearAlbedo(base), pc.perFrame.wetness, 0.1);
+  float roughness = wetRoughness(0.65, pc.perFrame.wetness);
   vec3 aT = a * kLeafTransmission * translucency;
   // the other trees: the shadow map (tested beyond the crown's own sunlit leaves) up close, the canopy around further away
   float path;
@@ -5823,7 +6095,8 @@ void main() {
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + crownBounce(sunOpen, crownAO) * (a + aT);
   // the leaves of a texel face many ways: rougher than a single leaf, and the ones turned away from the sun transmit it
   // (as many as the spread of their normals shifts the cosine); their reflections cancel out as much as their normals do
-  vec3 spec = E * specularGGX(N, V, L, 0.65, 0.04) + skySpecular(N, V, 0.65, 0.04, 1.0) * canopySpecularOcclusion(ao, reflect(-V, N));
+  vec3 spec = E * specularGGX(N, V, L, roughness, 0.04) +
+              skySpecular(N, V, roughness, 0.04, 1.0) * canopySpecularOcclusion(ao, reflect(-V, N));
   vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL - spread, L, V)) + sky) / PI + spec * specWeight * coherence;
   out_FragColor = vec4(outputRadiance(color, X + pc.perFrame.cameraPos.xyz), 1.0);
 #endif
@@ -6408,8 +6681,12 @@ struct PerFrame {
   uint32_t texShadowFar;
   float shadowFloor;
   uint32_t texLeafAtlas;
+  float rain;
+  float wetness;
+  float puddles;
+  uint32_t pad;
 };
-static_assert(sizeof(PerFrame) == 5 * 64 + 6 * 16 + 32 * 4 + 32);
+static_assert(sizeof(PerFrame) == 5 * 64 + 6 * 16 + 36 * 4 + 32);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -6417,9 +6694,11 @@ struct CloudParams {
   vec4 wind;
   vec4 shadow;
   vec4 cirrus;
-  uint32_t texShape, texDetail, sampRepeat, texShadow, texCloud, texCloudDepth, sampClamp, pad;
+  uint32_t texShape, texDetail, sampRepeat, texShadow, texCloud, texCloudDepth, sampClamp, texPanorama;
+  float overcast;
+  uint32_t pad[3];
 };
-static_assert(sizeof(CloudParams) == 96);
+static_assert(sizeof(CloudParams) == 112);
 // the impostor bake keeps an array of them: buffer references need 16-byte alignment
 constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
 
@@ -6923,14 +7202,14 @@ struct TimeWindow {
 struct GpuStage {
   const char* name;
   ImVec4 color;
-  const char* passes[5];
+  const char* passes[6];
 };
 const GpuStage kGpuStages[] = {
     {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Grass motion", "Tree animation", "Forest"}},
     {"Lighting", ImVec4(1.0f, 0.85f, 0.3f, 1.0f), {"Terrain light", "Atmosphere LUTs", "Clouds"}},
     {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow near", "Shadow far"}},
     {"Depth, SSAO, Hi-Z", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO", "Hi-Z"}},
-    {"Scene", ImVec4(0.4f, 0.7f, 1.0f, 1.0f), {"Trees", "Impostors", "Grass", "Terrain", "Sky"}},
+    {"Scene", ImVec4(0.4f, 0.7f, 1.0f, 1.0f), {"Trees", "Impostors", "Grass", "Terrain", "Sky", "Rain"}},
     {"Post", ImVec4(0.75f, 0.6f, 1.0f, 1.0f), {"Bloom", "Post", "ImGui"}},
 };
 constexpr uint32_t kNumGpuStages = uint32_t(LVK_ARRAY_NUM_ELEMENTS(kGpuStages));
@@ -8320,6 +8599,8 @@ VULKAN_APP_MAIN {
   bool noShadowCache = false; // the far cascade drawn whole every frame (for comparisons)
   bool cloudsEnabled = true;
   float cloudCoverage = 0.45f;
+  float rainAmount = 0.0f; // [0..1]
+  bool passingShower = false; // the rain comes and goes on a cycle (see kShowerPeriod)
   bool flybyAtStart = false; // the demo plays its fly-by from the start
   float flybyStartTime = 0.0f; // seconds into the fly-by (repeatable shots together with --screenshot-frame)
   bool airplaneEnabled = false; // the airplane in the free camera too
@@ -8340,6 +8621,10 @@ VULKAN_APP_MAIN {
       autoExposure = false;
     } else if (!strcmp(argv[i], "--clouds") && i + 1 < argc) {
       cloudCoverage = (float)atof(argv[++i]);
+    } else if (!strcmp(argv[i], "--rain") && i + 1 < argc) {
+      rainAmount = (float)atof(argv[++i]);
+    } else if (!strcmp(argv[i], "--shower")) {
+      passingShower = true;
     } else if (!strcmp(argv[i], "--no-clouds")) {
       cloudsEnabled = false;
     } else if (!strcmp(argv[i], "--no-grass"))
@@ -8409,6 +8694,7 @@ VULKAN_APP_MAIN {
         {"%CROWN_FUNC%", codeCrownFunc},
         {"%CROWN_OUT%", codeCrownOut},
         {"%AIRPLANE_COMMON%", codeAirplaneCommon},
+        {"%RAIN_PC%", codeRainPC},
         {"%CONSTS%", shaderConstants.c_str()},
     };
     std::string s(src);
@@ -9398,6 +9684,25 @@ VULKAN_APP_MAIN {
       .samplesCount = kMSAASamples,
       .debugName = "Pipeline: airplane blades",
   });
+  lvk::Holder<lvk::ShaderModuleHandle> smRainVert = createShader(codeRainVS, lvk::Stage_Vert, "Shader Module: rain (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smRainFrag = createShader(codeRainFS, lvk::Stage_Frag, "Shader Module: rain (frag)");
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineRain = ctx->createRenderPipeline({
+      .topology = lvk::Topology_Triangle,
+      .smVert = smRainVert,
+      .smFrag = smRainFrag,
+      .color = {{
+          .format = kHDRFormat,
+          .blendEnabled = true,
+          .srcRGBBlendFactor = lvk::BlendFactor_SrcAlpha,
+          .srcAlphaBlendFactor = lvk::BlendFactor_Zero,
+          .dstRGBBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha,
+          .dstAlphaBlendFactor = lvk::BlendFactor_One,
+      }},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: rain",
+  });
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowAirplane = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smAirplaneVert,
@@ -9580,6 +9885,17 @@ VULKAN_APP_MAIN {
   float aerialScale = 1.0f;
   float haze = 3.0f; // aerosols relative to a clear atmosphere
   float lutHaze = -1.0f; // of the transmittance and multiple scattering LUTs
+  // weather: the rain brings the clouds and the haze (overcast follows it), the surfaces get wet and puddles fill (they
+  // dry out after it); a passing shower builds up, pours down and clears on a cycle
+  constexpr float kShowerPeriod = 150.0f;
+  constexpr uint32_t kMaxRainDrops = 300000;
+  constexpr float kRainMaxSpeed = 5.0f; // m/s: the camera carries the rain along when faster
+  const vec3 kRainBox(40.0f, 24.0f, 40.0f);
+  vec3 rainDrift(0.0f); // see codeRainPC
+  float showerTime = 0.0f;
+  float overcast = std::min(2.0f * rainAmount, 1.0f);
+  float wetness = rainAmount > 0.0f ? 1.0f : 0.0f;
+  float puddles = wetness;
   float cameraSpeed = 10.0f; // m/s, Shift = x10
   bool cameraClampToGround = true;
   bool profileGpu = true;
@@ -10226,6 +10542,13 @@ VULKAN_APP_MAIN {
           ImGui::SliderFloat("Cloud Wind Direction", &cloudWindDirection, 0.0f, 360.0f, "%.0f deg");
           ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
           ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
+          ImGui::Separator();
+          ImGui::BeginDisabled(passingShower);
+          ImGui::SliderFloat("Rain", &rainAmount, 0.0f, 1.0f, "%.2f");
+          ImGui::EndDisabled();
+          if (ImGui::Checkbox("Passing Shower", &passingShower))
+            showerTime = 0.0f;
+          ImGui::Text("Overcast %.2f, wetness %.2f, puddles %.2f", overcast, wetness, puddles);
           ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Terrain & Forest")) {
@@ -10502,6 +10825,26 @@ VULKAN_APP_MAIN {
       season = fmodf(season + deltaSeconds * seasonSpeed, 4.0f);
     const float snow = snowFromSeason(season);
 
+    if (passingShower) {
+      showerTime += deltaSeconds;
+      const float t = fmodf(showerTime, kShowerPeriod);
+      rainAmount = glm::smoothstep(15.0f, 35.0f, t) * (1.0f - glm::smoothstep(75.0f, 100.0f, t));
+    }
+    {
+      const float target = std::min(2.0f * rainAmount, 1.0f);
+      overcast += (target - overcast) * std::min(deltaSeconds / (target > overcast ? 6.0f : 25.0f), 1.0f);
+      if (rainAmount > 0.02f) {
+        wetness = std::min(wetness + deltaSeconds * rainAmount / 8.0f, 1.0f);
+        if (wetness > 0.8f)
+          puddles = std::min(puddles + deltaSeconds * rainAmount / 30.0f, 1.0f);
+      } else {
+        wetness = std::max(wetness - deltaSeconds / 60.0f, 0.0f);
+        puddles = std::max(puddles - deltaSeconds / 90.0f, 0.0f);
+      }
+    }
+    const float hazeNow = haze + 8.0f * overcast;
+    const float deck = cloudsEnabled ? overcast : 0.0f; // the rain's cloud deck: the light beneath it comes from the clouds
+
     // camera: speed, stay above the ground and inside the far heightmap
     app.positioner_.maxSpeed_ = cameraSpeed;
     app.positioner_.acceleration_ = cameraSpeed * 15.0f;
@@ -10516,6 +10859,12 @@ VULKAN_APP_MAIN {
         app.positioner_.setPosition(p);
     }
     const vec3 cameraPos = app.camera_.getPosition();
+    // (a jump, such as a camera preset, is no motion)
+    const vec3 cameraStep = (cameraPos - prevCameraPos) / std::max(deltaSeconds, 1e-3f);
+    const vec3 cameraVelocity = glm::length(cameraStep) < 100.0f ? cameraStep : vec3(0.0f);
+    const float speed = glm::length(cameraVelocity);
+    const vec3 rainVelocity = speed > kRainMaxSpeed ? cameraVelocity * (kRainMaxSpeed / speed) : cameraVelocity;
+    rainDrift = glm::mod(rainDrift + (cameraVelocity - rainVelocity) * deltaSeconds, kRainBox);
 
     // the airplane: the nose along its velocity, banked into the turn (its wings carry gravity and the acceleration),
     // rocked by a little turbulence; the model is in meters, the nose along -Z
@@ -10688,6 +11037,9 @@ VULKAN_APP_MAIN {
         .texShadowFar = shadowMapFar.index(),
         .shadowFloor = shadowFloor - cameraPos.y,
         .texLeafAtlas = leafAtlas.index(),
+        .rain = rainAmount,
+        .wetness = wetness,
+        .puddles = puddles,
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -10695,7 +11047,10 @@ VULKAN_APP_MAIN {
     const float cloudWindRad = glm::radians(cloudWindDirection);
     const float cloudShadowTexel = 2.0f * kCloudShadowHalf / kCloudShadowSize;
     const CloudParams cloudParams = {
-        .layer = vec4(cloudBase, cloudBase + cloudThickness, cloudCoverage, cloudDensity),
+        .layer = vec4(cloudBase,
+                      cloudBase + glm::mix(cloudThickness, std::max(cloudThickness, 4500.0f), overcast),
+                      cloudCoverage, // the deck covers the sky (see cloudDeck())
+                      cloudDensity * (1.0f + 3.0f * overcast)),
         .wind = vec4(-vec2(cosf(cloudWindRad), sinf(cloudWindRad)) * (cloudWindSpeed * currentTime),
                      -0.1f * cloudWindSpeed * currentTime,
                      cloudsEnabled ? 1.0f : 0.0f),
@@ -10703,7 +11058,7 @@ VULKAN_APP_MAIN {
                        floorf(cameraPos.z / cloudShadowTexel) * cloudShadowTexel,
                        kCloudShadowHalf,
                        0.0f),
-        .cirrus = vec4(8000.0f, cirrusCoverage, cirrusOpticalDepth, cloudWindRad),
+        .cirrus = vec4(8000.0f, cirrusCoverage * (1.0f - overcast), cirrusOpticalDepth, cloudWindRad), // hidden by the deck
         .texShape = texCloudShape.index(),
         .texDetail = texCloudDetail.index(),
         .sampRepeat = cloudSampler.index(),
@@ -10711,6 +11066,8 @@ VULKAN_APP_MAIN {
         .texCloud = cloudHistory[cloudCur].index(),
         .texCloudDepth = cloudHistoryDepth[cloudCur].index(),
         .sampClamp = atmosphereSampler.index(),
+        .texPanorama = cloudsEnabled ? texCloudPanorama.index() : ~0u,
+        .overcast = deck,
     };
 
     // the shadow maps: the main camera's constants, seen from the light
@@ -11074,19 +11431,19 @@ VULKAN_APP_MAIN {
 
     // 3. Atmosphere: sky-view and aerial perspective LUTs (Hillaire 2020); the transmittance and multiple scattering LUTs
     // only when the haze changes
-    if (lutHaze != haze) {
-      lutHaze = haze;
+    if (lutHaze != hazeNow) {
+      lutHaze = hazeNow;
       const struct {
         uint32_t texOut, width, height;
         float haze;
-      } transmittancePC = {texTransmittance.index(), kTransmittanceLutW, kTransmittanceLutH, haze};
+      } transmittancePC = {texTransmittance.index(), kTransmittanceLutW, kTransmittanceLutH, hazeNow};
       buffer.cmdBindComputePipeline(pipelineTransmittance);
       buffer.cmdPushConstants(transmittancePC);
       buffer.cmdDispatch(numGroups(kTransmittanceLutW, kTransmittanceLutH, 16), {.storageImages = {texTransmittance}});
       const struct {
         uint32_t texOut, size, texTransmittance, samp;
         float haze;
-      } multiScatPC = {texMultiScat.index(), kMultiScatLutSize, texTransmittance.index(), atmosphereSampler.index(), haze};
+      } multiScatPC = {texMultiScat.index(), kMultiScatLutSize, texTransmittance.index(), atmosphereSampler.index(), hazeNow};
       buffer.cmdBindComputePipeline(pipelineMultiScat);
       buffer.cmdPushConstants(multiScatPC);
       buffer.cmdDispatch(numGroups(kMultiScatLutSize, kMultiScatLutSize, 8),
@@ -11138,7 +11495,8 @@ VULKAN_APP_MAIN {
       const struct {
         vec4 sunDir;
         uint32_t texOut, width, height, texTransmittance, texMultiScat, samp;
-        float haze;
+        float haze, overcast;
+        uint64_t skyLight;
       } skyPC = {vec4(lightDir, cameraRadius),
                  texSkyView.index(),
                  kSkyViewLutW,
@@ -11146,17 +11504,21 @@ VULKAN_APP_MAIN {
                  texTransmittance.index(),
                  texMultiScat.index(),
                  atmosphereSampler.index(),
-                 haze};
+                 hazeNow,
+                 deck,
+                 ctx->gpuAddress(bufSkyLight)};
+      lvk::BufferHandle atmosphereBuffers[] = {bufClouds, bufSkyLight};
       buffer.cmdBindComputePipeline(pipelineSkyView);
       buffer.cmdPushConstants(skyPC);
-      buffer.cmdDispatch(numGroups(kSkyViewLutW, kSkyViewLutH, 16), {.sampledImages = luts, .storageImages = {texSkyView}});
+      buffer.cmdDispatch(numGroups(kSkyViewLutW, kSkyViewLutH, 16),
+                         {.sampledImages = luts, .storageImages = {texSkyView}, .buffers = atmosphereBuffers});
       const struct {
         mat4 invViewProj;
         vec4 sunDir, cameraPos;
         uint32_t texOut, texOutT, texSkyShadow, width, height, texTransmittance, texMultiScat, samp;
         uint32_t texTerrainShadow, texTerrainShadowFar, sampTerrain;
         float haze;
-        uint64_t clouds;
+        uint64_t clouds, skyLight;
       } aerialPC = {
           .invViewProj = perFrame.invViewProj,
           .sunDir = vec4(lightDir, cameraRadius),
@@ -11172,14 +11534,17 @@ VULKAN_APP_MAIN {
           .texTerrainShadow = texTerrainShadow.index(),
           .texTerrainShadowFar = texTerrainShadowFar.index(),
           .sampTerrain = terrainSampler.index(),
-          .haze = haze,
+          .haze = hazeNow,
           .clouds = ctx->gpuAddress(bufClouds),
+          .skyLight = ctx->gpuAddress(bufSkyLight),
       };
       lvk::TextureHandle aerialSampled[] = {texTransmittance, texMultiScat, texTerrainShadow, texTerrainShadowFar, texCloudShadow};
       buffer.cmdBindComputePipeline(pipelineAerial);
       buffer.cmdPushConstants(aerialPC);
       buffer.cmdDispatch(numGroups(kAerialLutW, kAerialLutH, 8),
-                         {.sampledImages = aerialSampled, .storageImages = {texAerial, texAerialT, texSkyShadow}, .buffers = cloudBuffers});
+                         {.sampledImages = aerialSampled,
+                          .storageImages = {texAerial, texAerialT, texSkyShadow},
+                          .buffers = atmosphereBuffers});
       // the clouds all around for the sky light (lit by the previous frame's sky light)
       if (cloudsEnabled) {
         const CloudMarchPC panoramaPC = {
@@ -11210,7 +11575,7 @@ VULKAN_APP_MAIN {
         uint32_t texSkyView, texTransmittance, samp, texClouds;
       } skyLightPC = {
           .sunDir = vec4(lightDir, cameraRadius),
-          .groundAlbedo = vec4(glm::mix(vec3(0.05f, 0.075f, 0.035f), vec3(0.7f), snow), 0.0f),
+          .groundAlbedo = vec4(glm::mix(vec3(0.05f, 0.075f, 0.035f), vec3(0.7f), snow), 1.0f - 0.9f * deck),
           .result = ctx->gpuAddress(bufSkyLight),
           .texSkyView = texSkyView.index(),
           .texTransmittance = texTransmittance.index(),
@@ -11468,6 +11833,7 @@ VULKAN_APP_MAIN {
           texCloudShadow,
           cloudHistory[cloudCur],
           cloudHistoryDepth[cloudCur],
+          texCloudPanorama,
       };
       std::vector<lvk::TextureHandle> mainSampled(std::begin(sampled), std::end(sampled));
       lvk::BufferHandle mainBuffers[] = {bufSkyLight, bufImpostorBounds};
@@ -11511,6 +11877,28 @@ VULKAN_APP_MAIN {
         buffer.cmdDraw(3);
         markPass("Sky");
 
+        // the rain: over everything in front of the sky, blended
+        const uint32_t numDrops = uint32_t(rainAmount * float(kMaxRainDrops));
+        if (numDrops) {
+          const float windRad = glm::radians(windAngle);
+          buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = false});
+          buffer.cmdBindRenderPipeline(pipelineRain);
+          const float shutter = std::clamp(deltaSeconds, 1.0f / 120.0f, 1.0f / 30.0f);
+          const struct {
+            vec4 fall, box, motion, drift;
+            uint64_t perFrame;
+          } rainPC = {
+              .fall = vec4(6.0f * windStrength * cosf(windRad), -8.0f, 6.0f * windStrength * sinf(windRad), shutter),
+              .box = vec4(kRainBox, 0.6f),
+              .motion = vec4(rainVelocity, 0.0f),
+              .drift = vec4(rainDrift, 0.0f),
+              .perFrame = ctx->gpuAddress(bufPerFrame),
+          };
+          buffer.cmdPushConstants(rainPC);
+          buffer.cmdDraw(6 * numDrops);
+        }
+        markPass("Rain");
+
         // the airplane's propeller disk: translucent, over everything behind it
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = false});
         drawAirplane(buffer, pipelineBlades, bufPerFrame, true);
@@ -11530,7 +11918,7 @@ VULKAN_APP_MAIN {
           .texHDR = hdrColor.index(),
           .samp = ssaoSampler.index(),
           .dt = deltaSeconds,
-          .compensation = exposureCompensation,
+          .compensation = exposureCompensation - 0.5f * overcast, // a rainy day looks darker
           .manual = autoExposure ? 0.0f : exposure,
           .reset = exposureReset ? 1u : 0u,
       };
