@@ -3657,12 +3657,26 @@ void main() {
   vec2 u2 = rand2(state);
   vec2 u3 = rand2(state);
   vec2 u4 = rand2(state);
+  vec2 u5 = rand2(state);
   vec2 xz = (vec2(tile.tile) + u0) * pc.tileSize;
   // a meadow is no lawn: its height varies at every scale. Patches a few meters across of short (grazed, dry) turf and of
   // tall grass, tussocks under a meter, and flowering stalks rising above the leaves in the tall patches
   float patchNoise = 0.65 * noised(xz * 0.09 + vec2(17.0, 3.0)).x + 0.35 * noised(xz * 0.31 + vec2(5.0, 11.0)).x;
   float tallness = smoothstep(-0.55, 0.55, patchNoise); // 0 = short turf, 1 = tall grass
   float tussock = noised(xz * 1.7 + vec2(2.0, 9.0)).x;
+  // tufts (Jahrmann and Wimmer 2017, tuft seeding): most blades grow in clumps, one in a cell of a jittered grid (larger in
+  // tall grass), drawn in to its center and fanning out of it; the rest grow alone between them. Up close only: further
+  // away the blades spread out evenly to cover the ground
+  float tuftCell = mix(0.22, 0.45, tallness);
+  vec2 cellId = floor(xz / tuftCell);
+  vec2 cellRnd = vec2(pcg2d(uvec2(ivec2(cellId)) * uvec2(2654435761u, 2246822519u) + uvec2(0x68e31da4u, 0xb5297a4du)) >> 8u) *
+                 (1.0 / 16777216.0);
+  vec2 tuftCenter = (cellId + 0.5 + 0.6 * (cellRnd - 0.5)) * tuftCell;
+  float tuftWeight = (u5.x < 0.85 ? 1.0 : 0.0) * (1.0 - smoothstep(10.0, 30.0, distance(xz, pc.perFrame.cameraPos.xz)));
+  vec2 fromTuft = (xz - tuftCenter) * mix(1.0, 0.2 + 0.2 * cellRnd.y, tuftWeight);
+  xz = tuftCenter + fromTuft;
+  float tuftSpread = tuftWeight * clamp(length(fromTuft) / (0.25 * tuftCell), 0.0, 1.0); // the outer blades fan out the most
+  vec2 tuftOut = length(fromTuft) > 1e-4 ? normalize(fromTuft) : vec2(1.0, 0.0);
   float pShort = mix(0.55, 0.25, tallness);
   float pMedium = pShort + mix(0.35, 0.4, tallness);
   float seasonNow = pc.perFrame.season;
@@ -3714,7 +3728,7 @@ void main() {
   // per-blade terms
   vec2 windDisplacement = sampleWind(pc.perFrame, xz);
   // wind-alignment attenuation: blades facing into/away from wind bend less than blades perpendicular to it (Jahrmann-Wimmer)
-  vec2 bladeDir = vec2(cos(phase), sin(phase));
+  vec2 bladeDir = normalize(mix(vec2(cos(phase), sin(phase)), tuftOut, 0.75 * tuftWeight));
   float windLen = length(windDisplacement);
   float alignment = windLen > 0.001 ? 1.0 - 0.6 * abs(dot(bladeDir, windDisplacement / windLen)) : 1.0;
   float taperRate = mix(0.5, 0.9, clamp(h / 0.8, 0.0, 1.0));
@@ -3728,6 +3742,13 @@ void main() {
   vec2 away = xz - cam.xz;
   away = length(away) > 1e-3 ? normalize(away) : bladeDir;
   vec2 viewBend = away * (h * 1.2 * cosView * smoothstep(3.0, 20.0, d));
+  // up close a blade keeps its own orientation (Jahrmann and Wimmer 2017): its width across the way it bends, twisting a
+  // little along its height; edge-on it keeps a third of its width facing the camera (thinner, it would alias). Further
+  // away it faces the camera: the blades cover the ground
+  vec2 side = vec2(-bladeDir.y, bladeDir.x);
+  side = dot(side, camRightXZ) < 0.0 ? -side : side;
+  float ownOrientation = 1.0 - smoothstep(6.0, 15.0, d);
+  float twist = (u5.y - 0.5) * 1.2;
   mat4 viewProj = pc.perFrame.proj * view;
 
   // meadow palette: measured blades, like the leaves (the diffuse albedo, the cuticle's sheen is the specular lobe: linear
@@ -3778,17 +3799,21 @@ void main() {
     float detailAtten = t * t / stiffness;
 
     // arc-based bending: rest curvature + wind + lean + flutter, converted to an arc angle around the root
-    vec2 totalBendXZ = bladeDir * curvature + windDisplacement * bendFactor + vec2(lean * 0.3) * alignment +
+    vec2 totalBendXZ = bladeDir * curvature + tuftOut * (0.6 * h * tuftSpread) + windDisplacement * bendFactor +
+                       vec2(lean * 0.3) * alignment +
                        vec2(detailLateral, detailLateral * 0.7) * detailAtten + viewBend;
     float bendMag = length(totalBendXZ);
     float arcAngle = clamp(bendMag / max(h, 0.01), 0.0, 1.3) * t;
     vec2 bendDir = bendMag > 0.001 ? totalBendXZ / bendMag : vec2(1.0, 0.0);
     float arcH = sin(arcAngle) * t * h;
     float halfW = widthScale * bladeWidth * 0.5;
+    float ct = cos(twist * t), st = sin(twist * t);
+    vec2 ownSide = vec2(ct * side.x - st * side.y, st * side.x + ct * side.y);
+    vec2 widthDir = normalize(mix(camRightXZ, normalize(mix(ownSide, camRightXZ, 0.35)), ownOrientation));
 
-    vec3 rel = vec3(xz.x - cam.x + halfW * camRightXZ.x + bendDir.x * arcH,
+    vec3 rel = vec3(xz.x - cam.x + halfW * widthDir.x + bendDir.x * arcH,
                     ground - cam.y + cos(arcAngle) * t * h + detailVertical * detailAtten,
-                    xz.y - cam.z + halfW * camRightXZ.y + bendDir.y * arcH);
+                    xz.y - cam.z + halfW * widthDir.y + bendDir.y * arcH);
 
     vec3 color = mix(baseColor, tipColor, t);
     color = mix(color, vec3(0.42, 0.36, 0.18) * (0.35 + 0.65 * t), dry);
@@ -3800,7 +3825,7 @@ void main() {
     v_BendAmount[o] = windLen * bendFactor;
     // the blade's own surface (its random orientation, not the camera-facing quad): the normal of the bent blade,
     // rounded across its width (Wohllaib 2021); far away it tends to the average of the blades, the ground's normal
-    vec3 bladeSide = vec3(-bladeDir.y, 0.0, bladeDir.x);
+    vec3 bladeSide = vec3(mix(vec2(-bladeDir.y, bladeDir.x), ownSide, ownOrientation), 0.0).xzy;
     vec3 tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
     vec3 bladeN = normalize(cross(bladeSide, tangent) + bladeSide * (widthScale * 0.5));
     bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
