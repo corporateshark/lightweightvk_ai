@@ -3742,6 +3742,10 @@ void main() {
   }
   if (!stalk)
     h *= mix(0.8, 1.3, tallness) * (0.85 + 0.25 * tussock);
+  // shape variants (Jahrmann and Wimmer 2017): the width along the height is linear (narrow grasses), quadratic (broader
+  // leaves, rounded towards the tip) or parallel up to a short point (straps); up close only (see shaped)
+  float shapeRnd = fract(u5.x * 7.0); // (u5.x < 0.85 picks the tufts)
+  uint shape = stalk ? 0u : (shapeRnd < 0.25 ? 1u : shapeRnd < 0.5 ? 2u : 0u);
   float lean = u3.y * 2.0 - 1.0;
   float phase = u4.x * 6.2831853;
   float cv = u4.y;
@@ -3756,6 +3760,9 @@ void main() {
   float kept = pc.density * pc.tileSize * pc.tileSize * keep * cover.x;
   float fade = clamp((kept - float(idx)) / max(0.25 * kept, 1.0), 0.0, 1.0);
   h *= cover.y * fade * (1.0 - smoothstep(0.75 * pc.range, pc.range, d));
+  // the shapes fade out from 6 to 12 m: further away they would only cover more of the ground
+  float shaped = shape == 0u ? 0.0 : 1.0 - smoothstep(6.0, 12.0, d);
+  w *= 1.0 + (shape == 1u ? 0.3 * shaped : 0.0);
   w *= min(inversesqrt(max(keep / grassNearCap(d), 1e-4)), pc.maxWidening); // (thinned out from the base density)
   w = max(w, 0.75 * d * pc.pixelAngle); // no blades thinner than a pixel (they would alias)
   bool visible = lane < bladesPerGroup(tile.segments) && idx < tile.numBlades && h > 0.01;
@@ -3782,6 +3789,9 @@ void main() {
   float windLen = length(windDisplacement);
   float alignment = windLen > 0.001 ? 1.0 - 0.6 * abs(dot(bladeDir, windDisplacement / windLen)) : 1.0;
   float taperRate = mix(0.5, 0.9, clamp(h / 0.8, 0.0, 1.0));
+  // the width along the height: 1 - taper * t^taperPower (linear, quadratic or quartic)
+  float taper = mix(taperRate, 1.0, shaped);
+  float taperPower = mix(1.0, shape == 1u ? 2.0 : 4.0, shaped);
   float objPhase = xz.x * 0.7 + xz.y * 1.3 + phase;
   float time = pc.perFrame.time;
   // billboard: orient the blade width to face the camera (XZ plane only)
@@ -3838,7 +3848,7 @@ void main() {
     bool tip = v == across * S;
     float t = tip ? 1.0 : float(segment) / float(S); // 0 at the base, 1 at the tip
     float widthScale = tip ? 0.0 : (fold ? float(v % 3u) - 1.0 : ((v & 1u) == 0u ? -1.0 : 1.0));
-    float bladeWidth = w * (1.0 - t * taperRate);
+    float bladeWidth = w * (1.0 - taper * pow(t, taperPower));
 
     // main bending: smooth cubic arc from the wind
     float bendFactor = t * t * t * alignment / stiffness;
