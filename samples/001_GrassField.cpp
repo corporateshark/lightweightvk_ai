@@ -10389,11 +10389,11 @@ VULKAN_APP_MAIN {
   float lightningEnd = 0.0f;
   // the bolt (most strikes reach the ground): the dielectric breakdown model's pattern, grown cell by cell on a grid in the plane facing
   // the camera from the cloud base down to the ground (Kim and Lin, "Physically Based Animation and Rendering of Lightning", 2004; its
-  // "rational" potentials: Kim et al., "Fast Simulation of Laplacian Growth", 2007; Yun et al., "Physically-Inspired, Interactive
-  // Lightning Generation"). A candidate next to the channel has the potential sum(1 - R/r) over the channel's cells, plus a pull towards
-  // the ground; the channel grows into one with a chance of its normalized potential^5 (a few long forks). The main channel runs from the
-  // cell that reaches the ground back up; the forks are fainter, the shorter the fainter (the shortest dropped). Jittered off the grid,
-  // with a random walk in depth. Two points per segment, w = 1 the main channel, less a fork (see codeBoltPC)
+  // potentials in closed form: Kim et al., "Fast Simulation of Laplacian Growth", 2007; Yun et al., "Physically inspired, interactive
+  // lightning generation", 2017). A candidate next to the channel has the potential sum(1 - R/r) over the channel's cells, plus a pull
+  // towards the ground; the channel grows into one with a chance of its normalized potential^5 (a few long forks). The main channel runs
+  // from the cell that reaches the ground back up; the forks are fainter, the shorter the fainter (the shortest dropped). Jittered off
+  // the grid, with a random walk in depth. Two points per segment, w = 1 the main channel, less a fork (see codeBoltPC)
   std::vector<vec4> boltPoints;
   bool boltDirty = false;
   auto makeBolt = [&](vec3 top, vec3 eye) {
