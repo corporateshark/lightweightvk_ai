@@ -8779,6 +8779,7 @@ static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels
 
 // F toggles the fly-by (a plain GLFW callback: no captures)
 static bool g_flybyToggle = false;
+static bool g_recordToggle = false;
 
 // Airplane: a glTF model with metallic-roughness materials (constant factors), flattened into one mesh in model space
 // (the nose along -Z, up along +Y, meters). The propeller's blades come last: they spin around the model's Z axis
@@ -8975,6 +8976,202 @@ static const char* seasonName(float s) {
   return names[std::clamp(int(s + 0.5f) % 4, 0, 3)];
 }
 
+// Uncompressed video (see --record): an OpenDML AVI of bottom-up 24-bit frames in RIFF segments under 1 GB each (no 4 GB
+// limit), which players and editors take as is
+struct AviWriter {
+  static constexpr uint64_t kSegmentBytes = 1ull << 30;
+  static constexpr uint32_t kMaxSegments = 4096; // the super index's room: 4 TB
+  FILE* file = nullptr;
+  uint32_t width = 0;
+  uint32_t height = 0;
+  uint32_t rowBytes = 0;
+  uint32_t frames = 0;
+  uint32_t framesFirstSegment = 0;
+  uint64_t pos = 0;
+  uint64_t riffAt = 0;
+  uint64_t moviAt = 0;
+  uint64_t avihAt = 0;
+  uint64_t strhAt = 0;
+  uint64_t indxAt = 0;
+  uint64_t dmlhAt = 0;
+  std::vector<uint32_t> chunks; // this segment's frames: their data's offsets from moviAt
+  std::vector<uint8_t> row;
+  std::vector<uint8_t> superIndex; // per segment: its ix00's offset, size, frames
+  std::vector<uint8_t> buf;
+
+  void put16(uint32_t v) {
+    buf.insert(buf.end(), {uint8_t(v), uint8_t(v >> 8)});
+  }
+  void put32(uint32_t v) {
+    buf.insert(buf.end(), {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)});
+  }
+  void put64(uint64_t v) {
+    put32(uint32_t(v));
+    put32(uint32_t(v >> 32));
+  }
+  void putFourCC(const char* c) {
+    buf.insert(buf.end(), c, c + 4);
+  }
+  void flush() {
+    fwrite(buf.data(), 1, buf.size(), file);
+    pos += buf.size();
+    buf.clear();
+  }
+  void seek(uint64_t at) {
+#if defined(_WIN32)
+    _fseeki64(file, int64_t(at), SEEK_SET);
+#else
+    fseeko(file, off_t(at), SEEK_SET);
+#endif
+  }
+  void patch(uint64_t at, const std::vector<uint8_t>& bytes) {
+    seek(at);
+    fwrite(bytes.data(), 1, bytes.size(), file);
+    seek(pos);
+  }
+  void patch32(uint64_t at, uint32_t v) {
+    patch(at, {uint8_t(v), uint8_t(v >> 8), uint8_t(v >> 16), uint8_t(v >> 24)});
+  }
+  bool open(const char* fileName, uint32_t w, uint32_t h, float fps) {
+    file = fopen(fileName, "wb");
+    if (!file)
+      return false;
+    width = w;
+    height = h;
+    rowBytes = (w * 3 + 3) & ~3u;
+    row.resize(rowBytes);
+    const uint32_t frameBytes = rowBytes * h;
+    const uint32_t rate = uint32_t(fps * 1000.0f + 0.5f);
+    putFourCC("RIFF");
+    put32(0);
+    putFourCC("AVI ");
+    putFourCC("LIST");
+    put32(4 + (8 + 56) + (12 + (8 + 56) + (8 + 40) + (8 + 24 + 16 * kMaxSegments)) + (12 + 8 + 248));
+    putFourCC("hdrl");
+    putFourCC("avih");
+    put32(56);
+    avihAt = pos + buf.size();
+    put32(uint32_t(1e6f / fps));
+    put32(uint32_t(frameBytes * fps));
+    for (const uint32_t v : {0u, 0u, 0u, 0u, 1u, frameBytes, w, h, 0u, 0u, 0u, 0u}) // flags, frames (patched), streams...
+      put32(v);
+    putFourCC("LIST");
+    put32(4 + (8 + 56) + (8 + 40) + (8 + 24 + 16 * kMaxSegments));
+    putFourCC("strl");
+    putFourCC("strh");
+    put32(56);
+    strhAt = pos + buf.size();
+    putFourCC("vids");
+    putFourCC("DIB ");
+    for (const uint32_t v : {0u, 0u, 0u, 1000u, rate, 0u, 0u, frameBytes, ~0u, 0u}) // ..., scale, rate, start, length (patched)
+      put32(v);
+    put16(0);
+    put16(0);
+    put16(w);
+    put16(h);
+    putFourCC("strf");
+    put32(40);
+    for (const uint32_t v : {40u, w, h})
+      put32(v);
+    put16(1);  // planes
+    put16(24); // bits
+    for (const uint32_t v : {0u, frameBytes, 0u, 0u, 0u, 0u})
+      put32(v);
+    putFourCC("indx");
+    put32(24 + 16 * kMaxSegments);
+    indxAt = pos + buf.size();
+    put16(4); // longs per entry
+    buf.insert(buf.end(), {0, 0}); // an index of indexes
+    put32(0);
+    putFourCC("00db");
+    buf.resize(buf.size() + 12 + 16 * kMaxSegments);
+    putFourCC("LIST");
+    put32(4 + 8 + 248);
+    putFourCC("odml");
+    putFourCC("dmlh");
+    put32(248);
+    dmlhAt = pos + buf.size();
+    buf.resize(buf.size() + 248);
+    flush();
+    beginMovi();
+    return true;
+  }
+  void beginMovi() {
+    moviAt = pos;
+    putFourCC("LIST");
+    put32(0);
+    putFourCC("movi");
+    flush();
+  }
+  void endSegment() {
+    const uint64_t ixAt = pos;
+    putFourCC("ix00");
+    put32(24 + 8 * uint32_t(chunks.size()));
+    put16(2); // longs per entry
+    buf.insert(buf.end(), {0, 1}); // an index of chunks
+    put32(uint32_t(chunks.size()));
+    putFourCC("00db");
+    put64(moviAt);
+    put32(0);
+    for (const uint32_t offset : chunks) {
+      put32(offset);
+      put32(rowBytes * height);
+    }
+    flush();
+    patch32(moviAt + 4, uint32_t(pos - moviAt - 8));
+    patch32(riffAt + 4, uint32_t(pos - riffAt - 8));
+    const uint64_t ixSize = 8 + 24 + 8 * chunks.size();
+    for (int i = 0; i != 8; i++)
+      superIndex.push_back(uint8_t(ixAt >> (8 * i)));
+    for (const uint32_t v : {uint32_t(ixSize), uint32_t(chunks.size())})
+      for (int i = 0; i != 4; i++)
+        superIndex.push_back(uint8_t(v >> (8 * i)));
+    if (!framesFirstSegment)
+      framesFirstSegment = uint32_t(chunks.size());
+    chunks.clear();
+  }
+  // RGBA or BGRA, top-down
+  void writeFrame(const uint8_t* pixels, bool bgra) {
+    const uint32_t frameBytes = rowBytes * height;
+    const bool segmentFull = !chunks.empty() && pos - riffAt + 8 + frameBytes + 32 + 8 * (chunks.size() + 1) > kSegmentBytes;
+    if (segmentFull && superIndex.size() / 16 + 1 < kMaxSegments) {
+      endSegment();
+      riffAt = pos;
+      putFourCC("RIFF");
+      put32(0);
+      putFourCC("AVIX");
+      flush();
+      beginMovi();
+    }
+    putFourCC("00db");
+    put32(frameBytes);
+    flush();
+    chunks.push_back(uint32_t(pos - moviAt));
+    const int r = bgra ? 2 : 0;
+    for (uint32_t y = height; y-- > 0;) {
+      const uint8_t* src = pixels + size_t(y) * width * 4;
+      for (uint32_t x = 0; x != width; x++, src += 4) {
+        row[3 * x + 0] = src[2 - r];
+        row[3 * x + 1] = src[1];
+        row[3 * x + 2] = src[r];
+      }
+      fwrite(row.data(), 1, rowBytes, file);
+    }
+    pos += frameBytes;
+    frames++;
+  }
+  void close() {
+    endSegment();
+    patch32(avihAt + 16, framesFirstSegment);
+    patch32(strhAt + 32, frames);
+    patch32(dmlhAt, frames);
+    patch32(indxAt + 4, uint32_t(superIndex.size() / 16));
+    patch(indxAt + 24, superIndex);
+    fclose(file);
+    file = nullptr;
+  }
+};
+
 VULKAN_APP_MAIN {
   const VulkanAppConfig cfg{
       .width = -90,
@@ -8991,6 +9188,7 @@ VULKAN_APP_MAIN {
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
   // --clouds <coverage 0..1> --no-clouds --rain <0..1> --weather <s> --lightning <s> --flyby [--flyby-time <seconds>]
   // --airplane --no-occlusion --no-shadow-cache --tree-shadow-distance <m>
+  // --record <file.avi> [--record-fps <n>] [--record-frames <n>]: an uncompressed video (see recordFrame())
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
@@ -9000,6 +9198,9 @@ VULKAN_APP_MAIN {
   bool autoExposure = true;
   float exposureCompensation = 0.0f; // EV
   bool logTimings = false; // print the GPU pass timings every 120 frames
+  const char* recordFile = nullptr;
+  float recordFps = 30.0f; // at most 30
+  uint32_t recordFrames = 0; // 0: the rest of the fly-by (--flyby), or 10 s
   bool noGrass = false;
   bool noForest = false;
   bool noOcclusion = false; // the forest without occlusion culling (for comparisons)
@@ -9054,6 +9255,12 @@ VULKAN_APP_MAIN {
       flybyAtStart = true;
     else if (!strcmp(argv[i], "--airplane"))
       airplaneEnabled = true;
+    else if (!strcmp(argv[i], "--record") && i + 1 < argc)
+      recordFile = argv[++i];
+    else if (!strcmp(argv[i], "--record-fps") && i + 1 < argc)
+      recordFps = std::clamp((float)atof(argv[++i]), 1.0f, 30.0f);
+    else if (!strcmp(argv[i], "--record-frames") && i + 1 < argc)
+      recordFrames = (uint32_t)atoi(argv[++i]);
     else if (!strcmp(argv[i], "--flyby-time") && i + 1 < argc) {
       flybyAtStart = true;
       flybyStartTime = (float)atof(argv[++i]);
@@ -10811,6 +11018,85 @@ VULKAN_APP_MAIN {
   float flybyLength = 0.0f;
   for (const FlybyShot& s : flybyShots)
     flybyLength += s.duration;
+  // Video recording (--record, or R to start and stop): frames into an uncompressed AVI (written on a thread while the next
+  // frame renders), without the controls (the FPS and the timings stay). --record: every frame, a fixed time step of 1/fps,
+  // then the app quits. R: the app runs free and a frame is kept every 1/fps (the ones between skipped); slower than that,
+  // the time step is held at 1/fps and every frame kept: the video stays smooth
+  bool recording = recordFile != nullptr;
+  const bool quitAfterRecording = recording;
+  if (recording && !recordFrames)
+    recordFrames = uint32_t(ceilf((flybyAtStart ? std::max(flybyLength - flybyStartTime, 0.0f) : 10.0f) * recordFps));
+  std::string recordName = recordFile ? recordFile : "";
+  uint32_t recordedFrames = 0;
+  float recordSince = 0.0f; // the time since the last kept frame (R)
+  std::thread recordWriter;
+  AviWriter avi;
+  // (the app's main loop knows no other way out off screen: its flag, reached through a member pointer from a subclass)
+  struct AppExit : VulkanApp {
+    using Flag = bool VulkanApp::*;
+    static Flag flag() {
+      return &AppExit::exitRequested_;
+    }
+  };
+  auto stopRecording = [&]() {
+    if (recordWriter.joinable())
+      recordWriter.join();
+    if (avi.file) {
+      avi.close();
+      LLOGL("Recorded %u frames to %s\n", recordedFrames, recordName.c_str());
+    }
+    recording = false;
+    if (app.window_)
+      glfwSetWindowTitle(app.window_, "Simple example");
+  };
+  // R: the next free 001_GrassField_<n>.avi in the current folder, until R again
+  auto startRecording = [&]() {
+    for (uint32_t n = 1;; n++) {
+      recordName = "001_GrassField_" + std::to_string(n) + ".avi";
+      FILE* f = fopen(recordName.c_str(), "rb");
+      if (!f)
+        break;
+      fclose(f);
+    }
+    recording = true;
+    recordedFrames = 0;
+    recordSince = 1.0f / recordFps; // keep the first one
+    recordFrames = 0; // no end
+    if (app.window_)
+      glfwSetWindowTitle(app.window_, ("Simple example - recording " + recordName + " (R stops)").c_str());
+  };
+  auto recordFrame = [&](lvk::TextureHandle texture) {
+    ctx->wait({});
+    const lvk::Dimensions dim = ctx->getDimensions(texture);
+    const lvk::Format format = ctx->getFormat(texture);
+    std::vector<uint8_t> pixels(size_t(dim.width) * dim.height * 4);
+    ctx->download(texture, {.dimensions = {dim.width, dim.height}}, pixels.data());
+    if (recordWriter.joinable())
+      recordWriter.join();
+    if (!recordedFrames) {
+      if (!avi.open(recordName.c_str(), dim.width, dim.height, recordFps)) {
+        LLOGW("Cannot write %s\n", recordName.c_str());
+        stopRecording();
+        if (quitAfterRecording)
+          app.*AppExit::flag() = true;
+        return;
+      }
+      LLOGL("Recording %ux%u at %.0f fps (%.1f GB a minute) to %s...\n", dim.width, dim.height, recordFps,
+            double(avi.rowBytes) * dim.height * recordFps * 60.0 / 1e9, recordName.c_str());
+    }
+    const bool bgra = format == lvk::Format_BGRA_UN8 || format == lvk::Format_BGRA_SRGB8;
+    recordWriter = std::thread([&avi, pixels = std::move(pixels), bgra]() { avi.writeFrame(pixels.data(), bgra); });
+    if (++recordedFrames == recordFrames) {
+      stopRecording();
+      if (quitAfterRecording) {
+        app.*AppExit::flag() = true;
+        if (app.window_)
+          glfwSetWindowShouldClose(app.window_, GLFW_TRUE);
+      }
+    } else if (recordedFrames % 600 == 0) {
+      LLOGL("Recorded %u frames\n", recordedFrames);
+    }
+  };
   struct {
     bool active = false;
     float time = 0.0f;
@@ -10880,6 +11166,8 @@ VULKAN_APP_MAIN {
   app.addKeyCallback([](GLFWwindow*, int key, int, int action, int) {
     if (key == GLFW_KEY_F && action == GLFW_PRESS && !ImGui::GetIO().WantTextInput) // (not while typing into a field)
       g_flybyToggle = true;
+    if (key == GLFW_KEY_R && action == GLFW_PRESS && !ImGui::GetIO().WantTextInput)
+      g_recordToggle = true;
   });
   if (flybyAtStart)
     startFlyby(flybyStartTime);
@@ -11136,7 +11424,7 @@ VULKAN_APP_MAIN {
   float simulatedTime = 0.0f;
   // the controls (hidden in the fly-by), the FPS and the timings
   auto drawUI = [&](const vec3& cameraPos) {
-    if (!flyby.active) {
+    if (!flyby.active && !recording) {
       ImGui::SetNextWindowPos({10, 10}, ImGuiCond_Once);
       ImGui::SetNextWindowCollapsed(true, ImGuiCond_Once);
       ImGui::Begin("Controls", nullptr, ImGuiWindowFlags_AlwaysAutoResize);
@@ -11146,6 +11434,9 @@ VULKAN_APP_MAIN {
           ImGui::Text("Camera");
           if (ImGui::Button("Fly-by (F)"))
             startFlyby(0.0f);
+          ImGui::SameLine();
+          if (ImGui::Button("Record (R)")) // an uncompressed AVI at 30 fps, without the UI; R again stops it
+            g_recordToggle = true;
           ImGui::SameLine();
           ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
           ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
@@ -11349,6 +11640,15 @@ VULKAN_APP_MAIN {
 
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
     LVK_PROFILER_FUNCTION();
+    if (g_recordToggle) {
+      g_recordToggle = false;
+      if (recording)
+        stopRecording();
+      else
+        startRecording();
+    }
+    if (recording)
+      deltaSeconds = quitAfterRecording ? 1.0f / recordFps : std::min(deltaSeconds, 1.0f / recordFps);
 
     const Clock::time_point cpuFrameStart = Clock::now();
     if (cpuPrevFrameMs > 0.0) {
@@ -11524,9 +11824,9 @@ VULKAN_APP_MAIN {
     flyby.letterbox = std::clamp(flyby.letterbox + (flyby.active ? deltaSeconds : -deltaSeconds) / 0.8f, 0.0f, 1.0f);
 
     const float fov = glm::radians(fovDeg);
-    // screenshots run with a fixed time step: the same frame number shows the same wind, whatever the frame rate
+    // screenshots and videos run with a fixed time step: the same frame number shows the same wind, whatever the frame rate
     simulatedTime += deltaSeconds;
-    const float currentTime = app.cfg_.screenshotFrameNumber ? simulatedTime : (float)glfwGetTime();
+    const float currentTime = simulatedTime;
 
     if (animateSeasons)
       season = fmodf(season + deltaSeconds * seasonSpeed, 4.0f);
@@ -12884,7 +13184,19 @@ VULKAN_APP_MAIN {
     cpuTime.submit.add(cpuSubmitMs);
     cpuPrevFrameMs = cpuUpdateMs + cpuCommandsMs + cpuSubmitMs;
     cpuTime.frame.add(cpuPrevFrameMs);
+    if (recording) {
+      // (its wait and download count as the CPU's wait in the next frame)
+      const float frameTime = 1.0f / recordFps;
+      recordSince += deltaSeconds;
+      const bool due = quitAfterRecording || recordSince >= frameTime * 0.999f;
+      if (due) {
+        recordSince = std::min(std::max(recordSince - frameTime, 0.0f), frameTime);
+        recordFrame(swapchainTexture);
+      }
+    }
   });
+  // the window closed while recording: a shorter but playable video
+  stopRecording();
 
   VULKAN_APP_EXIT();
 }
