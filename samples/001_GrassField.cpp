@@ -328,7 +328,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   float rain;               // [0..1] how hard it rains
   float wetness;            // [0..1] how wet the surfaces are
   float puddles;            // [0..1] how much water stands in the hollows
-  uint pad;
+  float soaked;             // [puddles..1] the level the puddles reached: the mud where they stood dries last
 };
 )";
 
@@ -1002,24 +1002,30 @@ float fbmValue(vec2 p, int octaves) {
 // the water standing on the ground after rain [0..1]: in the hollows (curvature > 0) of flat, wet ground (the topographic
 // wetness index) and in the dips of its microrelief, three scales of it: where the water gathers (~30 m), the puddles
 // (~9 m), the small ones and the ragged shores (~2.5 m, faded out below the pixel footprint); a few large puddles among
-// many small ones. level [0..1] rises with the rain. The shore widens with the footprint: far away, the puddles smaller
-// than a pixel blend into the ground instead of flickering
-float puddleShare(vec2 p, float wetIndex, float slope, float curvature, float level, float footprint, out float depth) {
+// many small ones. level [0..1] rises with the rain: they grow from their deepest parts out and shrink back into them;
+// mud = their shores and the ground still soaked where they stood (the level they reached, soaked >= level). The shore
+// widens with the footprint: far away, the puddles smaller than a pixel blend into the ground instead of flickering
+float puddleShare(vec2 p, float wetIndex, float slope, float curvature, float level, float soaked, float footprint, out float depth,
+                  out float mud) {
   depth = -1.0;
-  if (level <= 0.0)
+  mud = 0.0;
+  if (soaked <= 0.0)
     return 0.0;
   float flatGround = 1.0 - smoothstep(0.02, 0.06, slope);
   if (flatGround <= 0.0)
     return 0.0;
   float dips = 0.45 * noised(p * 0.035 + vec2(-4.7, 2.3)).x + 0.35 * noised(p * 0.11).x +
                0.2 * noised(p * 0.4 + vec2(3.1, 7.7)).x * (1.0 - smoothstep(0.5, 2.0, footprint));
-  depth = level * (0.25 * wetIndex + max(curvature, 0.0)) + 0.4 * dips - 0.27;
-  return flatGround * smoothstep(0.0, 0.06 + 0.08 * footprint, depth);
+  float gather = 0.25 * wetIndex + max(curvature, 0.0);
+  float base = 0.4 * dips - 0.27;
+  depth = level * gather + base;
+  mud = flatGround * smoothstep(-0.06, 0.0, soaked * gather + base);
+  return level > 0.0 ? flatGround * smoothstep(0.0, 0.06 + 0.08 * footprint, depth) : 0.0;
 }
 
 float puddleShare(vec2 p, float wetIndex, float slope, float curvature, float level, float footprint) {
-  float depth;
-  return puddleShare(p, wetIndex, slope, curvature, level, footprint, depth);
+  float depth, mud;
+  return puddleShare(p, wetIndex, slope, curvature, level, level, footprint, depth, mud);
 }
 #endif
 )";
@@ -1793,8 +1799,9 @@ void main() {
   // transmitted through the ones lit from behind; it is no mirror either
   float vegetation = (1.0 - rockAmount) * (1.0 - snowCover);
   // rain: water stands in the hollows (the grass thins out in it, see grassCover()), a smooth mirror of the sky
-  float waterDepth; // ~[0..0.3]: below 0 the shore, above it the water deepens
-  float puddle = puddleShare(xz, wet, slope, curvature, pc.perFrame.puddles, footprint, waterDepth) * (1.0 - snowCover);
+  float waterDepth, mud; // ~[0..0.3]: below 0 the shore, above it the water deepens
+  float puddle = puddleShare(xz, wet, slope, curvature, pc.perFrame.puddles, pc.perFrame.soaked, footprint, waterDepth, mud) *
+                 (1.0 - snowCover);
   vegetation *= 1.0 - puddle;
   // a canopy of blades: from above, the darker bases and the ground between them; at grazing angles, the tips. The wind
   // bends them over in waves, showing their paler sides (and a sheen)
@@ -1803,10 +1810,13 @@ void main() {
   float gust = grass > 0.0 ? grass * windGust(xz) : 0.0;
   a *= mix(1.0, mix(0.8, 1.12, smoothstep(0.3, 0.95, grazing)) * (1.0 + 0.3 * gust), grass);
   a = mix(a, a * vec3(1.05, 1.03, 0.85) + vec3(0.004, 0.004, 0.0), grass * smoothstep(0.5, 0.95, grazing)); // yellower tips
-  // the wet ground (less of the rain gets through the canopy): soil soaks it up, the blades and the rock get a film
-  float wetGround = pc.perFrame.wetness * (1.0 - 0.6 * forest) * (1.0 - snowCover);
-  // a band of soaked mud along the shores
-  float shore = waterDepth > -0.06 ? smoothstep(-0.06, 0.0, waterDepth) * (1.0 - puddle) * (1.0 - snowCover) : 0.0;
+  // the wet ground (less of the rain gets through the canopy): soil soaks it up, the blades and the rock get a film. It
+  // dries in patches: the slopes, the knolls and the dry ground first, the wet hollows last
+  float dries = clamp(0.2 + 0.4 * (1.0 - wet) + 4.0 * slope - 0.5 * curvature + 0.3 * n1 + 0.3 * breakup, 0.0, 1.0);
+  float wetGround = smoothstep(0.6 * dries, 0.6 * dries + 0.4, pc.perFrame.wetness) * (1.0 - 0.6 * forest) * (1.0 - snowCover);
+  // soaked mud along the shores and where the puddles stood
+  float shore = mud * (1.0 - puddle) * (1.0 - snowCover);
+  wetGround = max(wetGround, shore);
   a *= 1.0 - 0.45 * shore;
   a = wetAlbedo(a, wetGround, mix(mix(0.9, 0.3, grass), 0.4, rockAmount));
   roughness = wetRoughness(roughness, wetGround);
@@ -6783,7 +6793,7 @@ struct PerFrame {
   float rain;
   float wetness;
   float puddles;
-  uint32_t pad;
+  float soaked;
 };
 static_assert(sizeof(PerFrame) == 5 * 64 + 6 * 16 + 36 * 4 + 32);
 
@@ -8699,7 +8709,7 @@ VULKAN_APP_MAIN {
   bool cloudsEnabled = true;
   float cloudCoverage = 0.45f;
   float rainAmount = 0.0f; // [0..1]
-  bool passingShower = false; // the rain comes and goes on a cycle (see kShowerPeriod)
+  float weatherStart = -1.0f; // s: the weather cycle starts at this time of it (see kForecast), < 0 = off
   bool flybyAtStart = false; // the demo plays its fly-by from the start
   float flybyStartTime = 0.0f; // seconds into the fly-by (repeatable shots together with --screenshot-frame)
   bool airplaneEnabled = false; // the airplane in the free camera too
@@ -8722,8 +8732,8 @@ VULKAN_APP_MAIN {
       cloudCoverage = (float)atof(argv[++i]);
     } else if (!strcmp(argv[i], "--rain") && i + 1 < argc) {
       rainAmount = (float)atof(argv[++i]);
-    } else if (!strcmp(argv[i], "--shower")) {
-      passingShower = true;
+    } else if (!strcmp(argv[i], "--weather") && i + 1 < argc) {
+      weatherStart = std::max((float)atof(argv[++i]), 0.0f);
     } else if (!strcmp(argv[i], "--no-clouds")) {
       cloudsEnabled = false;
     } else if (!strcmp(argv[i], "--no-grass"))
@@ -9985,16 +9995,83 @@ VULKAN_APP_MAIN {
   float haze = 3.0f; // aerosols relative to a clear atmosphere
   float lutHaze = -1.0f; // of the transmittance and multiple scattering LUTs
   // weather: the rain brings the clouds and the haze (overcast follows it), the surfaces get wet and puddles fill (they
-  // dry out after it); a passing shower builds up, pours down and clears on a cycle
-  constexpr float kShowerPeriod = 150.0f;
+  // dry out after it). The weather cycle follows a forecast instead: the cumulus builds up, a front's deck moves in with
+  // its gusts, showers turn into a downpour, it eases off, the deck breaks up and the sun dries the ground
+  struct WeatherKey {
+    float t, cumulus, deck, rain, wind; // s; cumulus adds to the cloud coverage, wind to the wind (relative)
+    const char* name;
+  };
+  constexpr float kWeatherPeriod = 240.0f;
+  constexpr WeatherKey kForecast[] = {
+      {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, "Fair"},
+      {30.0f, 0.25f, 0.0f, 0.0f, 0.1f, "Cumulus building"},
+      {55.0f, 0.3f, 0.45f, 0.0f, 0.6f, "A front moving in"},
+      {70.0f, 0.3f, 0.6f, 0.35f, 0.8f, "Showers"},
+      {90.0f, 0.3f, 1.0f, 1.0f, 1.0f, "Downpour"},
+      {125.0f, 0.3f, 1.0f, 0.8f, 0.6f, "Downpour"},
+      {145.0f, 0.3f, 0.7f, 0.3f, 0.4f, "Easing off"},
+      {160.0f, 0.25f, 0.5f, 0.0f, 0.3f, "The rain stops"},
+      {185.0f, 0.15f, 0.15f, 0.0f, 0.1f, "Clearing"},
+      {205.0f, 0.0f, 0.0f, 0.0f, 0.0f, "Drying"},
+      {kWeatherPeriod, 0.0f, 0.0f, 0.0f, 0.0f, "Fair"},
+  };
+  constexpr uint32_t kNumForecastKeys = sizeof(kForecast) / sizeof(kForecast[0]);
+  auto forecast = [&](float t) {
+    t = fmodf(t, kWeatherPeriod);
+    uint32_t i = 1;
+    while (i + 1 < kNumForecastKeys && kForecast[i].t < t)
+      i++;
+    const WeatherKey& a = kForecast[i - 1];
+    const WeatherKey& b = kForecast[i];
+    const float x = glm::smoothstep(a.t, b.t, t);
+    return WeatherKey{.t = t,
+                      .cumulus = glm::mix(a.cumulus, b.cumulus, x),
+                      .deck = glm::mix(a.deck, b.deck, x),
+                      .rain = glm::mix(a.rain, b.rain, x),
+                      .wind = glm::mix(a.wind, b.wind, x),
+                      .name = a.name};
+  };
+  constexpr uint32_t kForecastSamples = 96;
+  float forecastRain[kForecastSamples];
+  for (uint32_t i = 0; i != kForecastSamples; i++)
+    forecastRain[i] = forecast(kWeatherPeriod * float(i) / float(kForecastSamples)).rain;
   constexpr uint32_t kMaxRainDrops = 300000;
   constexpr float kRainMaxSpeed = 5.0f; // m/s: the camera carries the rain along when faster
   const vec3 kRainBox(40.0f, 24.0f, 40.0f);
   vec3 rainDrift(0.0f); // see codeRainPC
-  float showerTime = 0.0f;
+  bool weatherCycle = weatherStart >= 0.0f;
+  float weatherTime = std::max(weatherStart, 0.0f); // s, see kForecast
+  float weatherSpeed = 1.0f;
   float overcast = rainAmount;
   float wetness = rainAmount > 0.0f ? 1.0f : 0.0f;
   float puddles = wetness;
+  float soaked = puddles;
+  // the surfaces: wet within seconds of the rain, the puddles fill once the ground is soaked; after it the sun and the
+  // wind dry them (slower under the deck), the mud where the water stood last
+  auto stepSurfaces = [&](float dt, float rain, float deck, float wind) {
+    const float drying = (0.3f + 0.7f * (1.0f - deck)) * (1.0f + 0.5f * wind);
+    if (rain > 0.02f) {
+      wetness = std::min(wetness + dt * rain / 8.0f, 1.0f);
+      if (wetness > 0.8f)
+        puddles = std::min(puddles + dt * rain / 30.0f, 1.0f);
+    } else {
+      wetness = std::max(wetness - dt * drying / 60.0f, 0.0f);
+      puddles = std::max(puddles - dt * drying / 480.0f, 0.0f);
+    }
+    soaked = std::max(soaked - dt * drying / 800.0f, puddles);
+  };
+  // a jump in the cycle: the surfaces as the cycle before left them
+  auto seekWeather = [&](float t) {
+    wetness = puddles = soaked = 0.0f;
+    constexpr float kStep = 0.5f;
+    for (float s = 0.0f; s < kWeatherPeriod + t; s += kStep) {
+      const WeatherKey w = forecast(s);
+      stepSurfaces(kStep, w.rain, w.deck, w.wind);
+    }
+    weatherTime = t;
+  };
+  if (weatherCycle)
+    seekWeather(weatherTime);
   float cameraSpeed = 10.0f; // m/s, Shift = x10
   bool cameraClampToGround = true;
   bool profileGpu = true;
@@ -10642,12 +10719,18 @@ VULKAN_APP_MAIN {
           ImGui::SliderFloat("Cirrus Coverage", &cirrusCoverage, 0.0f, 1.0f, "%.2f");
           ImGui::SliderFloat("Cirrus Optical Depth", &cirrusOpticalDepth, 0.0f, 1.0f, "%.2f");
           ImGui::Separator();
-          ImGui::BeginDisabled(passingShower);
+          ImGui::BeginDisabled(weatherCycle);
           ImGui::SliderFloat("Rain", &rainAmount, 0.0f, 1.0f, "%.2f");
           ImGui::EndDisabled();
-          if (ImGui::Checkbox("Passing Shower", &passingShower))
-            showerTime = 0.0f;
-          ImGui::Text("Overcast %.2f, wetness %.2f, puddles %.2f", overcast, wetness, puddles);
+          ImGui::Checkbox("Weather Cycle", &weatherCycle);
+          if (weatherCycle) {
+            if (ImGui::SliderFloat("Weather Time", &weatherTime, 0.0f, kWeatherPeriod, "%.0f s"))
+              seekWeather(weatherTime);
+            ImGui::SliderFloat("Weather Speed", &weatherSpeed, 0.25f, 8.0f, "x%.2f", ImGuiSliderFlags_Logarithmic);
+            // the rain over the cycle
+            ImGui::PlotLines("##Forecast", forecastRain, kForecastSamples, 0, forecast(weatherTime).name, 0.0f, 1.0f, ImVec2(0.0f, 40.0f));
+          }
+          ImGui::Text("Overcast %.2f, wetness %.2f, puddles %.2f, mud %.2f", overcast, wetness, puddles, soaked);
           ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Terrain & Forest")) {
@@ -10924,23 +11007,21 @@ VULKAN_APP_MAIN {
       season = fmodf(season + deltaSeconds * seasonSpeed, 4.0f);
     const float snow = snowFromSeason(season);
 
-    if (passingShower) {
-      showerTime += deltaSeconds;
-      const float t = fmodf(showerTime, kShowerPeriod);
-      rainAmount = glm::smoothstep(15.0f, 35.0f, t) * (1.0f - glm::smoothstep(75.0f, 100.0f, t));
+    float cumulus = 0.0f, gusts = 0.0f; // the weather cycle's (see kForecast)
+    if (weatherCycle) {
+      const float dt = deltaSeconds * weatherSpeed;
+      weatherTime = fmodf(weatherTime + dt, kWeatherPeriod);
+      const WeatherKey w = forecast(weatherTime);
+      rainAmount = w.rain;
+      overcast = w.deck;
+      cumulus = w.cumulus;
+      gusts = w.wind;
+      stepSurfaces(dt, rainAmount, overcast, gusts);
+    } else {
+      overcast += (rainAmount - overcast) * std::min(deltaSeconds / (rainAmount > overcast ? 6.0f : 25.0f), 1.0f);
+      stepSurfaces(deltaSeconds, rainAmount, overcast, 0.0f);
     }
-    {
-      const float target = rainAmount;
-      overcast += (target - overcast) * std::min(deltaSeconds / (target > overcast ? 6.0f : 25.0f), 1.0f);
-      if (rainAmount > 0.02f) {
-        wetness = std::min(wetness + deltaSeconds * rainAmount / 8.0f, 1.0f);
-        if (wetness > 0.8f)
-          puddles = std::min(puddles + deltaSeconds * rainAmount / 30.0f, 1.0f);
-      } else {
-        wetness = std::max(wetness - deltaSeconds / 60.0f, 0.0f);
-        puddles = std::max(puddles - deltaSeconds / 90.0f, 0.0f);
-      }
-    }
+    const float windNow = windStrength * (1.0f + 1.5f * gusts);
     const float hazeNow = haze + 8.0f * overcast;
     const float deck = cloudsEnabled ? overcast : 0.0f; // the rain's cloud deck: the light beneath it comes from the clouds
 
@@ -11139,6 +11220,7 @@ VULKAN_APP_MAIN {
         .rain = rainAmount,
         .wetness = wetness,
         .puddles = puddles,
+        .soaked = soaked,
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -11149,7 +11231,7 @@ VULKAN_APP_MAIN {
         // a rain's deck hangs lower (its base ~1.5 km, see deckDensity())
         .layer = vec4(glm::mix(cloudBase, std::min(cloudBase, 1100.0f), deck),
                       cloudBase + glm::mix(cloudThickness, std::max(cloudThickness, 4500.0f), overcast),
-                      cloudCoverage, // the deck covers the sky (see cloudDeck())
+                      std::min(cloudCoverage + cumulus, 1.0f), // the deck covers the sky (see cloudDeck())
                       cloudDensity * (1.0f + 3.0f * overcast)),
         .wind = vec4(-vec2(cosf(cloudWindRad), sinf(cloudWindRad)) * (cloudWindSpeed * currentTime),
                      -0.1f * cloudWindSpeed * currentTime,
@@ -11274,10 +11356,10 @@ VULKAN_APP_MAIN {
       const float windRad = glm::radians(windAngle);
       const WindParams windParams = {
           .time = currentTime,
-          .windStrength = windStrength,
+          .windStrength = windNow,
           .windFreq = windFrequency,
           .windSpeed = windSpeed,
-          .gustStrength = gustStrength,
+          .gustStrength = gustStrength * (1.0f + 2.0f * gusts),
           .gustFreq = gustFrequency,
           .windDirX = cosf(windRad),
           .windDirY = sinf(windRad),
@@ -11357,7 +11439,7 @@ VULKAN_APP_MAIN {
             .poses = ctx->gpuAddress(bufSegmentPoses),
             .numSegments = totalSegments,
             .pass = pass,
-            .treeWind = treeWind,
+            .treeWind = treeWind * (1.0f + 1.5f * gusts),
             .first = range[1],
             .count = count,
         };
@@ -11988,7 +12070,7 @@ VULKAN_APP_MAIN {
             vec4 fall, box, motion, drift;
             uint64_t perFrame;
           } rainPC = {
-              .fall = vec4(6.0f * windStrength * cosf(windRad), -8.0f, 6.0f * windStrength * sinf(windRad), shutter),
+              .fall = vec4(6.0f * windNow * cosf(windRad), -8.0f, 6.0f * windNow * sinf(windRad), shutter),
               .box = vec4(kRainBox, 0.6f),
               .motion = vec4(rainVelocity, 0.0f),
               .drift = vec4(rainDrift, 0.0f),
