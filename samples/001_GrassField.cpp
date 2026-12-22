@@ -10707,6 +10707,11 @@ VULKAN_APP_MAIN {
     float clearance; // the camera stays this high above the ground
     float planeDuration = 0.0f; // an airplane flies along planePath (a Bezier curve) over this many seconds from the start
     std::array<vec3, 4> planePath = {};
+    // a storm: the rain's deck closes over the sky from stormStart (s) for stormLength, the rain (up to stormRain) follows
+    // it, the wind picks up; lightning strikes at lightningAt (s) and at random after it. From stormEnd (s) it breaks up
+    // again over stormLength, the rain stopping first. Every shot starts dry
+    float stormStart = -1.0f, stormLength = 0.0f, stormRain = 0.0f, stormEnd = FLT_MAX;
+    float lightningAt = -1.0f;
   };
   std::vector<FlybyShot> flybyShots;
   {
@@ -10752,6 +10757,17 @@ VULKAN_APP_MAIN {
                           end + 150.0f * f - 40.0f * r + 2.0f * up, end - 15.0f * f - 45.0f * r + 10.0f * up}},
            line(above(a, 5.0f), above(b, 4.0f)),
            line(at(peak + toValley * 3000.0f, 0.55f * summit.y), at(peak + toValley * 3000.0f, 0.45f * summit.y)));
+    }
+    // the storm: a slow flight over the wet meadows towards the low sun in a gap of the mountains; a front's deck rolls
+    // over at once, it pours and the far mountains light up with lightning; then it passes, the sun on the wet valley
+    {
+      const float heading = glm::radians(-132.3f), pitch = glm::radians(-0.5f);
+      const vec3 dir(sinf(heading) * cosf(pitch), sinf(pitch), cosf(heading) * cosf(pitch));
+      const vec3 a(288.0f, 40.0f, 600.0f), b = a + vec3(dir.x, 0.0f, dir.z) * 180.0f;
+      shot({.name = "Storm", .duration = 26.0f, .fov = {47.0f, 45.0f}, .sunElevation = 11.0f, .sunAzimuth = 226.0f,
+            .season = {2.0f, 2.0f}, .clouds = {0.4f, 0.5f}, .haze = 6.0f, .wind = 0.5f, .ev = 0.2f, .clearance = 30.0f,
+            .stormStart = 0.0f, .stormLength = 8.0f, .stormRain = 0.95f, .stormEnd = 17.0f, .lightningAt = 10.5f},
+           line(a, b), line(a + dir * 4000.0f, b + dir * 4000.0f));
     }
     // dawn: rising over the valley towards the sun, the haze glowing in its light
     shot({.name = "Dawn", .duration = 10.0f, .fov = {50.0f, 46.0f}, .sunElevation = 2.5f, .sunAzimuth = 192.0f,
@@ -11461,6 +11477,9 @@ VULKAN_APP_MAIN {
         exposureReset = true;
         cloudHistoryValid = false;
         hizValid = false;
+        weatherCycle = false;
+        overcast = wetness = puddles = soaked = washed = 0.0f;
+        lightningAge = lightningWait = -1.0f;
       }
       const float x = std::clamp(t / shot.duration, 0.0f, 1.0f);
       const float u = glm::mix(x, x * x * (3.0f - 2.0f * x), 0.6f); // eased at both ends, still moving there
@@ -11479,7 +11498,14 @@ VULKAN_APP_MAIN {
       cloudsEnabled = true;
       cloudCoverage = glm::mix(shot.clouds.x, shot.clouds.y, x);
       haze = shot.haze;
-      windStrength = shot.wind;
+      const float storm = shot.stormStart < 0.0f ? 0.0f
+                                                 : glm::smoothstep(shot.stormStart, shot.stormStart + shot.stormLength, t) *
+                                                       (1.0f - glm::smoothstep(shot.stormEnd, shot.stormEnd + shot.stormLength, t));
+      overcast = storm;
+      rainAmount = shot.stormRain * glm::smoothstep(0.4f, 1.0f, storm);
+      if (shot.lightningAt >= 0.0f && t >= shot.lightningAt && t - deltaSeconds < shot.lightningAt)
+        firstLightning = lightningWait = 0.0f; // (see the "Strike" button)
+      windStrength = shot.wind * (1.0f + 1.5f * storm);
       exposureCompensation = shot.ev;
       if (shot.planeDuration > 0.0f)
         flyPlane(shot.planePath, shot.planeDuration, t);
@@ -11517,7 +11543,8 @@ VULKAN_APP_MAIN {
       gusts = w.wind;
       stepSurfaces(dt, rainAmount, overcast, gusts);
     } else {
-      overcast += (rainAmount - overcast) * std::min(deltaSeconds / (rainAmount > overcast ? 6.0f : 25.0f), 1.0f);
+      if (!flyby.active) // (the fly-by sets the deck)
+        overcast += (rainAmount - overcast) * std::min(deltaSeconds / (rainAmount > overcast ? 6.0f : 25.0f), 1.0f);
       stepSurfaces(deltaSeconds, rainAmount, overcast, 0.0f);
     }
     const float windNow = windStrength * (1.0f + 1.5f * gusts);
