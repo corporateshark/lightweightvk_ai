@@ -316,7 +316,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texSkyVisibility;    // near and far: the share of the sky above the terrain's horizon
   uint texSkyVisibilityFar;
   uint texAerialTransmittance;
-  uint texSkyShadow;        // the in-scattering the terrain's shadows take from the sky
+  uint texSkyShadow;        // what the shadows take from the sky's in-scattering (signed: the deck's patches add grey)
   SkyLight skyLight;
   Clouds clouds;
   uvec2 forestProtos;       // ForestProtos: the impostor atlases (the crowns' self-shadowing, see crownSunlight())
@@ -2282,7 +2282,9 @@ void main() {
   vec3 L = vec3(0.0);
   vec3 T = vec3(1.0);
   integrateSegment(ro, rd, 0.0, atmosphereRayLength(ro, rd), 32, sunDir, pc.texTransmittance, pc.texMultiScat, pc.samp, L, T);
-  L = mix(L, meanSkyRadiance(pc.skyLight) * (1.0 - T), pc.overcast * pc.overcast); // (about the deck's share of the sky)
+  // under the deck: its light (about its share of the sky), brighter towards the zenith (the CIE overcast sky)
+  float overcastLimb = 3.0 * (1.0 + 2.0 * max(rd.y, 0.0)) / 7.0;
+  L = mix(L, meanSkyRadiance(pc.skyLight) * (1.0 - T) * overcastLimb, pc.overcast * pc.overcast);
   imageStore(kTextures2DInOut[pc.texOut], xy, vec4(L, 1.0));
 }
 )";
@@ -2378,7 +2380,10 @@ void main() {
         vec3 sampleT = exp(-m.ext * dt);
         vec3 w = T * (1.0 - sampleT) / m.ext;
         vec3 pw = pc.cameraPos.xyz + rd * (t * 1000.0);
-        L += w * (sun * sunVisibility(pw) * cloudShadow(clouds, pw, sunDir) + ambient);
+        // under a patch of the deck the air takes its grey light (the sky-view knows only the deck's share of the sky)
+        float above = clouds.overcast > 0.0 && pw.y < clouds.layer.y ? cloudDeck(clouds, pw.xz) : 0.0;
+        vec3 ambientHere = above > deck ? mix(ms, overcastLight, above) * (m.scatR + m.scatM) : ambient;
+        L += w * (sun * sunVisibility(pw) * cloudShadow(clouds, pw, sunDir) + ambientHere);
         Lun += w * (sun + ambient);
         T *= sampleT;
         // rain shafts: grey veils of drops (~0.6/km: a few km of heavy rain dim what is behind), lit by the deck above
@@ -2399,7 +2404,8 @@ void main() {
     imageStore(kTextures3DInOut[pc.texOut], ivec3(xy, z), vec4(L, 1.0));
     imageStore(kTextures3DInOut[pc.texOutT], ivec3(xy, z), vec4(T, 1.0));
   }
-  imageStore(kTextures2DInOut[pc.texSkyShadow], xy, vec4(max(Lun - L, vec3(0.0)), 0.0));
+  // signed: the light the shadows take, less the deck's grey light under its patches
+  imageStore(kTextures2DInOut[pc.texSkyShadow], xy, vec4(Lun - L, 0.0));
 }
 )";
 
@@ -3383,6 +3389,9 @@ void main() {
     float thickness = c.layer.y - c.layer.x;
     float mu = dot(rd, sunDir);
     float phase0 = cloudPhase(mu);
+    // the deck's diffuse light is brightest straight up (or down), ~3x the horizon's (the CIE overcast sky); the same
+    // irradiance as a uniform one
+    float overcastLimb = 3.0 * (1.0 + 2.0 * abs(rd.y)) / 7.0;
     float jitter = fract(52.9829189 * fract(dot(vec2(xy) + 5.588238 * float(uint(pc.cameraPos.w) % 64u), vec2(0.06711056, 0.00583715))));
     // long steps through clear air; at a cloud, one step back and short steps (about a pixel or two) through it
     float t = t0;
@@ -3456,7 +3465,7 @@ void main() {
           if (deck > 0.0) {
             float depth = deckDensity(c, p, deck).y;
             float white = dot(E, vec3(0.2126, 0.7152, 0.0722)) * (depth < 0.0 ? 0.75 : 1.0);
-            sun += vec3(white * (mu0 / PI) / (1.0 + 0.11 * (20.0 + 65.0 * abs(depth)))) * deck;
+            sun += vec3(white * (mu0 / PI) / (1.0 + 0.11 * (20.0 + 65.0 * abs(depth)))) * (deck * overcastLimb);
           }
           vec3 S = sigma * (sun + ambient); // the albedo of the droplets is ~1
           float Ts = exp(-sigma * dt);
@@ -3807,7 +3816,8 @@ void main() {
   vec2 sunH = sunDir.xz / max(length(sunDir.xz), 1e-5);
   vec2 uv = skyViewUv(hitsGround, dir.y, dot(dirH, sunH), r);
   vec3 L = sampleLut(pc.perFrame.texSkyView, pc.perFrame.sampAtmosphere, uv);
-  // minus the light the terrain's shadows keep from being scattered (light shafts)
+  // minus the light the terrain's and the clouds' shadows keep from being scattered (light shafts); under a patch of
+  // the deck, its grey light instead of the clear sky's
   vec3 lost = textureBindless2D(pc.perFrame.texSkyShadow, pc.perFrame.sampAtmosphere, gl_FragCoord.xy * pc.perFrame.viewport.zw).rgb;
   L = max(L - lost, vec3(0.0));
 
@@ -10172,6 +10182,7 @@ VULKAN_APP_MAIN {
   float wetness = rainAmount > 0.0f ? 1.0f : 0.0f;
   float puddles = wetness;
   float soaked = puddles;
+  float washed = wetness; // [0..1] the rain has washed the aerosols out of the air: crisp after it, hazy again in minutes
   // the surfaces: wet within seconds of the rain, the puddles fill once the ground is soaked; after it the sun and the
   // wind dry them (slower under the deck), the mud where the water stood last
   auto stepSurfaces = [&](float dt, float rain, float deck, float wind) {
@@ -10185,10 +10196,11 @@ VULKAN_APP_MAIN {
       puddles = std::max(puddles - dt * drying / 480.0f, 0.0f);
     }
     soaked = std::max(soaked - dt * drying / 800.0f, puddles);
+    washed = rain > 0.02f ? std::min(washed + dt * rain / 40.0f, 1.0f) : std::max(washed - dt / 300.0f, 0.0f);
   };
   // a jump in the cycle: the surfaces as the cycle before left them
   auto seekWeather = [&](float t) {
-    wetness = puddles = soaked = 0.0f;
+    wetness = puddles = soaked = washed = 0.0f;
     constexpr float kStep = 0.5f;
     for (float s = 0.0f; s < kWeatherPeriod + t; s += kStep) {
       const WeatherKey w = forecast(s);
@@ -10857,6 +10869,7 @@ VULKAN_APP_MAIN {
             ImGui::PlotLines("##Forecast", forecastRain, kForecastSamples, 0, forecast(weatherTime).name, 0.0f, 1.0f, ImVec2(0.0f, 40.0f));
           }
           ImGui::Text("Overcast %.2f, wetness %.2f, puddles %.2f, mud %.2f", overcast, wetness, puddles, soaked);
+          ImGui::Text("Aerosols washed out by the rain: %.0f%%", 100.0f * 0.6f * washed);
           ImGui::Checkbox("Screen-Space Reflections", &screenReflections);
           ImGui::EndTabItem();
         }
@@ -11150,7 +11163,9 @@ VULKAN_APP_MAIN {
       stepSurfaces(deltaSeconds, rainAmount, overcast, 0.0f);
     }
     const float windNow = windStrength * (1.0f + 1.5f * gusts);
-    const float hazeNow = haze + 8.0f * overcast;
+    // the air: moister and hazier under the deck, a mist in the rain, which washes the aerosols out: crisp after it (not
+    // too hazy: a turbid sky turns grey). In steps: the transmittance and multiple scattering LUTs are rebuilt on a change
+    const float hazeNow = roundf((haze * (1.0f + overcast) * (1.0f - 0.6f * washed) + 3.0f * rainAmount) * 20.0f) / 20.0f;
     const float deck = cloudsEnabled ? overcast : 0.0f; // the rain's cloud deck: the light beneath it comes from the clouds
 
     // camera: speed, stay above the ground and inside the far heightmap
