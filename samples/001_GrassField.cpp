@@ -3497,6 +3497,17 @@ void main() {
               d += s;
               s *= 1.9;
             }
+            // beyond the march (~1.5 km), out of the layer: a rain's deck towards the sun shades the thin edges of its
+            // patches (lit as if in the clear, they were bright cracks in the overcast)
+            if (reach > -0.3) {
+              float seg = max(min((c.layer.y - p.y) / max(sunDir.y, 0.05), 20000.0) - d, 0.0) / 3.0;
+              for (int j = 0; j != 3 && seg > 0.0; j++) {
+                vec3 q = p + sunDir * (d + (float(j) + 0.5) * seg);
+                float r = deckReach(c, q.xz);
+                if (r > 0.0)
+                  tau += deckDensity(c, q, r).x * seg;
+              }
+            }
             tau *= c.layer.w;
             // the vertical optical depths of the cloud above and below (coarse, out to 900 m, finer close by)
             float tauUp = verticalDepth(c, p, thickness, 1.0);
