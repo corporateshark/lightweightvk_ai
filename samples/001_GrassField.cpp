@@ -11530,21 +11530,41 @@ VULKAN_APP_MAIN {
         lightningWait = -logf(1.0f - uniform01(lightningRng)) / rate;
       lightningWait -= deltaSeconds;
       if (lightningWait < 0.0f && (rate > 0.0f || firstLightning >= 0.0f)) {
+        const bool forced = firstLightning >= 0.0f; // (always with a bolt)
         firstLightning = -1.0f;
-        // where the camera looks: across the middle of the view, a few km away (in a downpour the air is thick)
+        // where the camera looks: across the middle of the view, far away; of a dozen spots, the one where the most of a
+        // bolt from the deck's base (see kDeckBase) down to the ground clears the terrain in front
         const vec3 eye = app.camera_.getPosition();
         const mat4 view = app.camera_.getViewMatrix();
         const vec3 forward = -vec3(view[0][2], view[1][2], view[2][2]);
         const float halfH = atanf(tanf(0.5f * glm::radians(fovDeg)) * views[0].aspectRatio);
-        const float a = atan2f(forward.x, forward.z) + 0.8f * halfH * (2.0f * uniform01(lightningRng) - 1.0f);
-        const float r = glm::mix(kLightningNear, kLightningFar, uniform01(lightningRng));
-        const float h = glm::mix(0.2f, 0.5f, uniform01(lightningRng));
-        lightningPos = vec3(eye.x + r * sinf(a), h, eye.z + r * cosf(a));
+        const float deckBase = glm::mix(cloudBase, std::min(cloudBase, 1100.0f), deck) + 450.0f * deck;
+        int bestSeen = -1;
+        for (int i = 0; i != 12; i++) {
+          const float a = atan2f(forward.x, forward.z) + 0.8f * halfH * (2.0f * uniform01(lightningRng) - 1.0f);
+          const float r = glm::mix(kLightningNear, kLightningFar, uniform01(lightningRng));
+          const vec2 xz(eye.x + r * sinf(a), eye.z + r * cosf(a));
+          const float ground = groundHeight(xz.x, xz.y);
+          int seen = 0; // of 12 points up the bolt, those in sight
+          for (int k = 0; k != 12; k++) {
+            const vec3 q(xz.x, glm::mix(ground, deckBase, (float(k) + 0.5f) / 12.0f), xz.y);
+            bool clear = true;
+            for (int j = 1; j != 48 && clear; j++) {
+              const vec3 o = glm::mix(eye, q, float(j) / 48.0f);
+              clear = groundHeight(o.x, o.z) < o.y;
+            }
+            seen += clear ? 1 : 0;
+          }
+          if (seen > bestSeen) {
+            bestSeen = seen;
+            lightningPos = vec3(xz.x, 0.0f, xz.y);
+          }
+        }
+        lightningPos.y = glm::mix(0.2f, 0.5f, uniform01(lightningRng)); // the height in the clouds (a fraction)
         boltPoints.clear();
-        // to the ground, from inside the deck (see kDeckBase): far away, only the part just under the base clears the ridges
-        if (uniform01(lightningRng) < 0.75f)
-          makeBolt(vec3(lightningPos.x, glm::mix(cloudBase, std::min(cloudBase, 1100.0f), deck) + 450.0f * deck + 400.0f, lightningPos.z),
-                   eye);
+        // to the ground, from inside the deck
+        if (uniform01(lightningRng) < 0.75f || forced)
+          makeBolt(vec3(lightningPos.x, deckBase + 400.0f, lightningPos.z), eye);
         const int strokes = uniform01(lightningRng) < 0.33f ? 1 : 2 + int(uniform01(lightningRng) * 5.99f);
         float t = 0.08f;
         lightningEnd = 0.0f;
