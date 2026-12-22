@@ -316,7 +316,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texSkyVisibility;    // near and far: the share of the sky above the terrain's horizon
   uint texSkyVisibilityFar;
   uint texAerialTransmittance;
-  uint texSkyShadow;        // what the shadows take from the sky's in-scattering (signed: the deck's patches add grey)
+  uint texSkyShadow;        // the share of the sky's in-scattering the shadows leave (> 1: the deck's patches add grey)
   SkyLight skyLight;
   Clouds clouds;
   uvec2 forestProtos;       // ForestProtos: the impostor atlases (the crowns' self-shadowing, see crownSunlight())
@@ -2292,7 +2292,7 @@ void main() {
   integrateSegment(ro, rd, 0.0, atmosphereRayLength(ro, rd), 32, sunDir, pc.texTransmittance, pc.texMultiScat, pc.samp, L, T);
   // under the deck: its light (about its share of the sky), brighter towards the zenith (the CIE overcast sky)
   float overcastLimb = 3.0 * (1.0 + 2.0 * max(rd.y, 0.0)) / 7.0;
-  L = mix(L, meanSkyRadiance(pc.skyLight) * (1.0 - T) * overcastLimb, pc.overcast * pc.overcast);
+  L = mix(L, meanSkyRadiance(pc.skyLight) * (1.0 - T) * overcastLimb, pc.overcast * pc.overcast * sqrt(pc.overcast));
   imageStore(kTextures2DInOut[pc.texOut], xy, vec4(L, 1.0));
 }
 )";
@@ -2381,8 +2381,8 @@ void main() {
         float earthShadow = raySphere(p, sunDir, kRb) > 0.0 ? 0.0 : 1.0;
         vec3 ms = sampleLut(pc.texMultiScat, pc.samp, multiScatUv(r, sunCos));
         Clouds clouds = pc.clouds;
-        // no sunlight under a rain's deck, also beyond the cloud shadow map (the deck covers about overcast^2 of the sky)
-        float deck = clouds.overcast * clouds.overcast;
+        // no sunlight under a rain's deck, also beyond the cloud shadow map (the deck covers about deckShare() of the sky)
+        float deck = deckShare(clouds.overcast);
         vec3 sun = earthShadow * sunT * (m.scatR * pR + m.scatM * pM) * (1.0 - deck);
         vec3 ambient = mix(ms, overcastLight, deck) * (m.scatR + m.scatM);
         vec3 sampleT = exp(-m.ext * dt);
@@ -2412,8 +2412,9 @@ void main() {
     imageStore(kTextures3DInOut[pc.texOut], ivec3(xy, z), vec4(L, 1.0));
     imageStore(kTextures3DInOut[pc.texOutT], ivec3(xy, z), vec4(T, 1.0));
   }
-  // signed: the light the shadows take, less the deck's grey light under its patches
-  imageStore(kTextures2DInOut[pc.texSkyShadow], xy, vec4(Lun - L, 0.0));
+  // a ratio, not the light taken: smooth near the sun, where the light itself changes fast (interpolated, the taken
+  // light would overshoot the sky-view's and clip its red to black, a blue blot)
+  imageStore(kTextures2DInOut[pc.texSkyShadow], xy, vec4(min(L / max(Lun, vec3(1e-6)), vec3(8.0)), 0.0));
 }
 )";
 
@@ -2449,21 +2450,32 @@ vec2 cloudWeather(Clouds c, vec2 xz) {
   return vec2(cov, clamp(m.r * 1.6 - 0.35 + c.layer.z * 0.4, 0.0, 1.0));
 }
 
-// where a rain's deck has spread [0..1]: patches of tens of km that grow with the overcast and join up (one smooth noise
-// decides where first), so the sky clouds over front by front
-float cloudDeck(Clouds c, vec2 xz) {
+// the share of the sky a rain's deck covers (see deckReach())
+float deckShare(float overcast) {
+  return overcast * overcast * sqrt(overcast);
+}
+
+// how far inside a patch of a rain's deck xz is (< 0: outside): patches of tens of km that grow with the overcast and
+// join up (one smooth noise decides where first), so the sky clouds over front by front. They cover about overcast^2.5
+// of the sky: showers at 0.5, half the sky at 0.75, closed only at 1 (gaps and glimpses of the sun until then)
+float deckReach(Clouds c, vec2 xz) {
   if (c.overcast <= 0.0)
-    return 0.0;
+    return -1.0;
   vec2 q = (xz + c.wind.xy * 0.3) / kCloudWeatherPeriod;
   float field = cloudNoise(c.texShape, c.sampRepeat, vec3(q.y * 1.3 + 0.4, 0.21, q.x * 1.3 + 0.7)).g;
-  // gaps (and glimpses of the sun) until the overcast is nearly full; closed only at 1
   field = clamp(field * 2.0 - 0.5, 0.0, 1.0); // (the noise spans ~[0.3..0.7])
-  return smoothstep(0.0, 0.15, 0.1 + 1.05 * c.overcast * c.overcast - field);
+  return 1.2 * deckShare(c.overcast) - 0.05 - field;
+}
+
+// where a rain's deck has spread [0..1]
+float cloudDeck(Clouds c, vec2 xz) {
+  return smoothstep(0.0, 0.15, deckReach(c, xz));
 }
 
 // a rain's deck (nimbostratus) seen from below is no flat slab: its depth varies over kilometers (darker cores of heavy
 // rain, lighter thin parts), its diffuse base sags under the cores, and ragged shreds (pannus, scud) drift faster below it.
-// x = the density [0..1] (where cloudDeck() spreads it); y = how deep the deck is above p [0..1], negative in the scud
+// x = the density [0..1] (where cloudDeck() spreads it); y = how deep the deck is above p [0..1], negative in the scud.
+// reach: see deckReach()
 const float kDeckBase = 450.0; // m: the deck's mean base above the layer's base under a full overcast: room for the scud
 
 // where the deck is deep, its rain heavy [0..1]: kilometers wide
@@ -2485,21 +2497,37 @@ float rainShaft(Clouds c, vec3 p) {
   vec2 w = xz + c.wind.xy;
   float streaks = cloudNoise(c.texShape, c.sampRepeat, vec3(w.x / 1500.0 + 0.6, p.y / 20000.0, w.y / 1500.0 + 0.2)).r;
   // a passing shower falls from the whole patch of deck; under a full deck, the heavy cores stand out
-  float showers = (1.0 - c.overcast * c.overcast) * smoothstep(0.5, 1.0, deck);
+  float showers = (1.0 - deckShare(c.overcast)) * smoothstep(0.5, 1.0, deck);
   return max(deck * smoothstep(0.5, 0.95, deckCore(c, xz)), showers) * smoothstep(0.2, 0.6, streaks);
 }
 
-vec2 deckDensity(Clouds c, vec3 p, float deck) {
+vec2 deckDensity(Clouds c, vec3 p, float reach) {
+  float deck = smoothstep(0.0, 0.15, reach);
   float z = p.y - c.layer.x;
   vec2 w = p.xz + c.wind.xy;
   float core = deckCore(c, p.xz);
   float bump = cloudNoise(c.texShape, c.sampRepeat, vec3(w.x / 2300.0 + 0.3, 0.17, w.y / 2300.0 + 0.8)).r;
-  float baseZ = kDeckBase * c.overcast + 300.0 * (0.5 - bump) - 200.0 * core;
-  float topZ = (c.layer.y - c.layer.x) * mix(0.5, 1.0, core);
+  // the base undulates, in lumps, lowest under the heavy cores, curling up at the edges of the patches (no straight line)
+  float lump = cloudNoise(c.texShape, c.sampRepeat, vec3(w.x / 700.0 + 0.7, 0.41, w.y / 700.0 + 0.1)).r;
+  float baseZ = kDeckBase * c.overcast + 500.0 * (0.5 - bump) + 150.0 * (0.5 - lump) - 200.0 * core +
+                500.0 * (1.0 - smoothstep(0.0, 0.8, deck));
+  // the top swells over kilometers
+  float swell = cloudNoise(c.texShape, c.sampRepeat, vec3(w.x / 3500.0 + 0.5, 0.57, w.y / 3500.0 + 0.9)).r;
+  float topZ = (c.layer.y - c.layer.x) * mix(0.5, 1.0, core) + 350.0 * (swell - 0.5);
+  baseZ = min(baseZ, topZ - 300.0); // (a thin layer)
   float depth = mix(0.6, 1.0, core) * mix(0.85, 1.0, bump) * clamp((topZ - z) / (topZ - baseZ), 0.0, 1.0);
   if (z >= baseZ) {
-    // (the density does not vary: a thinner deck would fall below the erosion of the light's marches)
-    float body = smoothstep(baseZ, baseZ + 300.0, z) * (1.0 - smoothstep(topZ - 900.0, topZ, z));
+    // no lid with walls around it: the upper deck in lumps of kilometers (3D: bulging sides, overhangs), reaching up the
+    // less the nearer the patch's edge, in shoulders (eroded into billows there, see cloudDetail()). (The density does
+    // not vary: a thinner deck would fall below the erosion of the light's marches)
+    float t = (z - baseZ) / (topZ - baseZ);
+    float reachUp = mix(0.25, 1.0, smoothstep(-0.05, 0.5, reach));
+    float room = 0.6 * reachUp; // (the noise only where the lumps decide: the lights' marches sample this a lot)
+    if (t > room - 0.1) {
+      vec4 n = cloudNoise(c.texShape, c.sampRepeat, vec3(w.x, z * 1.5, w.y) / 3000.0 + vec3(0.23, 0.0, 0.61));
+      room = reachUp * (0.6 + 0.8 * (n.r * 0.6 + n.g * 0.25 + n.b * 0.15));
+    }
+    float body = smoothstep(baseZ, baseZ + 300.0, z) * (1.0 - smoothstep(room - 0.1, room, t)) * (1.0 - smoothstep(0.85, 1.0, t));
     return vec2(0.6 * deck * body, depth);
   }
   float scud = 0.0;
@@ -2513,11 +2541,11 @@ vec2 deckDensity(Clouds c, vec3 p, float deck) {
   return vec2(0.08 * deck * scud, -depth); // wisps: thin
 }
 
-// flat bases at the condensation level; above, a dome: the stronger the updraft (the shape noise), the higher it climbs,
-// so every cloud grows as tall as it is strong, its tops rounded, up to a height set by the weather
+// a dome: the stronger the updraft (the shape noise), the higher it climbs, so every cloud grows as tall as it is strong,
+// its tops rounded, up to a height set by the weather (the base: see cloudShape())
 float cloudProfile(float h, float tall) {
   float top = mix(0.5, 1.0, tall);
-  return smoothstep(0.0, 0.025, h) * (1.0 - pow(clamp(h / top, 0.0, 1.0), 2.5));
+  return 1.0 - pow(clamp(h / top, 0.0, 1.0), 2.5);
 }
 
 // the coarse shape (no detail); h = height in the layer [0..1]
@@ -2531,12 +2559,16 @@ float cloudShape(Clouds c, vec3 p, float h, vec2 weather) {
     float fbm = n.g * 0.625 + n.b * 0.25 + n.a * 0.125;
     float base = cloudRemap(n.r, fbm - 1.0, 1.0, 0.0, 1.0);
     shape = clamp(cloudRemap(base * profile, 1.0 - weather.x, 1.0, 0.0, 1.0), 0.0, 1.0) * weather.x;
+    // flat bases near the condensation level, not one plane: some 100 m higher or lower from cloud to cloud (moister or
+    // drier thermals), curling up some 300 m at the margins, where the updraft is weak
+    float bottom = max(0.11 * (1.0 - smoothstep(0.0, 0.6, shape)) + 0.07 * (n.b - 0.5), 0.0);
+    shape *= smoothstep(bottom, bottom + 0.025, h);
   }
-  // a rain's deck: no gaps (and no detail, see cloudDetail()); the cumulus merge into it
+  // a rain's deck: no gaps (and detail only at its edges, see cloudDetail()); the cumulus merge into it
   if (c.overcast > 0.0) {
-    float deck = cloudDeck(c, p.xz);
-    if (deck > 0.0)
-      shape = max(shape * (1.0 - deck), deckDensity(c, p, deck).x);
+    float reach = deckReach(c, p.xz);
+    if (reach > 0.0)
+      shape = max(shape * (1.0 - smoothstep(0.0, 0.15, reach)), deckDensity(c, p, reach).x);
   }
   return shape;
 }
@@ -2562,9 +2594,10 @@ float cloudDetail(Clouds c, vec3 p, float h, float shape) {
   float puffs = clamp(h * 6.0, 0.0, 1.0);
   // the billows push the boundary out and in about the same mean (the clouds keep their size)
   float erosion = mix(fbm * 0.4, 0.2 + (0.5 - billow) * 0.5 + (0.5 - fbm) * 0.1, puffs);
-  // a rain's deck is smooth: the small noise repeats every 800 m, eroded evenly over a whole sky it shows a pattern
+  // a rain's deck is smooth but at its billowing edges: the small noise repeats every 800 m, eroded evenly over a whole
+  // sky it shows a pattern
   if (c.overcast > 0.0)
-    erosion *= 1.0 - cloudDeck(c, p.xz);
+    erosion *= 1.0 - smoothstep(0.15, 0.45, deckReach(c, p.xz));
   // droplets fill a cloud evenly: the density rises steeply at the edges
   return clamp(cloudRemap(shape, erosion, 1.0, 0.0, 1.0) * 6.0, 0.0, 1.0);
 }
@@ -3445,7 +3478,8 @@ void main() {
           // g = 0.85: the diffuse transmission of the cloud above), white (the sunlight above the haze); the scud below
           // its base is lit from the bright base above and the dark ground below: darker. The sky's light under the deck
           // is the deck's: in this term
-          float deck = c.overcast > 0.0 ? cloudDeck(c, p.xz) : 0.0;
+          float reach = deckReach(c, p.xz);
+          float deck = smoothstep(0.0, 0.45, reach); // (sunlit, marched, out to the billowing edges)
           vec3 sun = vec3(0.0);
           vec3 ambient = vec3(0.0);
           if (deck < 1.0) {
@@ -3471,7 +3505,7 @@ void main() {
             ambient = (skyAbove * skyShare(tauUp, tauDown) + skyBelow * skyShare(tauDown, tauUp)) * (1.0 - deck);
           }
           if (deck > 0.0) {
-            float depth = deckDensity(c, p, deck).y;
+            float depth = deckDensity(c, p, reach).y;
             float white = dot(E, vec3(0.2126, 0.7152, 0.0722)) * (depth < 0.0 ? 0.75 : 1.0);
             sun += vec3(white * (mu0 / PI) / (1.0 + 0.11 * (20.0 + 65.0 * abs(depth)))) * (deck * overcastLimb);
           }
@@ -3824,10 +3858,9 @@ void main() {
   vec2 sunH = sunDir.xz / max(length(sunDir.xz), 1e-5);
   vec2 uv = skyViewUv(hitsGround, dir.y, dot(dirH, sunH), r);
   vec3 L = sampleLut(pc.perFrame.texSkyView, pc.perFrame.sampAtmosphere, uv);
-  // minus the light the terrain's and the clouds' shadows keep from being scattered (light shafts); under a patch of
+  // less the light the terrain's and the clouds' shadows keep from being scattered (light shafts); under a patch of
   // the deck, its grey light instead of the clear sky's
-  vec3 lost = textureBindless2D(pc.perFrame.texSkyShadow, pc.perFrame.sampAtmosphere, gl_FragCoord.xy * pc.perFrame.viewport.zw).rgb;
-  L = max(L - lost, vec3(0.0));
+  L *= textureBindless2D(pc.perFrame.texSkyShadow, pc.perFrame.sampAtmosphere, gl_FragCoord.xy * pc.perFrame.viewport.zw).rgb;
 
   // sun disk: its radiance is the illuminance over the solid angle (angular radius 0.2666 deg); limb darkening per
   // wavelength (Neckel and Labs 1994, fitted as mu^alpha): the edge of the disk is darker and redder
@@ -11912,7 +11945,7 @@ VULKAN_APP_MAIN {
         uint32_t texSkyView, texTransmittance, samp, texClouds;
       } skyLightPC = {
           .sunDir = vec4(lightDir, cameraRadius),
-          .groundAlbedo = vec4(glm::mix(vec3(0.05f, 0.075f, 0.035f), vec3(0.7f), snow), 1.0f - 0.9f * deck * deck),
+          .groundAlbedo = vec4(glm::mix(vec3(0.05f, 0.075f, 0.035f), vec3(0.7f), snow), 1.0f - 0.9f * deck * deck * sqrtf(deck)),
           .result = ctx->gpuAddress(bufSkyLight),
           .texSkyView = texSkyView.index(),
           .texTransmittance = texTransmittance.index(),
