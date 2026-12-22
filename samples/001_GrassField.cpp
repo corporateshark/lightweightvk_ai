@@ -11148,6 +11148,14 @@ VULKAN_APP_MAIN {
                       cameraPos.y,
                       cameraPos.z,
                       cameraPos.y - groundHeight(cameraPos.x, cameraPos.z));
+          {
+            const mat4 view = app.camera_.getViewMatrix();
+            const vec3 forward = -vec3(view[0][2], view[1][2], view[2][2]);
+            ImGui::Text("Looking: azimuth %.1f deg, %.1f deg up, FOV %.0f deg", // (azimuths as the sun's)
+                        glm::degrees(atan2f(forward.x, forward.z)),
+                        glm::degrees(asinf(std::clamp(forward.y, -1.0f, 1.0f))),
+                        fovDeg);
+          }
           ImGui::Separator();
           ImGui::Checkbox("Auto Exposure", &autoExposure);
           if (autoExposure)
