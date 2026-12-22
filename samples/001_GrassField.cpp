@@ -262,7 +262,8 @@ layout(std430, buffer_reference) buffer Clouds {
   uint sampClamp;
   uint texPanorama;   // the clouds all around (equirectangular, see the sky light), or ~0u: rgb = scattered light, a = transmittance
   float overcast;     // [0..1] the rain's cloud deck: the light beneath it is dimmer and greyer
-  uint pad[2];
+  uint pad[3];
+  vec4 flash;         // lightning: xyz = where in the clouds (m), w = its brightness now (0: none)
 };
 #endif
 )";
@@ -3520,6 +3521,13 @@ void main() {
             float white = dot(E, vec3(0.2126, 0.7152, 0.0722)) * (depth < 0.0 ? 0.75 : 1.0);
             sun += vec3(white * (mu0 / PI) / (1.0 + 0.11 * (20.0 + 65.0 * abs(depth)))) * (deck * overcastLimb);
           }
+          // lightning: the cloud diffuses the flash, glowing from within over a kilometer or two around it (bluish
+          // white, relative to the daylight: the exposure follows it; a few times the daylight at most: no white sky)
+          if (c.flash.w > 0.0) {
+            float d = length(p - c.flash.xyz) * 0.001; // km
+            float day = dot(skyAbove, vec3(0.2126, 0.7152, 0.0722));
+            sun += vec3(0.85, 0.9, 1.0) * (day * min(c.flash.w * exp(-1.2 * d) / (1.0 + 2.0 * d * d), 3.0));
+          }
           vec3 S = sigma * (sun + ambient); // the albedo of the droplets is ~1
           float Ts = exp(-sigma * dt);
           L += T * (S - S * Ts) / sigma;
@@ -4799,6 +4807,110 @@ void main() {
   // fainter towards the tail: the eye reads which way the drop moves
   float profile = (1.0 - v_Across * v_Across) * mix(0.3, 1.0, v_Along);
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), v_Alpha * profile);
+}
+)";
+
+// Lightning's bolt: the channel from the cloud base down to the ground (see makeBolt()), camera-facing strips at least
+// ~2 pixels wide; behind nearer clouds, hidden. Drawn twice: first its glow, the light the rain and the haze scatter out
+// of the channel (an atmospheric point spread function: Narasimhan and Nayar, "Shedding Light on the Weather", 2003, as
+// Kim and Lin 2004 use it; the thicker the air in front, the wider and stronger, the channel itself the fainter), then
+// the channel
+const char* codeBoltPC = R"(
+layout(std430, buffer_reference) readonly buffer BoltSegments {
+  vec4 p[]; // two per segment: xyz = world, w = 1 on the main channel, less on a fork (the shorter, the fainter)
+};
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  BoltSegments segs;
+  float brightness; // the main channel now
+  float branches;   // the forks now (only the first stroke lights them)
+  float extinction; // of the air in front (1/km): the rain and the haze
+  uint glow;        // 1 = the glow pass
+  float cloudBase;  // m: the channel fades out inside the cloud above it
+} pc;
+)";
+
+const char* codeBoltVS = R"(
+layout (location=0) out vec3 v_WorldPos;
+layout (location=1) out float v_Across;
+layout (location=2) out float v_Weight;
+layout (location=3) out float v_Tau;
+layout (location=4) out float v_Spread; // the glow's width over the channel's
+layout (location=5) out vec2 v_Local;   // the glow: along the segment from its middle, across, in its radii
+layout (location=6) flat out float v_HalfLength; // the glow: half the segment, in its radii
+
+%PER_FRAME%
+%BOLT_PC%
+
+void main() {
+  uint seg = uint(gl_VertexIndex) / 6u;
+  const uint kCorners[6] = uint[6](0u, 1u, 2u, 0u, 2u, 3u);
+  uint corner = kCorners[uint(gl_VertexIndex) % 6u];
+  bool end = corner == 1u || corner == 2u;
+  vec4 a = pc.segs.p[2u * seg], b = pc.segs.p[2u * seg + 1u];
+  vec3 rel = (end ? b.xyz : a.xyz) - pc.perFrame.cameraPos.xyz;
+  float dist = length(rel);
+  float pixel = dist * 2.0 / (pc.perFrame.proj[1][1] * pc.perFrame.viewport.y);
+  float core = pixel * mix(1.5, 3.0, end ? b.w : a.w);
+  v_Tau = dist * 0.001 * pc.extinction;
+  // the glow: ~3 degrees across in thick air, a few pixels at least
+  float width = pc.glow != 0u ? max(dist * 0.05 * v_Tau / (1.0 + v_Tau), 8.0 * pixel) : core;
+  v_Spread = width / core;
+  vec3 dir = normalize(b.xyz - a.xyz);
+  vec3 side = normalize(cross(dir, rel));
+  v_Across = (corner == 2u || corner == 3u) ? 1.0 : -1.0;
+  v_Weight = end ? b.w : a.w;
+  // the glow: a capsule around the segment (strips would fan out at every kink)
+  float radius = 0.5 * width;
+  v_HalfLength = 0.5 * length(b.xyz - a.xyz) / radius;
+  v_Local = vec2((end ? v_HalfLength + 1.0 : -v_HalfLength - 1.0), v_Across);
+  if (pc.glow != 0u)
+    rel += dir * (end ? radius : -radius);
+  rel += side * (radius * v_Across);
+  v_WorldPos = rel + pc.perFrame.cameraPos.xyz;
+  gl_Position = pc.perFrame.proj * pc.perFrame.view * vec4(rel, 1.0);
+}
+)";
+
+const char* codeBoltFS = R"(
+layout (location=0) in vec3 v_WorldPos;
+layout (location=1) in float v_Across;
+layout (location=2) in float v_Weight;
+layout (location=3) in float v_Tau;
+layout (location=4) in float v_Spread;
+layout (location=5) in vec2 v_Local;
+layout (location=6) flat in float v_HalfLength;
+layout (location=0) out vec4 out_FragColor;
+
+%PER_FRAME%
+%BOLT_PC%
+%SHADOW_FUNC%
+%AERIAL_FUNC%
+
+void main() {
+  float now = v_Weight > 0.99 ? pc.brightness : pc.branches * v_Weight;
+  // blinding: many times the daylight (bluish white), the exposure follows the day
+  float day = dot(skyIrradiance(vec3(0.0, 1.0, 0.0)), vec3(0.2126, 0.7152, 0.0722)) / PI;
+  vec3 color = vec3(0.85, 0.9, 1.0) * (day * 80.0 * now);
+  float scattered = 1.0 - exp(-v_Tau);
+  now *= 1.0 - smoothstep(pc.cloudBase, pc.cloudBase + 350.0, v_WorldPos.y); // (full brightness right up to the base)
+  float alpha;
+  if (pc.glow != 0u) {
+    // (spread over the glow's width: its light is the channel's that the air scattered; the neighbours' capsules overlap)
+    float d = length(vec2(max(abs(v_Local.x) - v_HalfLength, 0.0), v_Local.y));
+    alpha = exp(-5.0 * d * d) * scattered * min(2.0 * now, 1.0) * 0.5 * v_HalfLength / (v_HalfLength + 0.5);
+    color *= vec3(0.8, 0.8, 1.15) * (4.0 / v_Spread); // (violet-blue: the channel's nitrogen lines)
+  } else {
+    alpha = (1.0 - v_Across * v_Across) * min(2.0 * now, 1.0);
+    color *= mix(1.0, 0.4, scattered);
+  }
+  // behind a nearer cloud: through it
+  Clouds c = pc.perFrame.clouds;
+  vec2 uv = gl_FragCoord.xy * pc.perFrame.viewport.zw;
+  if (c.wind.w != 0.0 &&
+      textureBindless2DLod(c.texCloudDepth, c.sampClamp, uv, 0.0).r * 1000.0 < length(v_WorldPos - pc.perFrame.cameraPos.xyz))
+    alpha *= textureBindless2DLod(c.texCloud, c.sampClamp, uv, 0.0).a;
+  out_FragColor = vec4(outputRadiance(color, v_WorldPos), alpha);
 }
 )";
 
@@ -6992,8 +7104,9 @@ struct CloudParams {
   uint32_t texShape, texDetail, sampRepeat, texShadow, texCloud, texCloudDepth, sampClamp, texPanorama;
   float overcast;
   uint32_t pad[3];
+  vec4 flash;
 };
-static_assert(sizeof(CloudParams) == 112);
+static_assert(sizeof(CloudParams) == 128);
 // the impostor bake keeps an array of them: buffer references need 16-byte alignment
 constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
 
@@ -8876,8 +8989,8 @@ VULKAN_APP_MAIN {
   lvk::IContext* ctx = app.ctx_.get();
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
-  // --clouds <coverage 0..1> --no-clouds --flyby [--flyby-time <seconds>] --airplane --no-occlusion
-  // --no-shadow-cache --tree-shadow-distance <m>
+  // --clouds <coverage 0..1> --no-clouds --rain <0..1> --weather <s> --lightning <s> --flyby [--flyby-time <seconds>]
+  // --airplane --no-occlusion --no-shadow-cache --tree-shadow-distance <m>
   int initialPreset = 0;
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
@@ -8896,6 +9009,7 @@ VULKAN_APP_MAIN {
   float cloudCoverage = 0.45f;
   float rainAmount = 0.0f; // [0..1]
   float weatherStart = -1.0f; // s: the weather cycle starts at this time of it (see kForecast), < 0 = off
+  float firstLightning = -1.0f; // s: the first strike (repeatable shots), < 0 = at random
   bool flybyAtStart = false; // the demo plays its fly-by from the start
   float flybyStartTime = 0.0f; // seconds into the fly-by (repeatable shots together with --screenshot-frame)
   bool airplaneEnabled = false; // the airplane in the free camera too
@@ -8918,6 +9032,8 @@ VULKAN_APP_MAIN {
       cloudCoverage = (float)atof(argv[++i]);
     } else if (!strcmp(argv[i], "--rain") && i + 1 < argc) {
       rainAmount = (float)atof(argv[++i]);
+    } else if (!strcmp(argv[i], "--lightning") && i + 1 < argc) {
+      firstLightning = (float)atof(argv[++i]);
     } else if (!strcmp(argv[i], "--weather") && i + 1 < argc) {
       weatherStart = std::max((float)atof(argv[++i]), 0.0f);
     } else if (!strcmp(argv[i], "--no-clouds")) {
@@ -8990,6 +9106,7 @@ VULKAN_APP_MAIN {
         {"%CROWN_OUT%", codeCrownOut},
         {"%AIRPLANE_COMMON%", codeAirplaneCommon},
         {"%RAIN_PC%", codeRainPC},
+        {"%BOLT_PC%", codeBoltPC},
         {"%CONSTS%", shaderConstants.c_str()},
     };
     std::string s(src);
@@ -10000,6 +10117,27 @@ VULKAN_APP_MAIN {
       .samplesCount = kMSAASamples,
       .debugName = "Pipeline: rain",
   });
+  lvk::Holder<lvk::ShaderModuleHandle> smBoltVert = createShader(codeBoltVS, lvk::Stage_Vert, "Shader Module: lightning (vert)");
+  lvk::Holder<lvk::ShaderModuleHandle> smBoltFrag = createShader(codeBoltFS, lvk::Stage_Frag, "Shader Module: lightning (frag)");
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineBolt = ctx->createRenderPipeline({
+      .topology = lvk::Topology_Triangle,
+      .smVert = smBoltVert,
+      .smFrag = smBoltFrag,
+      .color = {{
+          .format = kHDRFormat,
+          .blendEnabled = true,
+          .srcRGBBlendFactor = lvk::BlendFactor_SrcAlpha,
+          .srcAlphaBlendFactor = lvk::BlendFactor_Zero,
+          .dstRGBBlendFactor = lvk::BlendFactor_OneMinusSrcAlpha,
+          .dstAlphaBlendFactor = lvk::BlendFactor_One,
+      }},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: lightning",
+  });
+  constexpr uint32_t kMaxBoltSegments = 2048; // (a buffer update takes 64 KB at most)
+  lvk::Holder<lvk::BufferHandle> bufBolt = createDeviceBuffer(kMaxBoltSegments * 2 * sizeof(vec4), nullptr, "Buffer: lightning");
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowAirplane = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smAirplaneVert,
@@ -10235,6 +10373,160 @@ VULKAN_APP_MAIN {
   float puddles = wetness;
   float soaked = puddles;
   float washed = wetness; // [0..1] the rain has washed the aerosols out of the air: crisp after it, hazy again in minutes
+  // lightning in a heavy rain's deck (a rain of kLightningRain and up): strikes at random where the camera looks
+  constexpr float kLightningRain = 0.75f;
+  constexpr float kLightningNear = 8000.0f, kLightningFar = 11000.0f; // m from the camera: never close by
+  bool lightningEnabled = true;
+  std::mt19937 lightningRng(2024);
+  std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
+  float lightningWait = firstLightning; // s until the next strike
+  float lightningAge = -1.0f; // s since the strike began (< 0: none)
+  vec3 lightningPos(0.0f); // xz = world, y = the height in the cloud layer [0..1]
+  // the strokes (high-speed video statistics): a third of the flashes are one stroke, the others ~4 tens of ms apart
+  // (log-uniform 30..120 ms); some keep glowing a while (a continuing current)
+  float lightningStrokes[7] = {}; // when the return strokes come (s after the strike began), < 0 = none
+  float lightningCurrent[7] = {}; // how long each keeps glowing (s)
+  float lightningEnd = 0.0f;
+  // the bolt (most strikes reach the ground): the dielectric breakdown model's pattern, grown cell by cell on a grid in the plane facing
+  // the camera from the cloud base down to the ground (Kim and Lin, "Physically Based Animation and Rendering of Lightning", 2004; its
+  // "rational" potentials: Kim et al., "Fast Simulation of Laplacian Growth", 2007; Yun et al., "Physically-Inspired, Interactive
+  // Lightning Generation"). A candidate next to the channel has the potential sum(1 - R/r) over the channel's cells, plus a pull towards
+  // the ground; the channel grows into one with a chance of its normalized potential^5 (a few long forks). The main channel runs from the
+  // cell that reaches the ground back up; the forks are fainter, the shorter the fainter (the shortest dropped). Jittered off the grid,
+  // with a random walk in depth. Two points per segment, w = 1 the main channel, less a fork (see codeBoltPC)
+  std::vector<vec4> boltPoints;
+  bool boltDirty = false;
+  auto makeBolt = [&](vec3 top, vec3 eye) {
+    boltPoints.clear();
+    boltDirty = true;
+    constexpr int kW = 48, kH = 72;
+    const float bottom = groundHeight(top.x, top.z) - 30.0f;
+    if (top.y - bottom < 200.0f)
+      return;
+    const float cellSize = (top.y - bottom) / float(kH - 1);
+    const vec3 toBolt = vec3(top.x - eye.x, 0.0f, top.z - eye.z);
+    const vec3 ahead = glm::length(toBolt) > 1.0f ? glm::normalize(toBolt) : vec3(0.0f, 0.0f, 1.0f);
+    const vec3 across(-ahead.z, 0.0f, ahead.x);
+    struct Cell {
+      int x, y, parent;
+    };
+    std::vector<Cell> cells;
+    std::vector<int> owner(kW * kH, -1);
+    std::vector<float> phi(kW * kH, 0.0f);
+    std::vector<int> candidates; // grid cells next to the channel
+    std::vector<int> slot(kW * kH, -1); // where a cell is in candidates
+    auto add = [&](int x, int y, int parent) {
+      const int g = y * kW + x;
+      owner[g] = (int)cells.size();
+      cells.push_back({x, y, parent});
+      if (slot[g] >= 0) {
+        slot[candidates.back()] = slot[g];
+        candidates[slot[g]] = candidates.back();
+        candidates.pop_back();
+        slot[g] = -1;
+      }
+      for (int c : candidates)
+        phi[c] += 1.0f - 0.5f / hypotf(float(c % kW - x), float(c / kW - y));
+      for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+          const int nx = x + dx, ny = y + dy;
+          if (nx < 0 || ny < 0 || nx >= kW || ny >= kH || owner[ny * kW + nx] >= 0 || slot[ny * kW + nx] >= 0)
+            continue;
+          float p = 0.0f;
+          for (const Cell& cell : cells)
+            p += 1.0f - 0.5f / hypotf(float(nx - cell.x), float(ny - cell.y));
+          phi[ny * kW + nx] = p;
+          slot[ny * kW + nx] = (int)candidates.size();
+          candidates.push_back(ny * kW + nx);
+        }
+    };
+    add(kW / 2, 0, -1);
+    int tip = -1;
+    std::vector<float> chance;
+    while (tip < 0 && cells.size() < 1500 && !candidates.empty()) {
+      const float pull = 0.3f * float(cells.size()) / float(kH);
+      float lo = FLT_MAX, hi = -FLT_MAX;
+      for (int c : candidates) {
+        lo = std::min(lo, phi[c] + pull * float(c / kW));
+        hi = std::max(hi, phi[c] + pull * float(c / kW));
+      }
+      chance.clear();
+      float sum = 0.0f;
+      for (int c : candidates) {
+        const float v = (phi[c] + pull * float(c / kW) - lo) / std::max(hi - lo, 1e-6f);
+        sum += v * v * v * v * v;
+        chance.push_back(sum);
+      }
+      const size_t k = std::lower_bound(chance.begin(), chance.end(), sum * uniform01(lightningRng)) - chance.begin();
+      const int c = candidates[std::min(k, candidates.size() - 1)], x = c % kW, y = c / kW;
+      int parent = -1; // the neighbour on the channel nearest the top
+      for (int dy = -1; dy <= 1; dy++)
+        for (int dx = -1; dx <= 1; dx++) {
+          const int nx = x + dx, ny = y + dy;
+          const int o = nx < 0 || ny < 0 || nx >= kW || ny >= kH ? -1 : owner[ny * kW + nx];
+          if (o >= 0 && (parent < 0 || cells[o].y < cells[parent].y))
+            parent = o;
+        }
+      add(x, y, parent);
+      if (y == kH - 1)
+        tip = (int)cells.size() - 1;
+    }
+    // how far each fork runs on below a cell (cells only follow their parents)
+    std::vector<int> length(cells.size(), 0);
+    for (size_t i = cells.size() - 1; i > 0; i--)
+      length[cells[i].parent] = std::max(length[cells[i].parent], length[i] + 1);
+    std::vector<bool> main(cells.size(), false);
+    for (int i = tip; i >= 0; i = cells[i].parent)
+      main[i] = true;
+    std::vector<vec3> pos(cells.size());
+    std::vector<float> depth(cells.size(), 0.0f);
+    for (size_t i = 0; i != cells.size(); i++) {
+      if (cells[i].parent >= 0)
+        depth[i] = depth[cells[i].parent] + cellSize * (uniform01(lightningRng) - 0.5f);
+      const float jx = 0.8f * uniform01(lightningRng) - 0.4f, jy = 0.8f * uniform01(lightningRng) - 0.4f;
+      pos[i] = top + across * ((float(cells[i].x - kW / 2) + jx) * cellSize) + ahead * depth[i] -
+               vec3(0.0f, (float(cells[i].y) + jy) * cellSize, 0.0f);
+    }
+    // each cell's segment in 4, its midpoints displaced (fractal: the channel zig-zags at every scale, not only the grid's)
+    auto zigzag = [&](vec4 a, vec4 b, int levels, auto&& self) -> void {
+      if (levels == 0 || boltPoints.size() + 2 > 2 * kMaxBoltSegments) {
+        boltPoints.push_back(a);
+        boltPoints.push_back(b);
+        return;
+      }
+      const float len = glm::distance(vec3(a), vec3(b));
+      const vec3 offset = (vec3(uniform01(lightningRng), uniform01(lightningRng), uniform01(lightningRng)) - 0.5f) * (0.5f * len);
+      const vec4 m = vec4(0.5f * (vec3(a) + vec3(b)) + offset, 0.5f * (a.w + b.w));
+      self(a, m, levels - 1, self);
+      self(m, b, levels - 1, self);
+    };
+    for (size_t i = 1; i != cells.size(); i++) {
+      const int p = cells[i].parent;
+      if (!main[i] && length[i] < 4)
+        continue;
+      const float w = main[i] ? 1.0f : std::min(0.15f + 0.5f * float(length[i]) / 15.0f, 0.6f);
+      const float wp = main[i] ? 1.0f : std::min(0.15f + 0.5f * float(length[p]) / 15.0f, 0.6f);
+      zigzag(vec4(pos[p], main[i] ? 1.0f : main[p] ? w : wp), vec4(pos[i], w), 2, zigzag);
+    }
+  };
+  // the flash: x = the main channel, y = the branches. A faint leader, then the return strokes, each a blinding peak that
+  // dies off in ~50 ms; only the first lights the branches (the later ones follow the main channel down)
+  auto lightningAt = [&](float age) {
+    if (age < 0.0f)
+      return vec2(0.0f);
+    const float leader = 0.1f * glm::smoothstep(0.0f, 0.05f, age) * (1.0f - glm::smoothstep(0.06f, 0.09f, age));
+    vec2 b(leader);
+    for (int i = 0; i != 7; i++) {
+      const float t = lightningStrokes[i];
+      if (t < 0.0f || age < t)
+        continue;
+      const float s = age - t, current = lightningCurrent[i];
+      const float glow = current > 0.0f ? 0.3f * (s < current ? 1.0f : expf(-(s - current) / 0.03f)) : 0.1f * expf(-s / 0.1f);
+      const float stroke = expf(-s / 0.05f) + glow;
+      b += vec2(stroke, i == 0 ? stroke : 0.0f);
+    }
+    return b;
+  };
   // the surfaces: wet within seconds of the rain, the puddles fill once the ground is soaked; after it the sun and the
   // wind dry them (slower under the deck), the mud where the water stood last
   auto stepSurfaces = [&](float dt, float rain, float deck, float wind) {
@@ -10912,6 +11204,12 @@ VULKAN_APP_MAIN {
           ImGui::BeginDisabled(weatherCycle);
           ImGui::SliderFloat("Rain", &rainAmount, 0.0f, 1.0f, "%.2f");
           ImGui::EndDisabled();
+          ImGui::BeginDisabled(rainAmount < kLightningRain);
+          ImGui::Checkbox("Lightning", &lightningEnabled);
+          ImGui::SameLine();
+          if (ImGui::Button("Strike"))
+            firstLightning = lightningWait = 0.0f; // (the next frame)
+          ImGui::EndDisabled();
           ImGui::Checkbox("Weather Cycle", &weatherCycle);
           if (weatherCycle) {
             if (ImGui::SliderFloat("Weather Time", &weatherTime, 0.0f, kWeatherPeriod, "%.0f s"))
@@ -11219,6 +11517,50 @@ VULKAN_APP_MAIN {
     // too hazy: a turbid sky turns grey). In steps: the transmittance and multiple scattering LUTs are rebuilt on a change
     const float hazeNow = roundf((haze * (1.0f + overcast) * (1.0f - 0.6f * washed) + 3.0f * rainAmount) * 20.0f) / 20.0f;
     const float deck = cloudsEnabled ? overcast : 0.0f; // the rain's cloud deck: the light beneath it comes from the clouds
+    // lightning: a strike now and then in a heavy rain (Poisson: random waits)
+    if (lightningAge >= 0.0f) {
+      lightningAge += deltaSeconds;
+      if (lightningAge > lightningEnd)
+        lightningAge = -1.0f;
+    } else if (lightningEnabled && cloudsEnabled && rainAmount >= kLightningRain) {
+      // per second: every ~8 s from kLightningRain, every ~5 s in a downpour
+      const float heavy = (rainAmount - kLightningRain) / (1.0f - kLightningRain);
+      const float rate = glm::mix(0.12f, 0.2f, heavy) * glm::smoothstep(0.3f, 0.7f, overcast);
+      if (lightningWait < 0.0f && rate > 0.0f)
+        lightningWait = -logf(1.0f - uniform01(lightningRng)) / rate;
+      lightningWait -= deltaSeconds;
+      if (lightningWait < 0.0f && (rate > 0.0f || firstLightning >= 0.0f)) {
+        firstLightning = -1.0f;
+        // where the camera looks: across the middle of the view, a few km away (in a downpour the air is thick)
+        const vec3 eye = app.camera_.getPosition();
+        const mat4 view = app.camera_.getViewMatrix();
+        const vec3 forward = -vec3(view[0][2], view[1][2], view[2][2]);
+        const float halfH = atanf(tanf(0.5f * glm::radians(fovDeg)) * views[0].aspectRatio);
+        const float a = atan2f(forward.x, forward.z) + 0.8f * halfH * (2.0f * uniform01(lightningRng) - 1.0f);
+        const float r = glm::mix(kLightningNear, kLightningFar, uniform01(lightningRng));
+        const float h = glm::mix(0.2f, 0.5f, uniform01(lightningRng));
+        lightningPos = vec3(eye.x + r * sinf(a), h, eye.z + r * cosf(a));
+        boltPoints.clear();
+        // to the ground, from inside the deck (see kDeckBase): far away, only the part just under the base clears the ridges
+        if (uniform01(lightningRng) < 0.75f)
+          makeBolt(vec3(lightningPos.x, glm::mix(cloudBase, std::min(cloudBase, 1100.0f), deck) + 450.0f * deck + 400.0f, lightningPos.z),
+                   eye);
+        const int strokes = uniform01(lightningRng) < 0.33f ? 1 : 2 + int(uniform01(lightningRng) * 5.99f);
+        float t = 0.08f;
+        lightningEnd = 0.0f;
+        for (int i = 0; i != 7; i++) {
+          lightningStrokes[i] = i < strokes ? t : -1.0f;
+          lightningCurrent[i] = uniform01(lightningRng) < 0.3f ? glm::mix(0.04f, 0.2f, uniform01(lightningRng)) : 0.0f;
+          if (i < strokes)
+            lightningEnd = t + lightningCurrent[i] + 0.4f;
+          t += 0.03f * powf(4.0f, uniform01(lightningRng));
+        }
+        lightningAge = 0.0f;
+        lightningWait = -1.0f;
+      }
+    }
+    const vec2 flashNow = lightningAt(lightningAge);
+    const float flash = flashNow.x;
 
     // camera: speed, stay above the ground and inside the far heightmap
     app.positioner_.maxSpeed_ = cameraSpeed;
@@ -11426,10 +11768,12 @@ VULKAN_APP_MAIN {
     const uint32_t cloudCur = cloudParity ^ 1u;
     const float cloudWindRad = glm::radians(cloudWindDirection);
     const float cloudShadowTexel = 2.0f * kCloudShadowHalf / kCloudShadowSize;
+    // a rain's deck hangs lower (its base ~1.5 km, see deckDensity())
+    const float layerBase = glm::mix(cloudBase, std::min(cloudBase, 1100.0f), deck);
+    const float layerTop = cloudBase + glm::mix(cloudThickness, std::max(cloudThickness, 4500.0f), overcast);
     const CloudParams cloudParams = {
-        // a rain's deck hangs lower (its base ~1.5 km, see deckDensity())
-        .layer = vec4(glm::mix(cloudBase, std::min(cloudBase, 1100.0f), deck),
-                      cloudBase + glm::mix(cloudThickness, std::max(cloudThickness, 4500.0f), overcast),
+        .layer = vec4(layerBase,
+                      layerTop,
                       std::min(cloudCoverage + cumulus, 1.0f), // the deck covers the sky (see cloudDeck())
                       cloudDensity * (1.0f + 3.0f * overcast)),
         .wind = vec4(-vec2(cosf(cloudWindRad), sinf(cloudWindRad)) * (cloudWindSpeed * currentTime),
@@ -11449,6 +11793,7 @@ VULKAN_APP_MAIN {
         .sampClamp = atmosphereSampler.index(),
         .texPanorama = cloudsEnabled ? texCloudPanorama.index() : ~0u,
         .overcast = deck,
+        .flash = vec4(lightningPos.x, glm::mix(layerBase, layerTop, lightningPos.y), lightningPos.z, 40.0f * flash),
     };
 
     // the shadow maps: the main camera's constants, seen from the light
@@ -11493,6 +11838,9 @@ VULKAN_APP_MAIN {
     buffer.cmdUpdateBuffer(bufPerFrameShadow, perFrameShadow);
     buffer.cmdUpdateBuffer(bufPerFrameShadowFar, perFrameShadowFar);
     buffer.cmdUpdateBuffer(bufClouds, cloudParams);
+    if (boltDirty && !boltPoints.empty())
+      buffer.cmdUpdateBuffer(bufBolt, 0, boltPoints.size() * sizeof(vec4), boltPoints.data());
+    boltDirty = false;
     if (!terrainNodes.empty())
       buffer.cmdUpdateBuffer(bufTerrainNodes, 0, terrainNodes.size() * sizeof(TerrainNode), terrainNodes.data());
     if (!terrainNodesShadow.empty())
@@ -12285,6 +12633,30 @@ VULKAN_APP_MAIN {
         }
         markPass("Rain");
 
+        // lightning's bolt, during the strokes
+        if (flashNow.x > 0.0f && !boltPoints.empty()) {
+          buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = false});
+          buffer.cmdBindRenderPipeline(pipelineBolt);
+          for (uint32_t glow = 1; glow != ~0u; glow--) {
+            const struct {
+              uint64_t perFrame, segs;
+              float brightness, branches, extinction;
+              uint32_t glow;
+              float cloudBase;
+            } boltPC = {
+                .perFrame = ctx->gpuAddress(bufPerFrame),
+                .segs = ctx->gpuAddress(bufBolt),
+                .brightness = flashNow.x,
+                .branches = flashNow.y,
+                .extinction = 0.05f * hazeNow + 0.5f * rainAmount, // (the haze: ~0.05/km per unit)
+                .glow = glow,
+                .cloudBase = cloudParams.layer.x + 450.0f * deck, // (the deck's, see kDeckBase)
+            };
+            buffer.cmdPushConstants(boltPC);
+            buffer.cmdDraw(uint32_t(3 * boltPoints.size()));
+          }
+        }
+
         // the airplane's propeller disk: translucent, over everything behind it
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = false});
         drawAirplane(buffer, pipelineBlades, bufPerFrame, true);
@@ -12303,7 +12675,7 @@ VULKAN_APP_MAIN {
           .state = ctx->gpuAddress(bufSkyLight),
           .texHDR = hdrColor.index(),
           .samp = ssaoSampler.index(),
-          .dt = deltaSeconds,
+          .dt = lightningAge >= 0.0f ? 0.0f : deltaSeconds, // (held through a flash: no dark scene after it)
           .compensation = exposureCompensation - 0.5f * overcast, // a rainy day looks darker
           .manual = autoExposure ? 0.0f : exposure,
           .reset = exposureReset ? 1u : 0u,
