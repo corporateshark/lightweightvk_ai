@@ -10878,7 +10878,7 @@ VULKAN_APP_MAIN {
     flyby.active = false;
   };
   app.addKeyCallback([](GLFWwindow*, int key, int, int action, int) {
-    if (key == GLFW_KEY_F && action == GLFW_PRESS && !ImGui::GetIO().WantCaptureKeyboard)
+    if (key == GLFW_KEY_F && action == GLFW_PRESS && !ImGui::GetIO().WantTextInput) // (not while typing into a field)
       g_flybyToggle = true;
   });
   if (flybyAtStart)
