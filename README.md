@@ -1,5 +1,12 @@
 A collection of samples for the [LightweightVK](https://github.com/corporateshark/lightweightvk) library, vibe-coded with [Claude](https://claude.ai/).
 
+
+
+https://github.com/user-attachments/assets/ff36aaff-cdba-4485-ab07-0b44410c5b08
+
+
+
+
 <img width="1280" height="713" alt="image" src="https://github.com/user-attachments/assets/950eb364-b7df-4a31-b5a6-47a3b7bc5df5" />
 <img width="1280" height="713" alt="image" src="https://github.com/user-attachments/assets/5065bcc7-32d1-4e4f-bfeb-7c95b3beb900" />
 <img width="1280" height="713" alt="image" src="https://github.com/user-attachments/assets/ed2a1198-30f5-4505-a5db-8ff8bcd68c67" />
