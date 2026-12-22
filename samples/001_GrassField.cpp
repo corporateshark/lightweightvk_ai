@@ -1652,6 +1652,30 @@ vec2 rainRipples(vec2 p, float t, float rain, float footprint) {
   return slope;
 }
 
+// the wind on a puddle: the slope of its surface. Ripples a few cm long run downwind, stronger in the gusts and in the
+// patches of rougher water that drift across (cat's paws); some even in a calm. They need room to grow: fetch [0..1] is
+// large in the middle of the larger puddles. windy = how rough the water is (beyond the ripples' reach)
+vec2 windRipples(vec2 p, float t, float fetch, float footprint, out float windy) {
+  vec2 w = textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, p / 128.0, 0.0).xy;
+  vec2 dir = length(w) > 1e-3 ? normalize(w) : vec2(1.0, 0.0);
+  float paws = smoothstep(0.35, 0.75, valueNoise((p - dir * (2.5 * t)) * 0.3 + vec2(5.0, 2.0)));
+  windy = fetch * (0.15 + 0.85 * windGust(p)) * (0.4 + 0.6 * paws);
+  float fade = 1.0 - smoothstep(0.01, 0.04, footprint);
+  if (windy * fade <= 0.0)
+    return vec2(0.0);
+  vec2 side = vec2(-dir.y, dir.x);
+  float warp = 2.5 * noised(p * 1.7 + vec2(0.3, 4.1)).x; // (no regular wave trains)
+  vec2 slope = vec2(0.0);
+  for (int i = 0; i != 4; i++) {
+    float lambda = 0.11 * pow(0.68, float(i)); // 11..3.5 cm
+    float angle = 0.45 * sin(2.4 * float(i) + 0.7);
+    vec2 k = (dir * cos(angle) + side * sin(angle)) * (2.0 * PI / lambda);
+    float speed = max(sqrt(9.81 * lambda / (2.0 * PI)), 0.23); // gravity waves, capillary ones no slower than 0.23 m/s
+    slope += normalize(k) * cos(dot(k, p) - length(k) * speed * t + warp * (1.0 + float(i))) * pow(0.8, float(i));
+  }
+  return slope * 0.1 * windy * fade;
+}
+
 // the sky's radiance in a direction from p: the sky-view LUT behind the clouds of the panorama
 vec3 skyRadiance(vec3 p, vec3 dir) {
   float r = cameraRadius(p);
@@ -1906,8 +1930,10 @@ void main() {
   a *= 1.0 - 0.45 * shore;
   a = wetAlbedo(a, wetGround, mix(mix(0.9, 0.3, grass), 0.4, rockAmount));
   roughness = wetRoughness(roughness, wetGround);
+  float windy = 0.0; // the wind's roughness of the water (see windRipples())
   if (puddle > 0.0) {
-    vec2 ripple = rainRipples(xz, pc.perFrame.time, pc.perFrame.rain, footprint);
+    vec2 ripple = rainRipples(xz, pc.perFrame.time, pc.perFrame.rain, footprint) +
+                  windRipples(xz, pc.perFrame.time, smoothstep(0.02, 0.12, waterDepth), footprint, windy);
     N = normalize(mix(N, normalize(vec3(-ripple.x, 1.0, -ripple.y)), puddle));
     // muddy water: its bottom shows in the shallows, deeper in it fades into the dark brown of the silt in the water
     // (dark under the water, the faint mirror of the sky stands out)
@@ -1923,7 +1949,7 @@ void main() {
   if (puddle > 0.0) {
     // the water's surface (n = 1.33): a sharp mirror, more so at grazing angles, over the ground seen through it
     // beyond the rings' reach the rain still roughens it: a dimmer mirror at grazing angles (Schlick with the roughness)
-    float agitated = 0.5 * pc.perFrame.rain * smoothstep(0.003, 0.03, footprint);
+    float agitated = 0.5 * max(pc.perFrame.rain, 0.5 * windy) * smoothstep(0.003, 0.03, footprint);
     float F = 0.02 + (1.0 - agitated - 0.02) * pow(1.0 - max(dot(N, V), 0.0), 5.0);
     // far away the rain-roughened water shows the sky alone, not worth the march
     vec3 R = reflect(-V, N);
