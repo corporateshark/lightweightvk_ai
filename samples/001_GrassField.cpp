@@ -1621,16 +1621,16 @@ float windGust(vec2 p) {
   return clamp(strength * 1.2 * (0.6 + 0.8 * fronts), 0.0, 1.0);
 }
 
-// the rain on a puddle: the slope of its surface (a bump map). The rings of the drops: four offset grids of 25 cm cells,
-// a drop in a cell every ~0.8 s (fewer in lighter rain), its ring spreading out to ~20 cm across, slowing down, a train
-// of ~3 cm waves that fades. Between them the chop of the smaller drops (two layers of noise drifting apart, ~8 and ~4 cm
-// waves), reaching further. Both gone once smaller than a few pixels
+// the rain on a puddle: the slope of its surface (a bump map). The rings of the drops: four offset grids of 33 cm cells,
+// a drop in a cell every ~0.8 s (fewer in lighter rain), its ring spreading out to ~30 cm across, slowing down, a short
+// train of ~5 cm waves that fades. Between them the chop of the smaller drops (two layers of noise drifting apart, ~17
+// and ~8 cm), reaching further. Each gone once its waves are shorter than ~6 pixels (the water's roughness instead)
 vec2 rainRipples(vec2 p, float t, float rain, float footprint) {
   vec2 slope = vec2(0.0);
-  float rings = (1.0 - smoothstep(0.006, 0.025, footprint)) * rain;
+  float rings = (1.0 - smoothstep(0.009, 0.018, footprint)) * rain;
   if (rings > 0.0) {
     for (int layer = 0; layer != 4; layer++) {
-      vec2 q = p * 4.0 + float(layer) * vec2(0.37, 0.71);
+      vec2 q = p * 3.0 + float(layer) * vec2(0.37, 0.71);
       vec2 corner = floor(q);
       ivec2 cell = ivec2(corner) + ivec2(layer * 7919, layer * 3571);
       float h0 = hashCell(cell);
@@ -1641,18 +1641,19 @@ vec2 rainRipples(vec2 p, float t, float rain, float footprint) {
       float age = fract(phase); // since the drop fell
       vec2 d = q - (corner + 0.3 + 0.4 * vec2(h0, h1)); // in cells
       float r = length(d);
-      float x = r - 0.4 * sqrt(age); // behind the front
-      slope += d / max(r, 1e-4) * (sin(x * 55.0) * exp(-x * x * 120.0) * (1.0 - age) * (1.0 - age));
+      float x = r - 0.45 * sqrt(age); // behind the front
+      slope += d / max(r, 1e-4) * (sin(x * 40.0) * exp(-x * x * 60.0) * (1.0 - age) * (1.0 - age));
     }
     slope *= 0.6 * rings;
   }
-  float chop = (1.0 - smoothstep(0.01, 0.04, footprint)) * rain;
+  float chop = (1.0 - smoothstep(0.015, 0.03, footprint)) * rain;
   if (chop > 0.0)
-    slope += (0.024 * noised(p * 12.0 + vec2(1.7, 0.9) * t).yz + 0.025 * noised(p * 25.0 + vec2(-2.3, 1.1) * t).yz) * chop;
+    slope += (0.03 * noised(p * 6.0 + vec2(0.6, 0.3) * t).yz +
+              0.02 * noised(p * 13.0 + vec2(-0.8, 0.4) * t).yz * (1.0 - smoothstep(0.007, 0.014, footprint))) * chop;
   return slope;
 }
 
-// the wind on a puddle: the slope of its surface. Ripples a few cm long run downwind, stronger in the gusts and in the
+// the wind on a puddle: the slope of its surface. Ripples of 8..32 cm run downwind, stronger in the gusts and in the
 // patches of rougher water that drift across (cat's paws); some even in a calm. They need room to grow: fetch [0..1] is
 // large in the middle of the larger puddles. windy = how rough the water is (beyond the ripples' reach)
 vec2 windRipples(vec2 p, float t, float fetch, float footprint, out float windy) {
@@ -1660,20 +1661,22 @@ vec2 windRipples(vec2 p, float t, float fetch, float footprint, out float windy)
   vec2 dir = length(w) > 1e-3 ? normalize(w) : vec2(1.0, 0.0);
   float paws = smoothstep(0.35, 0.75, valueNoise((p - dir * (2.5 * t)) * 0.3 + vec2(5.0, 2.0)));
   windy = fetch * (0.15 + 0.85 * windGust(p)) * (0.4 + 0.6 * paws);
-  float fade = 1.0 - smoothstep(0.01, 0.04, footprint);
-  if (windy * fade <= 0.0)
+  if (windy <= 0.0 || footprint > 0.1)
     return vec2(0.0);
   vec2 side = vec2(-dir.y, dir.x);
   float warp = 2.5 * noised(p * 1.7 + vec2(0.3, 4.1)).x; // (no regular wave trains)
   vec2 slope = vec2(0.0);
   for (int i = 0; i != 4; i++) {
-    float lambda = 0.11 * pow(0.68, float(i)); // 11..3.5 cm
+    float lambda = 0.32 * pow(0.62, float(i)); // 32..7.6 cm
+    float band = smoothstep(3.0 * footprint, 6.0 * footprint, lambda); // under ~6 pixels a wave: the roughness instead
+    if (band <= 0.0)
+      break;
     float angle = 0.45 * sin(2.4 * float(i) + 0.7);
     vec2 k = (dir * cos(angle) + side * sin(angle)) * (2.0 * PI / lambda);
     float speed = max(sqrt(9.81 * lambda / (2.0 * PI)), 0.23); // gravity waves, capillary ones no slower than 0.23 m/s
-    slope += normalize(k) * cos(dot(k, p) - length(k) * speed * t + warp * (1.0 + float(i))) * pow(0.8, float(i));
+    slope += normalize(k) * cos(dot(k, p) - length(k) * speed * t + warp * (1.0 + float(i))) * (pow(0.75, float(i)) * band);
   }
-  return slope * 0.1 * windy * fade;
+  return slope * 0.08 * windy;
 }
 
 // the sky's radiance in a direction from p: the sky-view LUT behind the clouds of the panorama
@@ -1709,7 +1712,9 @@ float underBanks(vec3 p, vec3 R, float t, float ground0, vec4 site, out float co
 
 // the mirror image from the screen: the previous frame's image where the reflected ray meets what the depth prepass drew
 // (marched to 50 m), else what the camera sees far along it (the hills, the far forest, the sky with its clouds and rain
-// shafts); a = its share (none off the screen or where something near the camera hides it)
+// shafts); a = its share (none off the screen or where something near the camera hides it). The still water's ray R0
+// decides (the same from pixel to pixel), the ripples' R only bends where the image is read: rippled rays deciding
+// would hit a blade here and miss it next door (a speckled mirror)
 vec2 ndcToUv(vec2 ndc) {
   return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
 }
@@ -1723,23 +1728,29 @@ vec3 sceneColor(vec4 clip) {
   return textureBindless2DLod(pc.perFrame.texSceneColor, pc.perFrame.sampScene, uv, 0.0).rgb / pc.perFrame.skyLight.exposure.x;
 }
 
+// the nearest of the 2x2 texels around uv (reversed-Z): the dithered coverage of the blades and leaves leaves holes in
+// the depth, which would speckle the mirror (some rays hit, their neighbours pass)
+float sceneDepth(vec2 uv) {
+  vec4 d = textureGather(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texSceneDepth], kSamplers[pc.perFrame.sampScene])), uv, 0);
+  return max(max(d.x, d.y), max(d.z, d.w));
+}
+
 float edgeFade(vec2 uv) {
   vec2 e = min(uv, 1.0 - uv);
   return smoothstep(0.0, 0.05, min(e.x, e.y));
 }
 
-vec4 screenReflection(vec3 p, vec3 R) {
+vec4 screenReflection(vec3 p, vec3 R0, vec3 R) {
   if (pc.perFrame.texSceneColor == 0u)
     return vec4(0.0);
   mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
-  vec2 size = pc.perFrame.viewport.xy;
   vec3 p0 = p - pc.perFrame.cameraPos.xyz;
   vec4 c0 = viewProj * vec4(p0, 1.0);
   float tMax = 50.0;
-  vec4 c1 = viewProj * vec4(p0 + R * tMax, 1.0);
+  vec4 c1 = viewProj * vec4(p0 + R0 * tMax, 1.0);
   if (c1.w < 0.1) { // (it ends at the near plane)
     tMax *= (c0.w - 0.1) / (c0.w - c1.w);
-    c1 = viewProj * vec4(p0 + R * tMax, 1.0);
+    c1 = viewProj * vec4(p0 + R0 * tMax, 1.0);
   }
   // linear in the screen: xy/w, depth z/w and 1/w
   vec4 q0 = vec4(c0.xyz, 1.0) / c0.w, q1 = vec4(c1.xyz, 1.0) / c1.w;
@@ -1751,15 +1762,13 @@ vec4 screenReflection(vec3 p, vec3 R) {
     vec2 uv = ndcToUv(q.xy);
     if (!onScreen(uv))
       return vec4(0.0);
-    float d = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texSceneDepth], kSamplers[pc.perFrame.sampScene])),
-                         ivec2(uv * size), 0).r;
+    float d = sceneDepth(uv);
     // behind it (reversed-Z), less than ~15% of its distance: a hit; the ray passes behind the thinner ones
     if (q.z < d && d < 1.15 * q.z) {
       for (int k = 0; k != 4; k++) {
         float mid = 0.5 * (u0 + u);
         vec4 m = mix(q0, q1, mid);
-        float dm = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texSceneDepth], kSamplers[pc.perFrame.sampScene])),
-                              ivec2(ndcToUv(m.xy) * size), 0).r;
+        float dm = sceneDepth(ndcToUv(m.xy));
         if (m.z < dm)
           u = mid;
         else
@@ -1774,15 +1783,14 @@ vec4 screenReflection(vec3 p, vec3 R) {
     u0 = u;
   }
   // far along it: what the camera sees in that direction, unless something near hides it
-  vec4 cDir = viewProj * vec4(R, 0.0);
+  vec4 cDir = viewProj * vec4(R0, 0.0);
   vec4 prev = pc.perFrame.prevViewProj * vec4(R, 0.0);
   if (cDir.w <= 0.0 || prev.w <= 0.0)
     return vec4(0.0);
   vec2 uv = ndcToUv(cDir.xy / cDir.w), uvPrev = ndcToUv(prev.xy / prev.w);
   if (!onScreen(uv) || !onScreen(uvPrev))
     return vec4(0.0);
-  float d = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texSceneDepth], kSamplers[pc.perFrame.sampScene])),
-                       ivec2(uv * size), 0).r;
+  float d = sceneDepth(uv);
   float dist = d > 0.0 ? pc.perFrame.proj[3][2] / d : 1e9; // (reversed-Z, infinite)
   return vec4(sceneColor(prev), smoothstep(100.0, 300.0, dist) * edgeFade(uv) * edgeFade(uvPrev));
 }
@@ -1955,7 +1963,7 @@ void main() {
     vec3 R = reflect(-V, N);
     R = normalize(vec3(R.x, max(R.y, 0.01), R.z));
     // from the screen where it can, else from the heightfield and the sky
-    vec4 screen = screenReflection(v_WorldPos, R);
+    vec4 screen = screenReflection(v_WorldPos, reflect(-V, vec3(0.0, 1.0, 0.0)), R);
     vec3 mirror = screen.rgb;
     if (screen.a < 1.0) {
       float far = smoothstep(0.03, 0.06, footprint);
