@@ -329,6 +329,12 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   float wetness;            // [0..1] how wet the surfaces are
   float puddles;            // [0..1] how much water stands in the hollows
   float soaked;             // [puddles..1] the level the puddles reached: the mud where they stood dries last
+  // the puddles' mirror from the screen (see screenReflection()): texSceneColor = 0 if there is none
+  mat4 prevViewProj;        // camera-relative world -> the previous frame's clip
+  uint texSceneDepth;       // the depth prepass (sample 0)
+  uint texSceneColor;       // the previous frame's image at half resolution (the first level of the bloom)
+  uint sampScene;
+  uint pad;
 };
 )";
 
@@ -1677,6 +1683,86 @@ float underBanks(vec3 p, vec3 R, float t, float ground0, vec4 site, out float co
   return (ground - ground0) * smoothstep(10.0, 30.0, t) + max(18.0 * cover, blades) - 0.002 * t - (q.y - p.y);
 }
 
+// the mirror image from the screen: the previous frame's image where the reflected ray meets what the depth prepass drew
+// (marched to 50 m), else what the camera sees far along it (the hills, the far forest, the sky with its clouds and rain
+// shafts); a = its share (none off the screen or where something near the camera hides it)
+vec2 ndcToUv(vec2 ndc) {
+  return vec2(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+}
+
+bool onScreen(vec2 uv) {
+  return all(greaterThan(uv, vec2(0.0))) && all(lessThan(uv, vec2(1.0)));
+}
+
+vec3 sceneColor(vec4 clip) {
+  vec2 uv = ndcToUv(clip.xy / clip.w);
+  return textureBindless2DLod(pc.perFrame.texSceneColor, pc.perFrame.sampScene, uv, 0.0).rgb / pc.perFrame.skyLight.exposure.x;
+}
+
+float edgeFade(vec2 uv) {
+  vec2 e = min(uv, 1.0 - uv);
+  return smoothstep(0.0, 0.05, min(e.x, e.y));
+}
+
+vec4 screenReflection(vec3 p, vec3 R) {
+  if (pc.perFrame.texSceneColor == 0u)
+    return vec4(0.0);
+  mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
+  vec2 size = pc.perFrame.viewport.xy;
+  vec3 p0 = p - pc.perFrame.cameraPos.xyz;
+  vec4 c0 = viewProj * vec4(p0, 1.0);
+  float tMax = 50.0;
+  vec4 c1 = viewProj * vec4(p0 + R * tMax, 1.0);
+  if (c1.w < 0.1) { // (it ends at the near plane)
+    tMax *= (c0.w - 0.1) / (c0.w - c1.w);
+    c1 = viewProj * vec4(p0 + R * tMax, 1.0);
+  }
+  // linear in the screen: xy/w, depth z/w and 1/w
+  vec4 q0 = vec4(c0.xyz, 1.0) / c0.w, q1 = vec4(c1.xyz, 1.0) / c1.w;
+  const int kSteps = 24;
+  float u0 = 0.0;
+  for (int i = 1; i <= kSteps; i++) {
+    float u = pow(float(i) / float(kSteps), 1.5); // finer near the water
+    vec4 q = mix(q0, q1, u);
+    vec2 uv = ndcToUv(q.xy);
+    if (!onScreen(uv))
+      return vec4(0.0);
+    float d = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texSceneDepth], kSamplers[pc.perFrame.sampScene])),
+                         ivec2(uv * size), 0).r;
+    // behind it (reversed-Z), less than ~15% of its distance: a hit; the ray passes behind the thinner ones
+    if (q.z < d && d < 1.15 * q.z) {
+      for (int k = 0; k != 4; k++) {
+        float mid = 0.5 * (u0 + u);
+        vec4 m = mix(q0, q1, mid);
+        float dm = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texSceneDepth], kSamplers[pc.perFrame.sampScene])),
+                              ivec2(ndcToUv(m.xy) * size), 0).r;
+        if (m.z < dm)
+          u = mid;
+        else
+          u0 = mid;
+      }
+      float s = u * q1.w / mix(q0.w, q1.w, u); // the distance along the ray (perspective-correct)
+      vec4 prev = pc.perFrame.prevViewProj * vec4(p0 + R * (tMax * s), 1.0);
+      if (prev.w <= 0.0 || !onScreen(ndcToUv(prev.xy / prev.w)))
+        return vec4(0.0);
+      return vec4(sceneColor(prev), edgeFade(ndcToUv(prev.xy / prev.w)) * edgeFade(uv));
+    }
+    u0 = u;
+  }
+  // far along it: what the camera sees in that direction, unless something near hides it
+  vec4 cDir = viewProj * vec4(R, 0.0);
+  vec4 prev = pc.perFrame.prevViewProj * vec4(R, 0.0);
+  if (cDir.w <= 0.0 || prev.w <= 0.0)
+    return vec4(0.0);
+  vec2 uv = ndcToUv(cDir.xy / cDir.w), uvPrev = ndcToUv(prev.xy / prev.w);
+  if (!onScreen(uv) || !onScreen(uvPrev))
+    return vec4(0.0);
+  float d = texelFetch(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texSceneDepth], kSamplers[pc.perFrame.sampScene])),
+                       ivec2(uv * size), 0).r;
+  float dist = d > 0.0 ? pc.perFrame.proj[3][2] / d : 1e9; // (reversed-Z, infinite)
+  return vec4(sceneColor(prev), smoothstep(100.0, 300.0, dist) * edgeFade(uv) * edgeFade(uvPrev));
+}
+
 vec3 puddleReflection(vec3 p, vec3 R, vec4 site) {
   R = normalize(vec3(R.x, max(R.y, 0.01), R.z));
   vec3 sky = skyRadiance(p, R);
@@ -1841,10 +1927,17 @@ void main() {
     float F = 0.02 + (1.0 - agitated - 0.02) * pow(1.0 - max(dot(N, V), 0.0), 5.0);
     // far away the rain-roughened water shows the sky alone, not worth the march
     vec3 R = reflect(-V, N);
-    float far = smoothstep(0.03, 0.06, footprint);
-    vec3 mirror = far > 0.0 ? skyRadiance(v_WorldPos, normalize(vec3(R.x, max(R.y, 0.01), R.z))) : vec3(0.0);
-    if (far < 1.0)
-      mirror = mix(puddleReflection(v_WorldPos, R, vec4(wet, slope, curvature, footprint)), mirror, far);
+    R = normalize(vec3(R.x, max(R.y, 0.01), R.z));
+    // from the screen where it can, else from the heightfield and the sky
+    vec4 screen = screenReflection(v_WorldPos, R);
+    vec3 mirror = screen.rgb;
+    if (screen.a < 1.0) {
+      float far = smoothstep(0.03, 0.06, footprint);
+      vec3 world = far > 0.0 ? skyRadiance(v_WorldPos, R) : vec3(0.0);
+      if (far < 1.0)
+        world = mix(puddleReflection(v_WorldPos, R, vec4(wet, slope, curvature, footprint)), world, far);
+      mirror = mix(world, screen.rgb, screen.a);
+    }
     vec3 water = color * (1.0 - F) + F * mirror + E * specularGGX(N, V, L, 0.05, 0.02);
     color = mix(color, water, puddle);
   }
@@ -6794,8 +6887,13 @@ struct PerFrame {
   float wetness;
   float puddles;
   float soaked;
+  mat4 prevViewProj;
+  uint32_t texSceneDepth;
+  uint32_t texSceneColor;
+  uint32_t sampScene;
+  uint32_t pad;
 };
-static_assert(sizeof(PerFrame) == 5 * 64 + 6 * 16 + 36 * 4 + 32);
+static_assert(sizeof(PerFrame) == 6 * 64 + 6 * 16 + 40 * 4 + 32);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -9639,6 +9737,8 @@ VULKAN_APP_MAIN {
   vec2 cloudShadowCenter(0.0f);
   vec4 cloudShadowLayer(0.0f);
   bool cloudHistoryValid = false;
+  bool sceneColorValid = false; // the first level of the bloom holds the previous frame (the puddles' mirror)
+  bool screenReflections = true;
   float cloudBase = 3300.0f, cloudThickness = 2700.0f; // m
   float cloudDensity = 0.04f; // extinction of the densest cloud (1/m)
   float cirrusCoverage = 0.5f;
@@ -10731,6 +10831,7 @@ VULKAN_APP_MAIN {
             ImGui::PlotLines("##Forecast", forecastRain, kForecastSamples, 0, forecast(weatherTime).name, 0.0f, 1.0f, ImVec2(0.0f, 40.0f));
           }
           ImGui::Text("Overcast %.2f, wetness %.2f, puddles %.2f, mud %.2f", overcast, wetness, puddles, soaked);
+          ImGui::Checkbox("Screen-Space Reflections", &screenReflections);
           ImGui::EndTabItem();
         }
         if (ImGui::BeginTabItem("Terrain & Forest")) {
@@ -10869,6 +10970,7 @@ VULKAN_APP_MAIN {
         }
         cloudHistoryValid = false;
       }
+      sceneColorValid = false;
       for (uint32_t i = 0; i != kBloomLevels; i++) {
         const lvk::Dimensions dim = {std::max(width >> (i + 1), 1u), std::max(height >> (i + 1), 1u)};
         bloomDown[i] = createStorageTexture(dim, lvk::Format_RGBA_F16, "Texture: bloom (down)");
@@ -11221,6 +11323,10 @@ VULKAN_APP_MAIN {
         .wetness = wetness,
         .puddles = puddles,
         .soaked = soaked,
+        .prevViewProj = prevViewProjRel * glm::translate(mat4(1.0f), cameraPos - prevCameraPos),
+        .texSceneDepth = ssaoDepthPrepass.index(),
+        .texSceneColor = screenReflections && sceneColorValid ? bloomDown[0].index() : 0u,
+        .sampScene = ssaoSampler.index(),
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -12016,6 +12122,8 @@ VULKAN_APP_MAIN {
           cloudHistory[cloudCur],
           cloudHistoryDepth[cloudCur],
           texCloudPanorama,
+          ssaoDepthPrepass,
+          bloomDown[0],
       };
       std::vector<lvk::TextureHandle> mainSampled(std::begin(sampled), std::end(sampled));
       lvk::BufferHandle mainBuffers[] = {bufSkyLight, bufImpostorBounds};
@@ -12133,6 +12241,7 @@ VULKAN_APP_MAIN {
         pass(i == kBloomLevels - 2 ? bloomDown[i + 1] : bloomUp[i + 1], bloomDown[i], bloomUp[i], i, 2u);
     }
     markPass("Bloom");
+    sceneColorValid = true;
 
     // Hi-Z of this frame's depth, for the occlusion culling of the next frame's forest and grass
     hizValid = false;
