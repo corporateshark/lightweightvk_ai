@@ -12249,8 +12249,11 @@ VULKAN_APP_MAIN {
         buffer.cmdDraw(3);
         markPass("Sky");
 
-        // the rain: over everything in front of the sky, blended
-        const uint32_t numDrops = uint32_t(rainAmount * float(kMaxRainDrops));
+        // the rain: over everything in front of the sky, blended. It falls from the deck's base (kDeckBase): none
+        // above it, fading out as the camera climbs into the cloud
+        const float rainBase = cloudParams.layer.x + 450.0f * deck;
+        const float rainHere = rainAmount * (1.0f - glm::smoothstep(rainBase - 100.0f, rainBase + 400.0f, cameraPos.y));
+        const uint32_t numDrops = uint32_t(rainHere * float(kMaxRainDrops));
         if (numDrops) {
           const float windRad = glm::radians(windAngle);
           buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = false});
