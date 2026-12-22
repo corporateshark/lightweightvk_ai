@@ -10527,14 +10527,14 @@ VULKAN_APP_MAIN {
     }
     return b;
   };
-  // the surfaces: wet within seconds of the rain, the puddles fill once the ground is soaked; after it the sun and the
-  // wind dry them (slower under the deck), the mud where the water stood last
+  // the surfaces: wet within seconds of the rain, the puddles fill once the ground is soaked (in ~10 s of a downpour);
+  // after it the sun and the wind dry them (slower under the deck), the mud where the water stood last
   auto stepSurfaces = [&](float dt, float rain, float deck, float wind) {
     const float drying = (0.3f + 0.7f * (1.0f - deck)) * (1.0f + 0.5f * wind);
     if (rain > 0.02f) {
-      wetness = std::min(wetness + dt * rain / 8.0f, 1.0f);
-      if (wetness > 0.8f)
-        puddles = std::min(puddles + dt * rain / 30.0f, 1.0f);
+      wetness = std::min(wetness + dt * rain / 4.0f, 1.0f);
+      if (wetness > 0.5f)
+        puddles = std::min(puddles + dt * rain / 8.0f, 1.0f);
     } else {
       wetness = std::max(wetness - dt * drying / 60.0f, 0.0f);
       puddles = std::max(puddles - dt * drying / 480.0f, 0.0f);
