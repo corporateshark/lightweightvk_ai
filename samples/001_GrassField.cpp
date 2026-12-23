@@ -11266,6 +11266,7 @@ VULKAN_APP_MAIN {
     // again over stormLength, the rain stopping first. Every shot starts dry
     float stormStart = -1.0f, stormLength = 0.0f, stormRain = 0.0f, stormEnd = FLT_MAX;
     float lightningAt = -1.0f;
+    float mist = 0.0003f; // the ground mist (1/m): the light shafts
   };
   std::vector<FlybyShot> flybyShots;
   {
@@ -11308,7 +11309,8 @@ VULKAN_APP_MAIN {
             .sunAzimuth = azimuthOf(rotate(toValley, 18.0f)), .season = {2.0f, 2.0f},
             .clouds = {0.4f, 0.4f}, .haze = 6.0f, .wind = 0.4f, .ev = 0.2f, .clearance = 3.0f, .planeDuration = 14.0f,
             .planePath = {end + 470.0f * f + 60.0f * r - 12.0f * up, end + 310.0f * f + 40.0f * r - 10.0f * up,
-                          end + 150.0f * f - 40.0f * r + 2.0f * up, end - 15.0f * f - 45.0f * r + 10.0f * up}},
+                          end + 150.0f * f - 40.0f * r + 2.0f * up, end - 15.0f * f - 45.0f * r + 10.0f * up},
+            .mist = 0.0f},
            line(above(a, 5.0f), above(b, 4.0f)),
            line(at(peak + toValley * 3000.0f, 0.55f * summit.y), at(peak + toValley * 3000.0f, 0.45f * summit.y)));
     }
@@ -11322,6 +11324,18 @@ VULKAN_APP_MAIN {
             .season = {2.0f, 2.0f}, .clouds = {0.4f, 0.5f}, .haze = 6.0f, .wind = 0.5f, .ev = 0.2f, .clearance = 30.0f,
             .stormStart = 0.0f, .stormLength = 8.0f, .stormRain = 0.95f, .stormEnd = 17.0f, .lightningAt = 10.5f},
            line(a, b), line(a + dir * 4000.0f, b + dir * 4000.0f));
+    }
+    // sunbeams: inside the forest, a slow truck to the right past the low sun shining through the foliage: its rays
+    // slanting through the mist between the trunks sweep past
+    {
+      const float heading = glm::radians(76.2f), pitch = glm::radians(4.1f);
+      const vec2 fwd(sinf(heading), cosf(heading)), right(-fwd.y, fwd.x);
+      const vec2 a(-479.0f, 580.0f), b = a + right * 6.0f;
+      const vec3 dir(fwd.x * cosf(pitch), sinf(pitch), fwd.y * cosf(pitch));
+      shot({.name = "Sunbeams", .duration = 12.0f, .fov = {40.0f, 40.0f}, .sunElevation = 13.0f, .sunAzimuth = 78.0f,
+            .season = {2.0f, 2.0f}, .clouds = {0.3f, 0.3f}, .haze = 4.0f, .wind = 0.4f, .ev = 0.0f, .clearance = 0.8f,
+            .mist = 0.0006f},
+           line(above(a, 1.1f), above(b, 1.1f)), line(above(a, 1.1f) + dir * 500.0f, above(b, 1.1f) + dir * 500.0f));
     }
     // dawn: rising over the valley towards the sun, the haze glowing in its light
     shot({.name = "Dawn", .duration = 10.0f, .fov = {50.0f, 46.0f}, .sunElevation = 2.5f, .sunAzimuth = 192.0f,
@@ -12148,6 +12162,7 @@ VULKAN_APP_MAIN {
       cloudsEnabled = true;
       cloudCoverage = glm::mix(shot.clouds.x, shot.clouds.y, x);
       haze = shot.haze;
+      mistDensity = shot.mist;
       const float storm = shot.stormStart < 0.0f ? 0.0f
                                                  : glm::smoothstep(shot.stormStart, shot.stormStart + shot.stormLength, t) *
                                                        (1.0f - glm::smoothstep(shot.stormEnd, shot.stormEnd + shot.stormLength, t));
