@@ -3874,7 +3874,6 @@ VULKAN_APP_MAIN {
         uint32_t height;
         float density;
         float groundHeight;
-        uint32_t frame;
       } shaftsPC = {
           .perFrame = ctx->gpuAddress(bufPerFrame),
           .texDepth = ssaoDepthPrepass.index(),
@@ -3884,7 +3883,6 @@ VULKAN_APP_MAIN {
           .height = height,
           .density = mistDensity,
           .groundHeight = groundHeight(cameraPos.x, cameraPos.z),
-          .frame = cloudFrame,
       };
       buffer.cmdBindComputePipeline(pipelineShafts);
       buffer.cmdPushConstants(shaftsPC);

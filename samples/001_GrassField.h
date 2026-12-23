@@ -312,7 +312,9 @@ float PCF3(uint tex, vec3 uvw) {
 
 // the near map's shadows soften with the distance to what casts them (PCSS, Fernando 2005): the sun's disk is 0.53 deg
 // wide, so a gap in a crown 15 m up lights a round, blurred image of the sun 14 cm across (a sunfleck), not its own shape.
-// A blocker search (gathers over the reach of the widest penumbra), then a rotated disk of comparisons that wide
+// A blocker search (gathers over the reach of the widest penumbra), then a disk of comparisons that wide. No random
+// rotation (it crawls in motion, with no TAA to resolve it), and never narrower than the pixel's footprint on the map:
+// the shadows of what is thinner than a pixel there (the grass blades) blur into their average instead of sparkling
 const float kSunAngularRadius = 0.00465;
 const float kSoftShadowReach = 30.0; // (m) the farthest blocker the search finds: penumbrae up to 14 cm wide
 
@@ -321,13 +323,15 @@ float softShadow(uint tex, vec3 uvw, vec2 dzduv) {
   vec3 row = vec3(pc.perFrame.light[0][0], pc.perFrame.light[1][0], pc.perFrame.light[2][0]);
   float texelsPerMeter = length(row) / size;
   float metersPerDepth = 1.0 / pc.perFrame.shadowFarScale.w;
-  float spin = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
-  float searchTexels = max(kSoftShadowReach * kSunAngularRadius * texelsPerMeter, 1.0);
+  // reversed-Z with an infinite far plane: the view depth from the fragment's depth; a pixel covers ~2 / (proj11 * height)
+  float pixelMeters = pc.perFrame.proj[3][2] / max(gl_FragCoord.z, 1e-7) * 2.0 * pc.perFrame.viewport.w / pc.perFrame.proj[1][1];
+  float footprint = pixelMeters * texelsPerMeter;
+  float searchTexels = max(max(kSoftShadowReach * kSunAngularRadius * texelsPerMeter, footprint), 1.0);
   // the blockers: their mean distance above the receiver (8 gathers of 4 texels, a spiral)
   float blockers = 0.0, depthSum = 0.0;
   for (int i = 0; i < 8; i++) {
     float r = sqrt((float(i) + 0.5) / 8.0) * searchTexels;
-    float a = spin + float(i) * 2.3999632;
+    float a = float(i) * 2.3999632;
     vec2 o = r * vec2(cos(a), sin(a));
     vec4 d = textureGather(nonuniformEXT(sampler2D(kTextures2D[tex], kSamplers[pc.perFrame.sampScene])), uvw.xy + o * size, 0);
     vec4 below = vec4(lessThan(d, vec4(uvw.z + size * (dot(o, dzduv) - 2.0 * (abs(dzduv.x) + abs(dzduv.y))))));
@@ -340,13 +344,13 @@ float softShadow(uint tex, vec3 uvw, vec2 dzduv) {
   if (blockers == 32.0)
     return 0.0;
   float above = max(uvw.z - depthSum / blockers, 0.0) * metersPerDepth;
-  float radius = clamp(above * kSunAngularRadius * texelsPerMeter, 1.0, searchTexels);
+  float radius = clamp(max(above * kSunAngularRadius * texelsPerMeter, footprint), 1.0, searchTexels);
   // the filter: 16 comparisons over a disk as wide as the penumbra
   uvw.z -= 0.5 * size * (abs(dzduv.x) + abs(dzduv.y));
   float lit = 0.0;
   for (int i = 0; i < 16; i++) {
     float r = sqrt((float(i) + 0.5) / 16.0) * radius;
-    float a = spin + float(i) * 2.3999632;
+    float a = float(i) * 2.3999632;
     vec2 o = r * vec2(cos(a), sin(a));
     lit += textureBindless2DShadow(tex, pc.perFrame.sampShadow, uvw + size * vec3(o, dot(o, dzduv)));
   }
@@ -1112,6 +1116,72 @@ vec4 terrainAttrib(vec2 p, float footprint) {
 vec4 terrainEco(vec2 p, float footprint) {
   return terrainSample(pc.perFrame.texEco, pc.perFrame.texEcoFar, p, footprint);
 }
+
+// cheap value noise in [-1..1] (a short integer hash: the patches need no statistical quality)
+float cheapHash(ivec2 c) {
+  uint h = uint(c.x) * 0x27d4eb2du ^ uint(c.y) * 0x165667b1u;
+  h ^= h >> 15u;
+  h *= 0x2c1b3c6du;
+  h ^= h >> 12u;
+  return float(h >> 8u) * (2.0 / 16777216.0) - 1.0;
+}
+
+float valueNoise(vec2 p) {
+  vec2 i = floor(p);
+  vec2 f = p - i;
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  ivec2 c = ivec2(i);
+  return mix(mix(cheapHash(c), cheapHash(c + ivec2(1, 0)), u.x), mix(cheapHash(c + ivec2(0, 1)), cheapHash(c + ivec2(1, 1)), u.x), u.y);
+}
+
+// fBm whose octaves fade out one by one as they shrink below a few pixels (no aliasing, but no scale ever goes missing:
+// some octave is always close to the pixel size); in about [-1..1]
+float patchNoise(vec2 p, float freq, int octaves, float footprint) {
+  float s = 0.0, norm = 0.0, amp = 1.0;
+  for (int i = 0; i != octaves; i++) {
+    float fade = 1.0 - smoothstep(0.12, 0.45, footprint * freq);
+    s += amp * fade * valueNoise(p * freq + vec2(float(i) * 7.13, float(i) * 3.71));
+    norm += amp;
+    amp *= 0.6;
+    freq *= 2.3;
+  }
+  return s / norm * 1.6;
+}
+
+// the gust fronts: a factor on the wind texture's strength (they vary over 60 m and more: the grass takes them per tile)
+float gustFronts(vec2 p) {
+  vec2 w = textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, p / 128.0, 0.0).xy;
+  vec2 dir = dot(w, w) > 1e-6 ? normalize(w) : vec2(1.0, 0.0);
+  float t = pc.perFrame.time;
+  float fronts = valueNoise((p - dir * (7.0 * t)) * 0.006 + vec2(3.0, 1.0)) +
+                 0.5 * valueNoise((p - dir * (9.0 * t)) * 0.017 + vec2(1.0, 8.0));
+  return 1.2 * (0.6 + 0.8 * fronts);
+}
+
+// the wind over the fields: the gusts the blades bend in (the wind texture) under slower, larger gust fronts traveling
+// downwind (they break the wind texture's 128 m period); 0 = calm, 1 = a strong gust
+float windGust(vec2 p) {
+  vec2 w = textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, p / 128.0, 0.0).xy;
+  return clamp(length(w) * gustFronts(p), 0.0, 1.0);
+}
+
+// the meadow's grass and its patches, shared by the blades and the terrain past them (where the blades end, the terrain has
+// to look like the canopy they form). The colors are authored display-referred (see linearAlbedo()): the blades' bases
+// and tips, cool blue-greens, and the straw of the dry patches
+const vec3 kGrassLushBase = vec3(0.10, 0.19, 0.10), kGrassLushTip = vec3(0.17, 0.31, 0.13);
+const vec3 kGrassFreshBase = vec3(0.13, 0.23, 0.11), kGrassFreshTip = vec3(0.23, 0.37, 0.14);
+const vec3 kGrassOliveBase = vec3(0.17, 0.24, 0.10), kGrassOliveTip = vec3(0.29, 0.37, 0.13);
+const vec3 kGrassStrawBase = vec3(0.27, 0.26, 0.13), kGrassStrawTip = vec3(0.55, 0.48, 0.27);
+
+// how far the grass has dried towards straw [0..1]: in patches from ~400 m down to a few meters, drier on the crests
+// and on dry ground, lush in the wet hollows (curvature > 0: concave)
+const float kGrassStrawShare = 0.7; // the blades gone to straw in the driest patches
+
+float meadowDryness(vec2 p, float wet, float curvature, float breakup, float footprint) {
+  float n = patchNoise(p, 0.004, 3, footprint) + 0.6 * patchNoise(p + vec2(23.0, 61.0), 0.03, 3, footprint);
+  n += 0.2 * breakup - curvature + 0.3 * (1.0 - smoothstep(0.05, 0.35, wet)) - 0.3 * smoothstep(0.6, 0.95, wet);
+  return smoothstep(0.0, 0.6, n);
+}
 )";
 
 // Terrain generation follows the production pipelines of Ubisoft's open worlds ("Ghost Recon Wildlands: Terrain Tools and
@@ -1536,37 +1606,6 @@ vec3 rockBump(vec3 p, vec3 N, float footprint) {
 // lit as slopes, it changes with the view (the tips at grazing angles, the darker bases from above) and the wind runs over
 // it in waves (the blades bend and show their lighter, glossier sides: the gusts of Ghost of Tsushima's fields).
 
-// cheap value noise in [-1..1] (a short integer hash: the patches need no statistical quality)
-float cheapHash(ivec2 c) {
-  uint h = uint(c.x) * 0x27d4eb2du ^ uint(c.y) * 0x165667b1u;
-  h ^= h >> 15u;
-  h *= 0x2c1b3c6du;
-  h ^= h >> 12u;
-  return float(h >> 8u) * (2.0 / 16777216.0) - 1.0;
-}
-
-float valueNoise(vec2 p) {
-  vec2 i = floor(p);
-  vec2 f = p - i;
-  vec2 u = f * f * (3.0 - 2.0 * f);
-  ivec2 c = ivec2(i);
-  return mix(mix(cheapHash(c), cheapHash(c + ivec2(1, 0)), u.x), mix(cheapHash(c + ivec2(0, 1)), cheapHash(c + ivec2(1, 1)), u.x), u.y);
-}
-
-// fBm whose octaves fade out one by one as they shrink below a few pixels (no aliasing, but no scale ever goes missing:
-// some octave is always close to the pixel size); in about [-1..1]
-float patchNoise(vec2 p, float freq, int octaves, float footprint) {
-  float s = 0.0, norm = 0.0, amp = 1.0;
-  for (int i = 0; i != octaves; i++) {
-    float fade = 1.0 - smoothstep(0.12, 0.45, footprint * freq);
-    s += amp * fade * valueNoise(p * freq + vec2(float(i) * 7.13, float(i) * 3.71));
-    norm += amp;
-    amp *= 0.6;
-    freq *= 2.3;
-  }
-  return s / norm * 1.6;
-}
-
 // tussocks and hummocks: the gentle relief of a meadow below the heightmap (its gradient, filtered by the footprint)
 vec3 meadowBump(vec2 p, vec3 N, float footprint) {
   vec2 g = vec2(0.0);
@@ -1582,18 +1621,6 @@ vec3 meadowBump(vec2 p, vec3 N, float footprint) {
   }
   vec3 b = vec3(g.x, 0.0, g.y);
   return b - N * dot(b, N);
-}
-
-// the wind over the fields: the gusts the blades bend in (the wind texture) under slower, larger gust fronts traveling
-// downwind (they break the wind texture's 128 m period); 0 = calm, 1 = a strong gust
-float windGust(vec2 p) {
-  vec2 w = textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, p / 128.0, 0.0).xy;
-  float strength = length(w);
-  vec2 dir = strength > 1e-3 ? w / strength : vec2(1.0, 0.0);
-  float t = pc.perFrame.time;
-  float fronts = valueNoise((p - dir * (7.0 * t)) * 0.006 + vec2(3.0, 1.0)) +
-                 0.5 * valueNoise((p - dir * (9.0 * t)) * 0.017 + vec2(1.0, 8.0));
-  return clamp(strength * 1.2 * (0.6 + 0.8 * fronts), 0.0, 1.0);
 }
 
 // the rain on a puddle: the slope of its surface (a bump map). The rings of the drops: four offset grids of 33 cm cells,
@@ -1830,18 +1857,17 @@ void main() {
   float dry = max(smoothstep(2.9, 3.7, S), 1.0 - smoothstep(0.6, 1.4, S));
 
   float nMid = noised(xz * 0.07).x * (1.0 - smoothstep(4.0, 12.0, footprint));
-  // the grass blades' measured colors (see the grass), mixed towards their darker bases as a canopy does
-  vec3 meadow = mix(vec3(0.23, 0.30, 0.05), vec3(0.27, 0.34, 0.06), clamp(0.5 + 0.4 * n0 + 0.25 * nMid + 0.15 * n1, 0.0, 1.0));
-  meadow = mix(meadow, vec3(0.32, 0.32, 0.14), 0.35 * smoothstep(0.3, 0.8, nMid * n0 + 0.3 * breakup)); // drier patches
-  // lush in the wet hollows and along the streams, parched on dry sunny ground
-  meadow = mix(meadow, vec3(0.21, 0.30, 0.05), 0.55 * smoothstep(0.55, 0.9, wet));
-  meadow = mix(meadow, vec3(0.33, 0.33, 0.16), 0.4 * (1.0 - smoothstep(0.05, 0.35, wet)));
+  // the canopy of the grass blades (see the grass): their colors mixed towards their darker bases as a canopy does, the
+  // greens varying, and the same dry patches of straw
+  vec3 green = mix(mix(kGrassLushBase, kGrassLushTip, 0.6), mix(kGrassFreshBase, kGrassFreshTip, 0.6),
+                   clamp(0.5 + 0.4 * n0 + 0.25 * nMid + 0.15 * n1, 0.0, 1.0));
+  float dryness = meadowDryness(xz, wet, curvature, breakup, footprint);
+  vec3 meadow = mix(green, mix(kGrassStrawBase, kGrassStrawTip, 0.6), kGrassStrawShare * dryness);
   meadow = mix(meadow, vec3(0.30, 0.26, 0.13), dry * 0.7);
   // patches at every scale: denser and greener, sparser and paler, from ~400 m down to a few meters
   float pLarge = patchNoise(xz, 0.0025, 3, footprint);
   float pSmall = patchNoise(xz, 0.04, 4, footprint);
-  meadow *= 1.0 + 0.2 * pLarge + 0.15 * pSmall;
-  meadow = mix(meadow, vec3(0.31, 0.32, 0.12), 0.3 * smoothstep(0.2, 0.9, pLarge * 0.7 + pSmall * 0.5));
+  meadow *= 1.0 + 0.1 * pLarge + 0.1 * pSmall;
   // flowering patches in spring and early summer: buttercups in the moist meadows, daisies, clover; at a distance a tint
   float bloom = smoothstep(0.8, 1.2, S) * (1.0 - smoothstep(1.9, 2.4, S));
   float flowers = bloom > 0.0 ? bloom * smoothstep(0.25, 0.8, patchNoise(xz + vec2(310.0, 77.0), 0.012, 3, footprint)) : 0.0;
@@ -3980,6 +4006,8 @@ struct GrassTile {
   uint numBlades;  // candidates processed in this tile
   uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices), kGrassFolded
   uint firstGroup; // first mesh workgroup of this tile
+  float dryness;   // the meadow's patches (see meadowDryness()) and the gust fronts (gustFronts()) at the tile's center:
+  float fronts;    // they vary over tens of meters, the blades take them from here
 };
 
 struct GrassPayload {
@@ -4111,6 +4139,10 @@ void main() {
       float dCenter = length(0.5 * (bmin + bmax));
       tile.segments = dCenter < pc.lodDist.x ? (dCenter < 6.0 ? 3u | kGrassFolded : 3u) : dCenter < pc.lodDist.y ? 2u : 1u;
       groups = (tile.numBlades + bladesPerGroup(tile.segments) - 1u) / bladesPerGroup(tile.segments);
+      vec2 c = o + 0.5 * T;
+      vec4 attr = terrainAttrib(c, 0.0);
+      tile.dryness = meadowDryness(c, terrainEco(c, 0.0).r, attr.r * 2.0 - 1.0, attr.b - 0.5, dCenter * pc.pixelAngle);
+      tile.fronts = gustFronts(c);
     }
   }
 
@@ -4150,6 +4182,7 @@ layout (location=1) out float v_Height[];
 layout (location=2) out vec3 v_Normal[];
 layout (location=3) out float v_BendAmount[];
 layout (location=4) out vec3 v_WorldPos[];
+layout (location=5) out float v_Gust[];
 
 %PER_FRAME%
 %WIND_FUNC%
@@ -4219,19 +4252,34 @@ void main() {
   vec2 xz = (vec2(tile.tile) + u0) * pc.tileSize;
   // a meadow is no lawn: its height varies at every scale. Patches a few meters across of short (grazed, dry) turf and of
   // tall grass, tussocks under a meter, and flowering stalks rising above the leaves in the tall patches
-  float patchNoise = 0.65 * noised(xz * 0.09 + vec2(17.0, 3.0)).x + 0.35 * noised(xz * 0.31 + vec2(5.0, 11.0)).x;
-  float tallness = smoothstep(-0.55, 0.55, patchNoise); // 0 = short turf, 1 = tall grass
+  float heightPatches = 0.65 * noised(xz * 0.09 + vec2(17.0, 3.0)).x + 0.35 * noised(xz * 0.31 + vec2(5.0, 11.0)).x;
+  float tallness = smoothstep(-0.55, 0.55, heightPatches); // 0 = short turf, 1 = tall grass
   float tussock = noised(xz * 1.7 + vec2(2.0, 9.0)).x;
-  // tufts (Jahrmann and Wimmer 2017, tuft seeding): most blades grow in clumps, one in a cell of a jittered grid (larger in
-  // tall grass), drawn in to its center and fanning out of it; the rest grow alone between them. Up close only: further
-  // away the blades spread out evenly to cover the ground
-  float tuftCell = mix(0.22, 0.45, tallness);
-  vec2 cellId = floor(xz / tuftCell);
-  vec2 cellRnd = vec2(pcg2d(uvec2(ivec2(cellId)) * uvec2(2654435761u, 2246822519u) + uvec2(0x68e31da4u, 0xb5297a4du)) >> 8u) *
-                 (1.0 / 16777216.0);
-  vec2 tuftCenter = (cellId + 0.5 + 0.6 * (cellRnd - 0.5)) * tuftCell;
-  float tuftWeight = (u5.x < 0.85 ? 1.0 : 0.0) * (1.0 - smoothstep(10.0, 30.0, distance(xz, pc.perFrame.cameraPos.xz)));
-  vec2 fromTuft = (xz - tuftCenter) * mix(1.0, 0.2 + 0.2 * cellRnd.y, tuftWeight);
+  // tufts (Jahrmann and Wimmer 2017, tuft seeding): most blades grow in clumps, drawn in to the nearest tuft's center
+  // and fanning out of it; the rest grow alone between them. The tufts are scattered like cells of a Worley noise: one
+  // anywhere in three of four cells of a grid, each as tight as it happens to be (one in every cell, or a partly jittered
+  // grid, lines them up into rows). Up close only: further away the blades spread out evenly to cover the ground
+  const float tuftCell = 0.35;
+  float tuftWeight = (u5.x < 0.7 ? 1.0 : 0.0) * (1.0 - smoothstep(10.0, 30.0, distance(xz, pc.perFrame.cameraPos.xz)));
+  vec2 tuftCenter = xz;
+  float tuftPull = 1.0;
+  if (tuftWeight > 0.0) {
+    vec2 cell = floor(xz / tuftCell);
+    float nearest = 1e9;
+    for (int k = 0; k != 9; k++) {
+      vec2 id = cell + vec2(k % 3 - 1, k / 3 - 1);
+      uvec2 h = pcg2d(uvec2(ivec2(id)) * uvec2(2654435761u, 2246822519u) + uvec2(0x68e31da4u, 0xb5297a4du));
+      vec2 c = (id + vec2(h >> 8u) * (1.0 / 16777216.0)) * tuftCell;
+      float d2 = dot(xz - c, xz - c);
+      bool closer = (h.x & 3u) != 0u && d2 < nearest;
+      if (closer) {
+        nearest = d2;
+        tuftCenter = c;
+        tuftPull = mix(0.4, 0.6, tallness) + 0.3 * float((h.y >> 4u) & 255u) / 255.0;
+      }
+    }
+  }
+  vec2 fromTuft = (xz - tuftCenter) * mix(1.0, tuftPull, tuftWeight);
   xz = tuftCenter + fromTuft;
   float tuftSpread = tuftWeight * clamp(length(fromTuft) / (0.25 * tuftCell), 0.0, 1.0); // the outer blades fan out the most
   vec2 tuftOut = length(fromTuft) > 1e-4 ? normalize(fromTuft) : vec2(1.0, 0.0);
@@ -4322,26 +4370,20 @@ void main() {
   float twist = (u5.y - 0.5) * 1.2;
   mat4 viewProj = pc.perFrame.proj * view;
 
-  // meadow palette: measured blades, like the leaves (the diffuse albedo, the cuticle's sheen is the specular lobe: linear
-  // sRGB ~(0.06, 0.10, 0.015) at the tip, darker and older towards the base), authored display-referred (inverted through
-  // linearAlbedo()); a few dry, straw-colored blades
+  // meadow palette (see kGrassLushBase): measured blades, like the leaves (the diffuse albedo, the cuticle's sheen is the
+  // specular lobe: linear sRGB ~(0.06, 0.10, 0.015) at the tip, darker and older towards the base). The patches of the
+  // meadow (the same as the terrain's past the blades): in the dry ones a share of the blades has gone to straw, the
+  // rest leans olive; in the lush ones the greens are deeper
+  float dryness = tile.dryness;
   vec3 baseColor, tipColor;
-  if (cv < 0.3) {
-    float f = cv / 0.3; // dark green
-    baseColor = mix(vec3(0.16, 0.23, 0.10), vec3(0.18, 0.26, 0.09), f);
-    tipColor  = mix(vec3(0.24, 0.33, 0.04), vec3(0.28, 0.37, 0.04), f);
-  } else if (cv < 0.6) {
-    float f = (cv - 0.3) / 0.3; // fresh green
-    baseColor = mix(vec3(0.18, 0.26, 0.09), vec3(0.20, 0.26, 0.09), f);
-    tipColor  = mix(vec3(0.28, 0.37, 0.04), vec3(0.30, 0.37, 0.07), f);
-  } else if (cv < 0.85) {
-    float f = (cv - 0.6) / 0.25; // olive
-    baseColor = mix(vec3(0.20, 0.26, 0.09), vec3(0.21, 0.26, 0.08), f);
-    tipColor  = mix(vec3(0.30, 0.37, 0.07), vec3(0.32, 0.37, 0.10), f);
+  if (cv < kGrassStrawShare * dryness) {
+    float f = fract(cv * 7.31); // straw, some still greenish
+    baseColor = mix(kGrassOliveBase, kGrassStrawBase, 0.4 + 0.6 * f);
+    tipColor = mix(kGrassOliveTip, kGrassStrawTip, 0.4 + 0.6 * f);
   } else {
-    float f = (cv - 0.85) / 0.15; // drying: straw
-    baseColor = mix(vec3(0.21, 0.26, 0.08), vec3(0.26, 0.25, 0.10), f);
-    tipColor  = mix(vec3(0.32, 0.37, 0.10), vec3(0.47, 0.42, 0.24), f);
+    float f = clamp(fract(cv * 5.17) * 0.8 + 0.6 * dryness - 0.1, 0.0, 1.0); // lush -> fresh -> olive
+    baseColor = f < 0.5 ? mix(kGrassLushBase, kGrassFreshBase, 2.0 * f) : mix(kGrassFreshBase, kGrassOliveBase, 2.0 * f - 1.0);
+    tipColor = f < 0.5 ? mix(kGrassLushTip, kGrassFreshTip, 2.0 * f) : mix(kGrassFreshTip, kGrassOliveTip, 2.0 * f - 1.0);
   }
   if (stalk) { // the flowering heads: straw and purplish
     baseColor = vec3(0.22, 0.27, 0.10);
@@ -4350,6 +4392,9 @@ void main() {
   // seasons: grass dries out in late fall and winter and gets dusted with snow
   float season = pc.perFrame.season;
   float dry = max(smoothstep(2.9, 3.7, season), 1.0 - smoothstep(0.6, 1.4, season)) * (0.4 + 0.4 * cv);
+
+  // the gusts running over the meadow (see windGust()): the blades' sheen
+  float gust = smoothstep(0.25, 0.85, clamp(windLen * tile.fronts, 0.0, 1.0));
 
   // a row of 2 vertices across (3: the midrib between them) per segment, then the tip: all but the offset across the blade
   // is computed once per row
@@ -4414,6 +4459,7 @@ void main() {
       v_Color[o] = color;
       v_Height[o] = t; // the height in the canopy
       v_BendAmount[o] = windLen * bendFactor;
+      v_Gust[o] = gust;
       v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), toGround));
       v_WorldPos[o] = cam + rel;
       gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
@@ -4447,6 +4493,7 @@ layout (location=1) in float v_Height;
 layout (location=2) in vec3 v_Normal;
 layout (location=3) in float v_BendAmount;
 layout (location=4) in vec3 v_WorldPos;
+layout (location=5) in float v_Gust;
 layout (location=0) out vec4 out_FragColor;
 
 %PER_FRAME%
@@ -4464,18 +4511,22 @@ void main() {
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
 
   float dist = length(pc.perFrame.cameraPos.xyz - v_WorldPos);
-  // a blade is two-sided: the side facing the camera reflects, the light from the other side comes through
-  if (dot(N, V) < 0.0 && dist < 40.0)
-    N = -N;
+  // a blade is two-sided: the side facing the camera reflects, the light from the other side comes through. A normal
+  // facing away is mirrored across the view plane (continuous: a hard flip pops as the blades sway)
+  N = normalize(N - 2.0 * (1.0 - smoothstep(30.0, 40.0, dist)) * min(dot(N, V), 0.0) * V);
+  // the wind's sheen: a gust bends the blades over, turning their flat, waxy sides up to the sky and the sun, out of the
+  // canopy's shade: the waves of lighter, silkier grass that run over a meadow (Ghost of Tsushima)
+  float comb = v_Gust;
+  N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.5 * comb));
   float NdotL = dot(N, L);
-  vec3 a = wetAlbedo(linearAlbedo(v_Color), pc.perFrame.wetness, 0.2);
+  vec3 a = wetAlbedo(linearAlbedo(v_Color), pc.perFrame.wetness, 0.2) * (1.0 + 0.2 * comb);
   vec3 aT = a * kLeafTransmission;
 
   // the canopy: the blades above shade the ones below (Beer-Lambert in a turbid medium of randomly oriented blades,
   // G = 0.5; a meadow's leaf area index ~2): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit);
   // bent blades crowd closer to the ground. The shadow map holds the blades' shadows at a coarser scale: half of it here
   // (the multisampled interpolants extrapolate outside the blade: clamped)
-  float above = 2.0 * (1.0 - clamp(v_Height, 0.0, 1.0)) * (1.0 + clamp(v_BendAmount * 0.8, 0.0, 0.5));
+  float above = 2.0 * (1.0 - clamp(v_Height, 0.0, 1.0)) * (1.0 + clamp(v_BendAmount * 0.8, 0.0, 0.5)) * (1.0 - 0.4 * comb);
   // the hotspot: with the sun behind the camera, the gaps a blade is seen through are the gaps the sun shines through
   // (correlated gaps, Kuusk 1985: over the angular width of a blade across the canopy's depth)
   float hotspot = 1.0 - exp(-acos(clamp(dot(L, V), -1.0, 1.0)) / 0.1);
@@ -4494,8 +4545,9 @@ void main() {
   // sky seen in reflection is behind the blades around: the canopy's gap fraction along the reflected direction
   vec3 R = reflect(-V, N);
   float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyVisibility(v_WorldPos, 4.0);
-  float roughness = wetRoughness(mix(0.4, 0.7, smoothstep(8.0, 40.0, dist)), pc.perFrame.wetness);
-  float sheen = 1.0 - smoothstep(8.0, 30.0, dist);
+  // (the sun's highlights on swaying blades thinner than a few pixels twinkle: rougher, gone by 15 m)
+  float roughness = wetRoughness(mix(0.5, 0.75, smoothstep(4.0, 25.0, dist)), pc.perFrame.wetness);
+  float sheen = 1.0 - smoothstep(5.0, 15.0, dist);
   vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
                E * specularGGX(N, V, L, roughness, 0.04) * sheen + skySpecular(N, V, roughness, 0.04, 1.0) * specGap;
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
@@ -4529,7 +4581,6 @@ layout(push_constant) uniform constants {
   uint height;
   float density;      // the mist's extinction at the ground (1/m)
   float groundHeight; // under the camera (m)
-  uint frame;
 } pc;
 
 const float kShaftReach = 150.0;    // (m)
@@ -4577,8 +4628,8 @@ void main() {
   vec3 dir = normalize(toSurface);
   float reach = min(dist, kShaftReach);
   float dt = reach / float(kShaftSteps);
-  // jitter: interleaved gradient noise, a new offset every frame
-  float jitter = fract(52.9829189 * fract(dot(vec2(pos) + 5.588238 * float(pc.frame & 63u), vec2(0.06711056, 0.00583715))));
+  // jitter: interleaved gradient noise, fixed on the screen (a new offset every frame would flicker: nothing accumulates)
+  float jitter = fract(52.9829189 * fract(dot(vec2(pos), vec2(0.06711056, 0.00583715))));
   float camHeight = f.cameraPos.y - pc.groundHeight;
   float sun = 0.0, sky = 0.0, opticalDepth = 0.0;
   for (int i = 0; i < kShaftSteps; i++) {
