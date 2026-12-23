@@ -4118,7 +4118,7 @@ void main() {
       coverMax = max(coverMax, grassCover(p, h).x);
     }
     vec3 bmin = vec3(o.x, hmin - 0.3, o.y) - cam;
-    vec3 bmax = vec3(o.x + T, hmax + 1.3, o.y + T) - cam;
+    vec3 bmax = vec3(o.x + T, hmax + 1.8, o.y + T) - cam;
     float dMin = length(max(max(bmin, -bmax), vec3(0.0)));
     bool visible = coverMax > 0.0 && dMin < pc.range && boxVisible(pc.perFrame.proj * pc.perFrame.view, bmin, bmax, vec3(0.0));
     // (the trees and the hills hide whole tiles: no mesh workgroups for them)
@@ -4222,6 +4222,34 @@ mat2 grassMotion(vec2 xz) {
   return mat2(mix(sampleWind(pc.perFrame, xz), m[0], inField), m[1] * inField);
 }
 
+// the bend of a blade (see main()): its centerline at a height t along it (relative to its root) and its direction there
+struct BladeBend {
+  vec2 rest;      // the rest curvature, the tuft's fanning and lean, the trodden grass, the view's lean: all but the wind
+  vec2 wind;      // the wind's displacement (times the alignment, over the stiffness)
+  vec2 flutter;   // the flutter's direction
+  float phase;    // the flutter's phase
+  float time;
+  float stiffness;
+  float h;
+  float maxArc;   // (radians, at the tip)
+};
+
+void bladeRow(BladeBend b, float t, out vec3 center, out vec3 tangent) {
+  // main bending: smooth cubic arc from the wind; detail flutter: 4 smooth triangle waves at different frequencies (Crysis)
+  float vtxPhase = t * 1.11 + b.phase;
+  vec4 waves = abs(fract((vec4(vtxPhase, b.phase, vtxPhase, b.phase) + b.time) * vec4(1.975, 0.793, 0.375, 0.193)) * 2.0 - 1.0);
+  waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0;
+  float detailAtten = t * t / b.stiffness;
+  // arc-based bending: rest curvature + wind + lean + flutter, converted to an arc angle around the root
+  vec2 totalBendXZ = b.rest + b.wind * (t * t * t) + b.flutter * ((waves.x + waves.y) * 0.015 * detailAtten);
+  float bendMag = length(totalBendXZ);
+  float arcAngle = clamp(bendMag / max(b.h, 0.01), 0.0, b.maxArc) * t;
+  vec2 bendDir = bendMag > 0.001 ? totalBendXZ / bendMag : vec2(1.0, 0.0);
+  float arcH = sin(arcAngle) * t * b.h;
+  center = vec3(bendDir.x * arcH, cos(arcAngle) * t * b.h + (waves.z + waves.w) * 0.008 * detailAtten, bendDir.y * arcH);
+  tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
+}
+
 vec2 rand2(inout uvec2 state) {
   state = pcg2d(state ^ uvec2(0x9e3779b9u, 0x85ebca6bu));
   return vec2(state >> 8u) * (1.0 / 16777216.0);
@@ -4263,6 +4291,7 @@ void main() {
   float tuftWeight = (u5.x < 0.7 ? 1.0 : 0.0) * (1.0 - smoothstep(10.0, 30.0, distance(xz, pc.perFrame.cameraPos.xz)));
   vec2 tuftCenter = xz;
   float tuftPull = 1.0;
+  uvec2 tuftHash = uvec2(0u);
   if (tuftWeight > 0.0) {
     vec2 cell = floor(xz / tuftCell);
     float nearest = 1e9;
@@ -4276,6 +4305,7 @@ void main() {
         nearest = d2;
         tuftCenter = c;
         tuftPull = mix(0.4, 0.6, tallness) + 0.3 * float((h.y >> 4u) & 255u) / 255.0;
+        tuftHash = h;
       }
     }
   }
@@ -4297,7 +4327,10 @@ void main() {
   } else if (u1.x < pMedium) {
     h = mix(0.28, 0.65, hr); w = mix(0.008, 0.018, u2.x); stiffness = mix(0.8, 1.8, u2.y); curvature = mix(0.08, 0.22, u3.x);
   } else {
-    h = mix(0.55, 1.10, hr); w = mix(0.006, 0.014, u2.x); stiffness = mix(0.4, 1.0, u2.y); curvature = mix(0.15, 0.40, u3.x);
+    // in the tall patches long, soft blades that droop under their own weight
+    float soft = smoothstep(0.45, 0.85, tallness);
+    h = mix(0.55, mix(1.10, 1.25, soft), hr); w = mix(0.006, 0.014, u2.x);
+    stiffness = mix(0.4, 1.0, u2.y) * mix(1.0, 0.55, soft); curvature = mix(0.15, 0.40, u3.x) + 0.25 * soft * u3.x;
   }
   if (!stalk)
     h *= mix(0.8, 1.3, tallness) * (0.85 + 0.25 * tussock);
@@ -4340,7 +4373,10 @@ void main() {
     return;
 
   // per-blade terms
-  mat2 motion = grassMotion(xz);
+  // a tuft moves as one (its blades share the wind and the flutter of its center) and in the tall patches some tufts lie
+  // over together
+  bool tufted = tuftWeight > 0.0 && tuftHash != uvec2(0u);
+  mat2 motion = grassMotion(tufted ? tuftCenter : xz);
   vec2 windDisplacement = motion[0];
   vec2 trodden = motion[1];
   // wind-alignment attenuation: blades facing into/away from wind bend less than blades perpendicular to it (Jahrmann-Wimmer)
@@ -4351,7 +4387,10 @@ void main() {
   // the width along the height: 1 - taper * t^taperPower (linear, quadratic or quartic)
   float taper = mix(taperRate, 1.0, shaped);
   float taperPower = mix(1.0, shape == 1u ? 2.0 : 4.0, shaped);
-  float objPhase = xz.x * 0.7 + xz.y * 1.3 + phase;
+  vec2 phaseAt = tufted ? tuftCenter : xz;
+  float objPhase = phaseAt.x * 0.7 + phaseAt.y * 1.3 + (tufted ? 0.15 * phase + float(tuftHash.y & 1023u) * 0.00614 : phase);
+  float tuftAngle = float(tuftHash.x >> 22u) * (6.2831853 / 1024.0);
+  vec2 tuftLean = tufted ? vec2(cos(tuftAngle), sin(tuftAngle)) * (0.5 * h * smoothstep(0.45, 0.85, tallness)) : vec2(0.0);
   float time = pc.perFrame.time;
   // billboard: orient the blade width to face the camera (XZ plane only)
   mat4 view = pc.perFrame.view;
@@ -4400,37 +4439,56 @@ void main() {
   // is computed once per row
   uint baseVertex = slot * vpb;
   uint across = fold ? 3u : 2u;
+  // geomorphing: fewer segments cut the arc short (a bent blade of 1 segment lies flat, its broad upper side towards the
+  // sky: a seam at the LOD distances). Approaching the distance where its tile drops a segment, a blade's rows slide onto
+  // the shape it has with one segment less, the width along them too; done a tile earlier (the tiles switch by their
+  // centers). The 1/2 row of 2 segments morphs towards the straight blade of 1, the rows of 3 onto that. And the blades
+  // bend less on the way (what fewer segments can draw): a drooping blade of 1 segment would lie flat
+  float morphEnd3 = max(pc.lodDist.x - pc.tileSize, 0.0);
+  float morphEnd2 = max(pc.lodDist.y - pc.tileSize, 0.0);
+  float morph3 = smoothstep(0.5 * morphEnd3, morphEnd3 + 1e-3, d);
+  float morph2 = smoothstep(max(0.5 * morphEnd2, morphEnd3), morphEnd2 + 1e-3, d);
+  float maxArc = mix(1.3, mix(0.9, 0.45, morph2), morph3); // (radians, at the tip)
+
+  BladeBend bend = BladeBend(bladeDir * curvature + tuftOut * (0.6 * h * tuftSpread) + tuftLean + trodden * (1.4 * h) +
+                                 vec2(lean * 0.3) * alignment + viewBend,
+                             windDisplacement * (alignment / stiffness), vec2(1.0, 0.7), objPhase, time, stiffness, h, maxArc);
+  // the blade's root (camera-relative); the 1/2 row and the tip once (the rows of 3 segments morph through 1/2)
+  vec3 root = vec3(xz.x - cam.x, ground - cam.y, xz.y - cam.z);
+  vec3 midCenter, midTangent, tipCenter, tipTangent;
+  bladeRow(bend, 1.0, tipCenter, tipTangent);
+  if (S > 1u) {
+    bladeRow(bend, 0.5, midCenter, midTangent);
+    midCenter = mix(midCenter, 0.5 * tipCenter, morph2);
+    midTangent = normalize(mix(midTangent, 0.5 * (vec3(0.0, 1.0, 0.0) + tipTangent), morph2));
+  }
+  float midWidth = mix(w * (1.0 - taper * pow(0.5, taperPower)), 0.5 * w, morph2);
+
   for (uint r = 0u; r <= S; r++) {
     bool tip = r == S;
     float t = float(r) / float(S); // 0 at the base, 1 at the tip
     float bladeWidth = w * (1.0 - taper * pow(t, taperPower));
-
-    // main bending: smooth cubic arc from the wind
-    float bendFactor = t * t * t * alignment / stiffness;
-    // detail flutter: 4 smooth triangle waves at different frequencies (Crysis)
-    float vtxPhase = float(r) * 0.37 * 3.0 / float(S) + objPhase;
-    vec4 waves = abs(fract((vec4(vtxPhase, objPhase, vtxPhase, objPhase) + time) * vec4(1.975, 0.793, 0.375, 0.193)) * 2.0 - 1.0);
-    waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0;
-    float detailLateral = (waves.x + waves.y) * 0.015;
-    float detailVertical = (waves.z + waves.w) * 0.008;
-    float detailAtten = t * t / stiffness;
-
-    // arc-based bending: rest curvature + wind + lean + flutter, converted to an arc angle around the root
-    vec2 totalBendXZ = bladeDir * curvature + tuftOut * (0.6 * h * tuftSpread) + windDisplacement * bendFactor + trodden * (1.4 * h) +
-                       vec2(lean * 0.3) * alignment +
-                       vec2(detailLateral, detailLateral * 0.7) * detailAtten + viewBend;
-    float bendMag = length(totalBendXZ);
-    float arcAngle = clamp(bendMag / max(h, 0.01), 0.0, 1.3) * t;
-    vec2 bendDir = bendMag > 0.001 ? totalBendXZ / bendMag : vec2(1.0, 0.0);
-    float arcH = sin(arcAngle) * t * h;
+    vec3 center = vec3(0.0);
+    vec3 tangent = vec3(0.0, 1.0, 0.0);
+    if (tip) {
+      center = tipCenter;
+      tangent = tipTangent;
+    } else if (S == 2u && r == 1u) {
+      center = midCenter;
+      tangent = midTangent;
+      bladeWidth = midWidth;
+    } else if (r > 0u) { // (3 segments: 1/3 and 2/3)
+      bladeRow(bend, t, center, tangent);
+      bool lower = r == 1u;
+      center = mix(center, lower ? midCenter * (2.0 / 3.0) : mix(midCenter, tipCenter, 1.0 / 3.0), morph3);
+      tangent = normalize(mix(tangent, lower ? mix(vec3(0.0, 1.0, 0.0), midTangent, 2.0 / 3.0) : mix(midTangent, tipTangent, 1.0 / 3.0),
+                              morph3));
+      bladeWidth = mix(bladeWidth, lower ? mix(w, midWidth, 2.0 / 3.0) : midWidth * (2.0 / 3.0), morph3);
+    }
+    center += root;
     float ct = cos(twist * t), st = sin(twist * t);
     vec2 ownSide = vec2(ct * side.x - st * side.y, st * side.x + ct * side.y);
     vec2 widthDir = normalize(mix(camRightXZ, normalize(mix(ownSide, camRightXZ, 0.35)), ownOrientation));
-
-    vec3 center = vec3(xz.x - cam.x + bendDir.x * arcH,
-                       ground - cam.y + cos(arcAngle) * t * h + detailVertical * detailAtten,
-                       xz.y - cam.z + bendDir.y * arcH);
-    vec3 tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
     // the fold (Jahrmann and Wimmer 2017): the midrib sinks behind the blade's upper side, less towards the tip, so that its
     // two halves meet at about 110 degrees
     vec3 foldN = normalize(cross(vec3(widthDir.x, 0.0, widthDir.y), tangent));
@@ -4458,7 +4516,7 @@ void main() {
       uint o = baseVertex + r * across + j;
       v_Color[o] = color;
       v_Height[o] = t; // the height in the canopy
-      v_BendAmount[o] = windLen * bendFactor;
+      v_BendAmount[o] = windLen * alignment / stiffness; // (the fragment shader takes the cube of the height)
       v_Gust[o] = gust;
       v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), toGround));
       v_WorldPos[o] = cam + rel;
@@ -4526,12 +4584,17 @@ void main() {
   // G = 0.5; a meadow's leaf area index ~2): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit);
   // bent blades crowd closer to the ground. The shadow map holds the blades' shadows at a coarser scale: half of it here
   // (the multisampled interpolants extrapolate outside the blade: clamped)
-  float above = 2.0 * (1.0 - clamp(v_Height, 0.0, 1.0)) * (1.0 + clamp(v_BendAmount * 0.8, 0.0, 0.5)) * (1.0 - 0.4 * comb);
+  // (the bend along the blade, as in the mesh shader: per pixel, so that it does not depend on the blade's segments)
+  float t = clamp(v_Height, 0.0, 1.0);
+  float above = 2.0 * (1.0 - t) * (1.0 + clamp(v_BendAmount * t * t * t * 0.8, 0.0, 0.5)) * (1.0 - 0.4 * comb);
   // the hotspot: with the sun behind the camera, the gaps a blade is seen through are the gaps the sun shines through
   // (correlated gaps, Kuusk 1985: over the angular width of a blade across the canopy's depth)
   float hotspot = 1.0 - exp(-acos(clamp(dot(L, V), -1.0, 1.0)) / 0.1);
-  float sunGap = exp(-0.25 * above / max(L.y, 0.1) * hotspot);
-  float skyGap = exp(-0.8 * above);
+  float sunGap = exp(-0.35 * above / max(L.y, 0.1) * hotspot);
+  float skyGap = exp(-0.9 * above);
+  // depth in the sward: dark crevices between the blades' bases (the ground and the litter the light hardly reaches),
+  // bright tips standing clear of their neighbours (about as much light overall)
+  float crevice = mix(0.55, 1.0, smoothstep(0.0, 0.25, v_Height)) * (1.0 + 0.3 * smoothstep(0.6, 1.0, v_Height));
   vec4 shadowCoords = pc.perFrame.light * vec4(v_WorldPos - pc.perFrame.cameraPos.xyz, 1.0);
   vec3 E0 = sunIrradiance(v_WorldPos) * shadow(shadowCoords) * canopySunlight(v_WorldPos, 4.0, shadowMapWeight(shadowCoords));
   vec3 E = E0 * sunGap;
@@ -4548,7 +4611,7 @@ void main() {
   // (the sun's highlights on swaying blades thinner than a few pixels twinkle: rougher, gone by 15 m)
   float roughness = wetRoughness(mix(0.5, 0.75, smoothstep(4.0, 25.0, dist)), pc.perFrame.wetness);
   float sheen = 1.0 - smoothstep(5.0, 15.0, dist);
-  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
+  vec3 color = crevice * (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
                E * specularGGX(N, V, L, roughness, 0.04) * sheen + skySpecular(N, V, roughness, 0.04, 1.0) * specGap;
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
