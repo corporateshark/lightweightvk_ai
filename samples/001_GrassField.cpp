@@ -264,6 +264,7 @@ layout(std430, buffer_reference) buffer Clouds {
   float overcast;     // [0..1] the rain's cloud deck: the light beneath it is dimmer and greyer
   uint pad[3];
   vec4 flash;         // lightning: xyz = where in the clouds (m), w = its brightness now (0: none)
+  vec4 strike;        // its ground flash: xyz = where the bolt meets the ground (m), w = the channel's brightness (0: none)
 };
 #endif
 )";
@@ -1953,7 +1954,8 @@ void main() {
   float diffuse = mix(max(dot(N, L), 0.0), max(0.0, (dot(N, L) + 0.15) / 1.15), vegetation);
   float trans = vegetation * (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0));
   float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25 + 0.5 * gust, vegetation);
-  vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * skyIrradiance(N) * multiBounceAO(ao, a)) / PI +
+  vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * (skyIrradiance(N) * multiBounceAO(ao, a) +
+                                                                         strikeIrradiance(v_WorldPos, N))) / PI +
                E * specular + skySpecular(N, V, roughness, 0.03, ao) * mix(1.0, 0.25, vegetation);
   if (puddle > 0.0) {
     // the water's surface (n = 1.33): a sharp mirror, more so at grazing angles, over the ground seen through it
@@ -2760,6 +2762,22 @@ vec3 skyIrradiance(vec3 n) {
   return evalSkyLight(s, n);
 }
 
+// lightning's ground flash: the channel lights the land around its foot (a point ~300 m up the channel: the light falls
+// off with the distance squared, past ~1 km faster: the rain takes it). Relative to the daylight, as the flash in the
+// clouds (the exposure follows it)
+vec3 strikeIrradiance(vec3 p, vec3 n) {
+  Clouds c = pc.perFrame.clouds;
+  if (c.strike.w <= 0.0)
+    return vec3(0.0);
+  vec3 toChannel = c.strike.xyz + vec3(0.0, 300.0, 0.0) - p;
+  float d2 = dot(toChannel, toChannel);
+  if (d2 > 9e6) // (3 km)
+    return vec3(0.0);
+  float day = dot(skyIrradiance(vec3(0.0, 1.0, 0.0)), vec3(0.2126, 0.7152, 0.0722));
+  float falloff = 9e4 / (9e4 + d2) * exp(-sqrt(d2) / 1500.0);
+  return vec3(0.85, 0.9, 1.0) * (day * c.strike.w * 12.0 * max(dot(n, toChannel), 0.0) * inversesqrt(d2) * falloff);
+}
+
 // GGX specular BRDF times the cosine: height-correlated Smith visibility, Schlick Fresnel
 float specularGGX(vec3 N, vec3 V, vec3 L, float roughness, float F0) {
   vec3 H = normalize(L + V);
@@ -2856,13 +2874,34 @@ vec3 cloudsInFront(vec3 x, vec2 uv) {
   return x * cloud.a + inscatter * (1.0 - cloud.a) + T * cloud.rgb;
 }
 
+// lightning's ground flash in the air: the rain and the haze around the channel's foot scatter its light towards the
+// camera, a glow ~1 km across (a point light ~300 m up the channel in a uniform medium, in closed form along the view
+// ray: the integral of 1 / (h^2 + s^2) up to dist), dimmed as the air in front of it dims its distance
+vec3 strikeAirlight(vec3 dir, float dist) {
+  Clouds c = pc.perFrame.clouds;
+  if (c.strike.w <= 0.0)
+    return vec3(0.0);
+  vec3 toLight = c.strike.xyz + vec3(0.0, 300.0, 0.0) - pc.perFrame.cameraPos.xyz;
+  float b = dot(toLight, dir); // along the ray, the point nearest the light
+  float h = max(sqrt(max(dot(toLight, toLight) - b * b, 0.0)), 50.0);
+  // (the rain around takes the light it carries further out: ~0.5 km of it)
+  float glow = (atan((dist - b) / h) + atan(b / h)) / h * exp(-h / 500.0);
+  SkyLight s = pc.perFrame.skyLight;
+  float day = dot(evalSkyLight(s, vec3(0.0, 1.0, 0.0)), vec3(0.2126, 0.7152, 0.0722));
+  // (scattered by the rain and the haze, ~1/km; the air between takes its share: ~0.15/km in a downpour)
+  float sigma = 1e-3 * (0.3 + pc.perFrame.rain);
+  return vec3(0.85, 0.9, 1.0) * (day * c.strike.w * 4e4 * sigma * glow * exp(-0.15e-3 * max(b, 0.0)));
+}
+
 // aerial perspective: the surface radiance attenuated by the air in front of it, plus the light scattered towards the
 // camera; seen from above, the clouds in front; then exposed and compressed for the resolve
 vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
   vec2 uv = gl_FragCoord.xy * pc.perFrame.viewport.zw;
   vec3 inscatter, T;
-  airInFront(uv, length(worldPos - pc.perFrame.cameraPos.xyz) * 0.001, inscatter, T);
-  vec3 x = radiance * T + inscatter;
+  vec3 toSurface = worldPos - pc.perFrame.cameraPos.xyz;
+  float dist = length(toSurface);
+  airInFront(uv, dist * 0.001, inscatter, T);
+  vec3 x = radiance * T + inscatter + strikeAirlight(toSurface / max(dist, 1e-3), dist);
   // the landscape stays below the cloud base: the clouds are between the camera and the surface only from above
   if (pc.perFrame.cameraPos.y > pc.perFrame.clouds.layer.x)
     x = cloudsInFront(x, uv);
@@ -3895,6 +3934,7 @@ void main() {
       L += sunT * edge * limb / (PI * kSunRadius * kSunRadius);
     }
   }
+  L += strikeAirlight(dir, 3e4); // (up to the cloud base, about)
   L = cloudsInFront(L, gl_FragCoord.xy * pc.perFrame.viewport.zw);
   out_FragColor = vec4(encodeResolved(L * pc.perFrame.skyLight.exposure.x), 1.0);
 }
@@ -6499,7 +6539,8 @@ void main() {
   // (as many as the spread of their normals shifts the cosine); their reflections cancel out as much as their normals do
   vec3 spec = E * specularGGX(N, V, L, roughness, 0.04) +
               skySpecular(N, V, roughness, 0.04, 1.0) * canopySpecularOcclusion(ao, reflect(-V, N));
-  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL - spread, L, V)) + sky) / PI + spec * specWeight * coherence;
+  vec3 color = (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL - spread, L, V)) + sky +
+                strikeIrradiance(X + pc.perFrame.cameraPos.xyz, N) * a) / PI + spec * specWeight * coherence;
   out_FragColor = vec4(outputRadiance(color, X + pc.perFrame.cameraPos.xyz), 1.0);
 #endif
 }
@@ -7105,8 +7146,9 @@ struct CloudParams {
   float overcast;
   uint32_t pad[3];
   vec4 flash;
+  vec4 strike;
 };
-static_assert(sizeof(CloudParams) == 128);
+static_assert(sizeof(CloudParams) == 144);
 // the impostor bake keeps an array of them: buffer references need 16-byte alignment
 constexpr size_t kBakeViewStride = (sizeof(PerFrame) + 15) & ~size_t(15);
 
@@ -10603,9 +10645,12 @@ VULKAN_APP_MAIN {
   // the grid, with a random walk in depth. Two points per segment, w = 1 the main channel, less a fork (see codeBoltPC)
   std::vector<vec4> boltPoints;
   bool boltDirty = false;
+  vec3 boltFoot(0.0f); // where the main channel meets the ground
+  bool boltGrounded = false;
   auto makeBolt = [&](vec3 top, vec3 eye) {
     boltPoints.clear();
     boltDirty = true;
+    boltGrounded = false;
     constexpr int kW = 48, kH = 72;
     const float bottom = groundHeight(top.x, top.z) - 30.0f;
     if (top.y - bottom < 200.0f)
@@ -10694,6 +10739,9 @@ VULKAN_APP_MAIN {
       pos[i] = top + across * ((float(cells[i].x - kW / 2) + jx) * cellSize) + ahead * depth[i] -
                vec3(0.0f, (float(cells[i].y) + jy) * cellSize, 0.0f);
     }
+    boltGrounded = tip >= 0;
+    if (boltGrounded)
+      boltFoot = vec3(pos[tip].x, groundHeight(pos[tip].x, pos[tip].z), pos[tip].z);
     // each cell's segment in 4, its midpoints displaced (fractal: the channel zig-zags at every scale, not only the grid's)
     auto zigzag = [&](vec4 a, vec4 b, int levels, auto&& self) -> void {
       if (levels == 0 || boltPoints.size() + 2 > 2 * kMaxBoltSegments) {
@@ -12149,6 +12197,7 @@ VULKAN_APP_MAIN {
         .texPanorama = cloudsEnabled ? texCloudPanorama.index() : ~0u,
         .overcast = deck,
         .flash = vec4(lightningPos.x, glm::mix(layerBase, layerTop, lightningPos.y), lightningPos.z, 40.0f * flash),
+        .strike = vec4(boltFoot, boltGrounded && !boltPoints.empty() ? flashNow.x : 0.0f),
     };
 
     // the shadow maps: the main camera's constants, seen from the light
