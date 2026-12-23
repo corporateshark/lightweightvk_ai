@@ -7896,6 +7896,8 @@ struct Species {
   float brokenLimbs = 0.0f; // the share of the limbs broken off: stubs
   float forkHeight = 0.0f; // > 0: where the trunk forks (fraction of its height), instead of at the crown base
   float forkAngle = 0.0f; // > 0: degrees between the leaders of the fork
+  int sprigLeaves = 0; // > 0: the leaves come in sprigs (leafy shoots) of this many instead of one by one
+  float sprigShare = 1.0f; // the share of the leaf positions that grow a sprig
 };
 
 enum SpeciesId { Species_Oak, Species_Maple, Species_Birch, Species_Spruce, Species_Apple, Species_Count };
@@ -8121,6 +8123,8 @@ static Species makeGiant(Species sp, uint32_t giant) {
   sp.lv[2].length = 0.6f;
   sp.lv[3].branches += 4;
   sp.leavesPerStem *= 4;
+  sp.sprigLeaves = 8; // clumps of foliage with gaps between them, not leaves spread evenly over the crown
+  sp.sprigShare = 0.25f;
   sp.leafScale *= 0.65f; // (the forest trees' leaves are oversized to fill their sparser crowns)
   switch (giant) {
   case 0: // the patriarch: a squat, ancient oak, wider than it is tall, its limbs heavy enough to sag to the grass
@@ -8258,7 +8262,7 @@ class TreeBuilder {
               std::mt19937& rng,
               std::vector<TreeSegment> (&segments)[kMaxStemLevels],
               std::vector<TreeLeaf>& leaves)
-  : sp_(sp), treeIndex_(treeIndex), rng_(rng), segments_(segments), leaves_(leaves) {}
+  : sp_(sp), treeIndex_(treeIndex), rng_(rng), segments_(segments), leaves_(leaves), sprigRng_(treeIndex * 7919u + 17u) {}
 
   float build(const vec3& base) {
     const float height = std::max(sp_.scale + rndS() * sp_.scaleV, 1.0f);
@@ -8307,6 +8311,8 @@ class TreeBuilder {
 
   float rnd01() { return dist01_(rng_); }
   float rndS() { return dist01_(rng_) * 2.0f - 1.0f; }
+  float sprig01() { return dist01_(sprigRng_); }
+  float sprigS() { return dist01_(sprigRng_) * 2.0f - 1.0f; }
 
   float radiusAt(const StemStart& st, float z) const {
     float r = st.radius * (1.0f - sp_.lv[st.level].taper * z);
@@ -8443,6 +8449,8 @@ class TreeBuilder {
   void growChildren(const StemStart& st, const StemPath& path) {
     const int res = sp_.lv[st.level].curveRes;
     const float segLen = st.length / float(res);
+    if (sp_.sprigLeaves > 0 && st.level >= 1 && st.level < sp_.levels - 1 && !st.dead)
+      growShortShoots(st, path, segLen);
     const bool lastLevel = st.level == sp_.levels - 1;
     float carry = rnd01();
     float rotAcc = rnd01() * 360.0f;
@@ -8612,7 +8620,67 @@ class TreeBuilder {
     }
   }
 
+  // the short shoots of the inner branches (spurs and epicormic sprigs): foliage inside the crown, not only at its rim
+  void growShortShoots(const StemStart& st, const StemPath& path, float segLen) {
+    const float perMeter = st.level == 1 ? 1.5f : 3.0f;
+    for (int k = 0; k < path.numSubs(); k++) {
+      const float z = (float(st.firstSub + k) + 0.5f) / float(sp_.lv[st.level].curveRes);
+      if (z < (st.level == 1 ? 0.35f : 0.15f))
+        continue;
+      const int n = int(segLen * perMeter + sprig01());
+      const vec3 t0 = path.tangents[k] * segLen;
+      const vec3 t1 = path.tangents[k + 1] * segLen;
+      for (int c = 0; c != n; c++) {
+        const float t = sprig01();
+        const vec3 p = hermite(path.nodes[k], t0, path.nodes[k + 1], t1, t);
+        const vec3 pd = glm::normalize(hermiteTangent(path.nodes[k], t0, path.nodes[k + 1], t1, t));
+        const vec3 radial = rotateAround(orthonormalize(glm::mix(path.frames[k], path.frames[k + 1], t), pd), pd, sprig01() * 6.2832f);
+        const float down = glm::radians(55.0f + sprigS() * 15.0f);
+        addSprig(p + radial * radiusAt(st, z), glm::normalize(cosf(down) * pd + sinf(down) * radial), path.segIds[k], t);
+      }
+    }
+  }
+
+  // a leafy shoot: a season's growth, its leaves alternate along a short twig, smaller towards its tip
+  void addSprig(const vec3& p, const vec3& dir, uint32_t segment, float t) {
+    const vec3 up(0.0f, 1.0f, 0.0f);
+    const vec3 shoot = glm::normalize(dir + up * 0.3f);
+    const vec3 frame = anyPerpendicular(shoot);
+    const float size = sp_.leafScale * (1.0f + sprigS() * sp_.leafScaleV);
+    const float length = size * 2.5f;
+    float angle = sprig01() * glm::two_pi<float>();
+    for (int i = 0; i != sp_.sprigLeaves; i++) {
+      const float u = (float(i) + 0.5f) / float(sp_.sprigLeaves);
+      angle += glm::radians(140.0f + sprigS() * 20.0f);
+      const bool tip = i + 1 == sp_.sprigLeaves;
+      const float out = glm::radians(tip ? 10.0f : 50.0f + sprigS() * 12.0f);
+      const vec3 leafDir = glm::normalize(cosf(out) * shoot + sinf(out) * rotateAround(frame, shoot, angle));
+      const vec3 normal = rotateAround(orthonormalize(up, leafDir), leafDir, sprigS() * 0.6f);
+      leaves_.push_back({
+          .pos = p + shoot * (length * u),
+          .size = size * (1.15f - 0.4f * u) * (1.0f + sprigS() * 0.1f),
+          .dir = leafDir,
+          .segment = segment,
+          .normal = normal,
+          .segT = t,
+          .rnd = sprig01(),
+          .shape = sp_.leafShape,
+          .ao = 1.0f,
+          .kind = LeafKind_Leaf,
+      });
+    }
+  }
+
   void addLeaf(const vec3& p, const vec3& dir, const vec3& radial, uint32_t segment, float t) {
+    if (sp_.sprigLeaves > 0) {
+      // the draws of a single leaf (its turn, size and number): the tree grows the same with or without the sprigs
+      rndS();
+      rndS();
+      rnd01();
+      if (sprig01() < sp_.sprigShare)
+        addSprig(p, dir, segment, t);
+      return;
+    }
     const vec3 up(0.0f, 1.0f, 0.0f);
     // leaves turn their blades towards the sky, needle shoots surround the twig
     vec3 normal = orthonormalize(up, dir);
@@ -8668,6 +8736,7 @@ class TreeBuilder {
   std::vector<TreeSegment> (&segments_)[kMaxStemLevels];
   std::vector<TreeLeaf>& leaves_;
   std::uniform_real_distribution<float> dist01_{0.0f, 1.0f};
+  std::mt19937 sprigRng_; // the sprigs draw their own numbers: they leave the shape of the tree as it was
 };
 
 // mirror codeLeafPC
