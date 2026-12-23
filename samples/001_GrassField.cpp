@@ -138,7 +138,7 @@ constexpr uint32_t kNoParent = 0xFFFFFFFFu;
 constexpr float kMinStemRadius = 0.0012f;
 
 // tube tessellation per stem level: {sides, rings}; a (sides + 1) x (rings + 1) grid of vertices per segment
-constexpr uint32_t kStemTessellation[kMaxStemLevels][2] = {{16, 4}, {10, 3}, {6, 2}, {4, 1}};
+constexpr uint32_t kStemTessellation[kMaxStemLevels][2] = {{32, 4}, {10, 3}, {6, 2}, {4, 1}};
 constexpr uint32_t kStemTessellationFar[kMaxStemLevels][2] = {{8, 2}, {5, 2}, {3, 1}, {3, 1}}; // last distance bucket
 // the tree draws: mesh tasks (stems, leaves) and not (impostors)
 constexpr uint32_t kIndirectStride = sizeof(uint32_t) * 4;
@@ -681,7 +681,7 @@ struct SegmentPose {
 struct TreeInfo {
   vec4 base;   // xyz = base position, w = species
   vec4 params; // x = season offset, y = evergreen, z = trunk lobes, w = lobe depth
-  vec4 extra;  // x = tree height
+  vec4 extra;  // x = tree height, y = how gnarled its trunk is (the giants), z = its trunk's random seed
 };
 
 struct TreeLeaf {
@@ -5086,7 +5086,7 @@ layout(push_constant) uniform constants {
 } pc;
 
 // a mesh workgroup: the (sides + 1) x (rings + 1) grids of vertices of as many segments as fit
-#define STEM_MESH_OUTPUTS 128
+#define STEM_MESH_OUTPUTS 256
 const uint kStemMeshThreads = 32u;
 
 uint stemGridVerts() {
@@ -5139,7 +5139,7 @@ bool segmentVisible(uint instIndex, uint segIndex, out SegmentAnim a) {
   // trunk's lobes) and the sway (the bend turns the far end by up to its angle)
   float r = max(length(s.p0 - mid), max(length(s.p0 + s.t0 / 3.0 - mid), length(s.p1 - s.t1 / 3.0 - mid)));
   TreeInfo tree = pc.trees.trees[s.tree];
-  r += max(s.r0, s.r1) * (s.level < 0.5 ? 1.0 + abs(tree.params.w) : 1.0 + kCollarSwell);
+  r += max(s.r0, s.r1) * (s.level < 0.5 ? 1.0 + abs(tree.params.w) + 1.5 * tree.extra.y : 1.0 + kCollarSwell) + 0.3 * tree.extra.y;
   a = treeAnim(pc.poses, pc.poseStride, inst, treeWindWeights(pc.perFrame, inst, tree.base.xyz), segIndex);
   r += abs(a.bend.w) * distance(s.p0, s.p1);
   vec3 center = instTransform(inst, animatePoint(a, s.p0, 0.5, mid)) - pc.perFrame.cameraPos.xyz;
@@ -5221,6 +5221,50 @@ layout(triangles, max_vertices = STEM_MESH_OUTPUTS, max_primitives = STEM_MESH_O
 
 taskPayloadSharedEXT StemPayload payload;
 
+// an old giant's trunk (tree.extra.y: how gnarled it is): buttress roots spreading into the ground, burls, a slow twist
+// and a lumpy surface; r = the radius of a plain trunk there, arc = the height along the trunk (m)
+float gnarledTwist(TreeInfo tree, float arc, float theta) {
+  return theta + tree.extra.y * 2.0 * arc / tree.extra.x;
+}
+
+// the buttress roots (relative to r): ridges climbing a few meters up the trunk, hollows between them; drop = how far
+// the ridges have fallen back towards the trunk by here (relative to r: the extra length of the bark up their slopes)
+float gnarledRoots(TreeInfo tree, float r, float arc, float th, out float drop) {
+  float roots = 0.0;
+  drop = 0.0;
+  for (int i = 0; i < 5; i++) {
+    float h = fract(sin(tree.extra.z + float(i) * 12.9898) * 43758.5453);
+    float d = mod(th - (float(i) + 0.4 * h) * (6.2831853 / 5.0) + 3.1415927, 6.2831853) - 3.1415927;
+    float ridge = (0.5 + 0.7 * h) * exp(-d * d * 9.0);
+    float fade = exp(-arc / (r * (0.7 + 1.3 * h)));
+    roots += ridge * fade;
+    drop += ridge * (1.0 - fade);
+  }
+  return roots - 0.2 * exp(-arc / r);
+}
+
+float gnarledRadius(TreeInfo tree, float r, float arc, float theta) {
+  float g = tree.extra.y;
+  float seed = tree.extra.z;
+  float th = gnarledTwist(tree, arc, theta);
+  float drop;
+  float roots = gnarledRoots(tree, r, arc, th, drop);
+  // burls: domed growths, more of them low on the trunk
+  float burls = 0.0;
+  for (int j = 0; j < 7; j++) {
+    vec3 h = fract(sin(vec3(seed + float(j) * 3.7) * vec3(12.9898, 78.233, 37.719)) * 43758.5453);
+    float size = 0.5 + 0.4 * h.z; // wider than the rings are apart (a smaller one would be a spike)
+    float d = mod(th - h.y * 6.2831853 + 3.1415927, 6.2831853) - 3.1415927;
+    vec2 x = vec2(d * r, arc - mix(1.0, 0.5 * tree.extra.x, h.x * h.x)) / size;
+    float dome = max(1.0 - dot(x, x), 0.0);
+    burls += 0.55 * size * dome * sqrt(dome);
+  }
+  // twisted fluting and lumps
+  float flutes = 0.07 * (abs(sin(4.5 * th + 0.7 * sin(0.9 * arc + seed))) - 0.64);
+  float lumps = 0.08 * (sin(3.0 * th + 1.3 * arc + seed) + 0.5 * sin(7.0 * th - 2.1 * arc + 2.0 * seed));
+  return r * (1.0 + g * (roots + flutes + lumps)) + g * burls;
+}
+
 // vertex o of the output: vertex gridVertex of the grid of a segment of a tree
 void stemVertex(uint o, uint instIndex, uint segIndex, SegmentAnim a, uint gridVertex) {
   TreeInstance inst = pc.inst.instances[instIndex];
@@ -5236,6 +5280,9 @@ void stemVertex(uint o, uint instIndex, uint segIndex, SegmentAnim a, uint gridV
     float exit = s.collar / (s.arc1 - s.arc0);
     u = ring == 0u ? 0.0 : exit + (1.0 - exit) * pow(float(ring - 1u) / float(pc.rings - 1u), 1.5);
   }
+  TreeInfo tree = pc.trees.trees[s.tree];
+  if (s.level < 0.5 && tree.extra.y > 0.0 && s.arc0 == 0.0)
+    u *= u; // a gnarled trunk: its rings closer together where the roots spread
   float theta = float(side) / float(pc.sides) * 6.2831853;
 
   // cubic Hermite spline between the two ring transforms
@@ -5247,7 +5294,6 @@ void stemVertex(uint o, uint instIndex, uint segIndex, SegmentAnim a, uint gridV
   N = normalize(N - T * dot(N, T));
   vec3 B = cross(T, N);
 
-  TreeInfo tree = pc.trees.trees[s.tree];
   float r = mix(s.r0, s.r1, u);
   float arc = mix(s.arc0, s.arc1, u);
   // a branch collar (treegen): thicker where it leaves its parent, back to its own radius within a few of its radii
@@ -5260,6 +5306,32 @@ void stemVertex(uint o, uint instIndex, uint segIndex, SegmentAnim a, uint gridV
     r *= 1.0 + tree.params.w * sin(tree.params.z * theta) * lobeFade;
   }
   vec3 radial = cos(theta) * N + sin(theta) * B;
+  vec3 normal = radial;
+  vec2 barkUV = vec2(float(side) / float(pc.sides), arc);
+  float crease = 1.0;
+  bool gnarled = s.level < 0.5 && tree.extra.y > 0.0;
+  if (gnarled) {
+    // the normal from the slopes of the radius, around and along the trunk
+    float rPlain = r;
+    r = gnarledRadius(tree, rPlain, arc, theta);
+    float dTheta = (gnarledRadius(tree, rPlain, arc, theta + 0.02) - gnarledRadius(tree, rPlain, arc, theta - 0.02)) / 0.04;
+    float dArc = (gnarledRadius(tree, rPlain, arc + 0.05, theta) - gnarledRadius(tree, rPlain, arc - 0.05, theta)) / 0.1;
+    normal = normalize(radial - (dTheta / r) * (cos(theta) * B - sin(theta) * N) - dArc * T);
+    // the bark laid out along the surface: around the ring by its length up to here, up the trunk by the roots' slopes
+    float around = 0.0, upTo = 0.0;
+    for (uint k = 0u; k < 32u; k++) {
+      float rk = gnarledRadius(tree, rPlain, arc, (float(k) + 0.5) / 32.0 * 6.2831853);
+      around += rk;
+      upTo += k < side * 32u / pc.sides ? rk : 0.0;
+    }
+    float drop;
+    gnarledRoots(tree, rPlain, arc, gnarledTwist(tree, arc, theta), drop);
+    barkUV = vec2(upTo / around, arc + tree.extra.y * rPlain * drop);
+    // the creases (around the burls, between the roots) are darker: where the surface is lower than around it
+    float rAround = gnarledRadius(tree, rPlain, arc, theta + 0.15) + gnarledRadius(tree, rPlain, arc, theta - 0.15) +
+                    gnarledRadius(tree, rPlain, arc + 0.3, theta) + gnarledRadius(tree, rPlain, max(arc - 0.3, 0.0), theta);
+    crease = clamp(1.0 - 4.0 * max(0.25 * rAround - r, 0.0) / rPlain, 0.45, 1.0);
+  }
   vec3 restPos = P + radial * r;
 
   vec3 pos = instTransform(inst, animatePoint(a, s.p0, u, restPos));
@@ -5276,17 +5348,20 @@ void stemVertex(uint o, uint instIndex, uint segIndex, SegmentAnim a, uint gridV
       // the trunk's lobes where the strip ends (the sway left out)
       vec3 ar = instInverseRotate(inst, across);
       float lobeFade = 1.0 - smoothstep(0.0, 0.3 * tree.extra.x, arc);
-      rs *= 1.0 + tree.params.w * sin(tree.params.z * atan(dot(ar, B), dot(ar, N))) * lobeFade;
+      float angle = atan(dot(ar, B), dot(ar, N));
+      rs *= 1.0 + tree.params.w * sin(tree.params.z * angle) * lobeFade;
+      if (gnarled)
+        rs = gnarledRadius(tree, rs, arc, angle);
     }
     pos = instTransform(inst, animatePoint(a, s.p0, u, P)) + across * rs * scale;
   }
 
-  v_Normal[o] = instRotate(inst, animateVector(a, u, radial));
+  v_Normal[o] = instRotate(inst, animateVector(a, u, normal));
   v_Tangent[o] = instRotate(inst, animateVector(a, u, T));
   v_WorldPos[o] = pos;
   v_ShadowCoords[o] = pc.perFrame.light * vec4(pos - pc.perFrame.cameraPos.xyz, 1.0);
-  v_BarkUV[o] = vec2(float(side) / float(pc.sides), arc);
-  v_AO[o] = mix(s.ao0, s.ao1, u);
+  v_BarkUV[o] = barkUV;
+  v_AO[o] = mix(s.ao0, s.ao1, u) * crease;
   v_HeightAboveBase[o] = restPos.y - tree.base.y;
   v_Species[o] = uint(tree.base.w + 0.5);
   v_StemRadius[o] = s.stemRadius;
@@ -7898,6 +7973,7 @@ struct Species {
   float forkAngle = 0.0f; // > 0: degrees between the leaders of the fork
   int sprigLeaves = 0; // > 0: the leaves come in sprigs (leafy shoots) of this many instead of one by one
   float sprigShare = 1.0f; // the share of the leaf positions that grow a sprig
+  float gnarl = 0.0f; // 0..1: an old trunk, gnarled: buttress roots, burls, a twist (see gnarledRadius())
 };
 
 enum SpeciesId { Species_Oak, Species_Maple, Species_Birch, Species_Spruce, Species_Apple, Species_Count };
@@ -8109,8 +8185,9 @@ static Species makeGiant(Species sp, uint32_t giant) {
   sp.scaleV = 0.0f;
   sp.baseSize = 0.2f;
   sp.shape = 2; // hemispherical
-  sp.ratio *= 1.7f;
-  sp.flare = 1.2f;
+  sp.ratio *= 2.1f; // a thick, old bole
+  sp.flare = 0.6f; // the buttress roots spread it (see gnarl)
+  sp.gnarl = 0.7f;
   sp.baseSplits = 3;
   sp.attractionUp = 0.5f; // the twigs turn up: the outer surface of leaves
   sp.lv[1].length = 0.62f;
@@ -8136,6 +8213,7 @@ static Species makeGiant(Species sp, uint32_t giant) {
     sp.lv[1].curve = -35.0f;
     sp.lv[1].curveBack = 45.0f;
     sp.brokenLimbs = 0.08f;
+    sp.gnarl = 1.0f;
     break;
   case 1: // the twins: a trunk that forked young into two leaders, a crown like two domes grown together
     sp.baseSplits = 1;
@@ -8147,6 +8225,7 @@ static Species makeGiant(Species sp, uint32_t giant) {
   case 2: // stag-headed: centuries old, its crown dying back from the top; bare, bleached limbs above the leaves
     sp.scale *= 1.1f;
     sp.deadLimbs = 0.8f;
+    sp.gnarl = 1.0f;
     sp.brokenLimbs = 0.15f;
     sp.lv[1].segSplits = 0.2f;
     break;
@@ -8164,6 +8243,7 @@ static Species makeGiant(Species sp, uint32_t giant) {
     sp.baseSize = 0.35f;
     sp.lv[1].downAngle = 50.0f;
     sp.lv[1].length = 0.65f;
+    sp.gnarl = 0.4f;
     break;
   case 5: // the leaning maple: reaching out from where a forest edge once shaded it, one-sided, a broken limb
     sp.lean = 14.0f;
@@ -9775,7 +9855,7 @@ VULKAN_APP_MAIN {
       treeInfos.push_back({
           .base = vec4(0.0f, 0.0f, 0.0f, float(protoSpecies[p])),
           .params = vec4((dist01(treeRng) - 0.5f) * 0.25f, sp.evergreen ? 1.0f : 0.0f, float(sp.lobes), sp.lobeDepth),
-          .extra = vec4(height, 0.0f, 0.0f, 0.0f),
+          .extra = vec4(height, sp.gnarl, float(p) * 17.31f, 0.0f),
       });
 
       // bounding sphere of the stems and leaves
