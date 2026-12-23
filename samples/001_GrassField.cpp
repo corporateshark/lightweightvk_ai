@@ -9117,6 +9117,7 @@ static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels
 // F toggles the fly-by (a plain GLFW callback: no captures)
 static bool g_flybyToggle = false;
 static bool g_recordToggle = false;
+static int g_flybyStep = 0; // the fly-by's previous (-1) or next (+1) shot: the arrow keys
 
 // Airplane: a glTF model with metallic-roughness materials (constant factors), flattened into one mesh in model space
 // (the nose along -Z, up along +Y, meters). The propeller's blades come last: they spin around the model's Z axis
@@ -11463,6 +11464,7 @@ VULKAN_APP_MAIN {
     float time = 0.0f;
     int shot = -1;
     float letterbox = 0.0f; // 0..1: how far the bars are in
+    bool navBar = true; // the previous / next shot buttons
   } flyby;
   float fovDeg = 45.0f;
   // the airplane in the free camera: an endless loop over the central valley, a figure eight with a wobble, flown at a
@@ -11518,7 +11520,16 @@ VULKAN_APP_MAIN {
   };
   float freePlaneDistance = 0.0f;
   auto startFlyby = [&](float time) {
-    flyby = {.active = true, .time = time, .letterbox = flyby.letterbox};
+    flyby = {.active = true, .time = time, .letterbox = flyby.letterbox, .navBar = flyby.navBar};
+  };
+  // a cut to the start of another shot (wrapping around)
+  auto startFlybyShot = [&](int index) {
+    const int count = (int)flybyShots.size();
+    index = (index % count + count) % count;
+    float time = 0.0f;
+    for (int i = 0; i != index; i++)
+      time += flybyShots[i].duration;
+    flyby.time = time;
   };
   // the scene stays as the fly-by's last frame left it: the camera, the sun, the season, the weather, the exposure
   auto stopFlyby = [&]() {
@@ -11529,6 +11540,9 @@ VULKAN_APP_MAIN {
       g_flybyToggle = true;
     if (key == GLFW_KEY_R && action == GLFW_PRESS && !ImGui::GetIO().WantTextInput)
       g_recordToggle = true;
+    const bool isStep = (key == GLFW_KEY_LEFT || key == GLFW_KEY_RIGHT) && action != GLFW_RELEASE && !ImGui::GetIO().WantTextInput;
+    if (isStep)
+      g_flybyStep = key == GLFW_KEY_LEFT ? -1 : 1;
   });
   if (flybyAtStart)
     startFlyby(flybyStartTime);
@@ -11804,6 +11818,8 @@ VULKAN_APP_MAIN {
           ImGui::Checkbox("Stay Above Ground", &cameraClampToGround);
           ImGui::SameLine();
           ImGui::Checkbox("Airplane", &airplaneEnabled);
+          ImGui::SameLine();
+          ImGui::Checkbox("Fly-by Navigation", &flyby.navBar);
           for (size_t i = 0; i != presets.size(); i++) {
             if (i)
               ImGui::SameLine();
@@ -11973,6 +11989,23 @@ VULKAN_APP_MAIN {
       }
       ImGui::End();
     }
+    // the fly-by: its shot, the previous and the next one (in the bar at the bottom; the arrow keys work without it)
+    if (flyby.active && flyby.navBar && !recording && flyby.shot >= 0) {
+      const ImGuiIO& io = ImGui::GetIO();
+      ImGui::SetNextWindowPos({0.5f * io.DisplaySize.x, io.DisplaySize.y - 8.0f}, ImGuiCond_Always, {0.5f, 1.0f});
+      ImGui::SetNextWindowBgAlpha(0.35f);
+      const ImGuiWindowFlags flags = ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_AlwaysAutoResize |
+                                     ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoFocusOnAppearing;
+      ImGui::Begin("Fly-by", nullptr, flags);
+      if (ImGui::ArrowButton("Previous", ImGuiDir_Left))
+        g_flybyStep = -1;
+      ImGui::SameLine();
+      ImGui::Text("%d/%d  %-8s", flyby.shot + 1, (int)flybyShots.size(), flybyShots[flyby.shot].name);
+      ImGui::SameLine();
+      if (ImGui::ArrowButton("Next", ImGuiDir_Right))
+        g_flybyStep = 1;
+      ImGui::End();
+    }
     // the FPS and the timings in the fly-by too
     if (showFps)
       app.drawFPS();
@@ -12106,6 +12139,11 @@ VULKAN_APP_MAIN {
         stopFlyby();
       else
         startFlyby(0.0f);
+    }
+    if (g_flybyStep) {
+      if (flyby.active && !flybyShots.empty())
+        startFlybyShot(flyby.shot + g_flybyStep);
+      g_flybyStep = 0;
     }
     if (flyby.active) {
       const CameraPositioner_FirstPerson::Movement& m = app.positioner_.movement_;
