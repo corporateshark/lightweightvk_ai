@@ -380,6 +380,49 @@ float PCF3(uint tex, vec3 uvw) {
   return PCF3(tex, uvw, vec2(0.0));
 }
 
+// the near map's shadows soften with the distance to what casts them (PCSS, Fernando 2005): the sun's disk is 0.53 deg
+// wide, so a gap in a crown 15 m up lights a round, blurred image of the sun 14 cm across (a sunfleck), not its own shape.
+// A blocker search (gathers over the reach of the widest penumbra), then a rotated disk of comparisons that wide
+const float kSunAngularRadius = 0.00465;
+const float kSoftShadowReach = 30.0; // (m) the farthest blocker the search finds: penumbrae up to 14 cm wide
+
+float softShadow(uint tex, vec3 uvw, vec2 dzduv) {
+  float size = 1.0 / textureBindlessSize2D(tex).x;
+  vec3 row = vec3(pc.perFrame.light[0][0], pc.perFrame.light[1][0], pc.perFrame.light[2][0]);
+  float texelsPerMeter = length(row) / size;
+  float metersPerDepth = 1.0 / pc.perFrame.shadowFarScale.w;
+  float spin = 6.2831853 * fract(52.9829189 * fract(dot(gl_FragCoord.xy, vec2(0.06711056, 0.00583715))));
+  float searchTexels = max(kSoftShadowReach * kSunAngularRadius * texelsPerMeter, 1.0);
+  // the blockers: their mean distance above the receiver (8 gathers of 4 texels, a spiral)
+  float blockers = 0.0, depthSum = 0.0;
+  for (int i = 0; i < 8; i++) {
+    float r = sqrt((float(i) + 0.5) / 8.0) * searchTexels;
+    float a = spin + float(i) * 2.3999632;
+    vec2 o = r * vec2(cos(a), sin(a));
+    vec4 d = textureGather(nonuniformEXT(sampler2D(kTextures2D[tex], kSamplers[pc.perFrame.sampScene])), uvw.xy + o * size, 0);
+    vec4 below = vec4(lessThan(d, vec4(uvw.z + size * (dot(o, dzduv) - 2.0 * (abs(dzduv.x) + abs(dzduv.y))))));
+    blockers += dot(below, vec4(1.0));
+    depthSum += dot(below, d);
+  }
+  // the whole search region lit, or in the shadow (under a crown): no penumbra to filter
+  if (blockers == 0.0)
+    return 1.0;
+  if (blockers == 32.0)
+    return 0.0;
+  float above = max(uvw.z - depthSum / blockers, 0.0) * metersPerDepth;
+  float radius = clamp(above * kSunAngularRadius * texelsPerMeter, 1.0, searchTexels);
+  // the filter: 16 comparisons over a disk as wide as the penumbra
+  uvw.z -= 0.5 * size * (abs(dzduv.x) + abs(dzduv.y));
+  float lit = 0.0;
+  for (int i = 0; i < 16; i++) {
+    float r = sqrt((float(i) + 0.5) / 16.0) * radius;
+    float a = spin + float(i) * 2.3999632;
+    vec2 o = r * vec2(cos(a), sin(a));
+    lit += textureBindless2DShadow(tex, pc.perFrame.sampShadow, uvw + size * vec3(o, dot(o, dzduv)));
+  }
+  return lit / 16.0;
+}
+
 // receiver plane depth bias: the depth gradient of a surface over the near shadow map (in its texture coordinates,
 // v flipped), from the screen space derivatives of its shadow coordinates; the ground lit at a grazing angle no longer
 // shadows itself (its depth changes by ~4 texels' size across a texel with the sun 15 deg high). Call it in uniform
@@ -417,7 +460,7 @@ float shadowFarWeight(vec3 f) {
 // wNear: the weight of the near cascade (shadowMapWeightNear())
 float shadow(vec4 s, float farBias, vec2 dzduv, float wNear) {
   s = s / s.w;
-  float near = wNear > 0.0 ? PCF3(pc.perFrame.texShadow, vec3(s.x, 1.0 - s.y, s.z + pc.perFrame.lightDir.w), dzduv) : 1.0;
+  float near = wNear > 0.0 ? softShadow(pc.perFrame.texShadow, vec3(s.x, 1.0 - s.y, s.z + pc.perFrame.lightDir.w), dzduv) : 1.0;
   if (wNear >= 1.0)
     return near;
   vec3 f = shadowFarCoords(s.xyz);
