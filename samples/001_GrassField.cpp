@@ -336,7 +336,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texSceneDepth;       // the depth prepass (sample 0)
   uint texSceneColor;       // the previous frame's image at half resolution (the first level of the bloom)
   uint sampScene;
-  uint pad;
+  uint texShafts;           // the light shafts in the mist (see codeShaftsCompute), or 0: none
 };
 )";
 
@@ -2938,6 +2938,14 @@ vec3 strikeAirlight(vec3 dir, float dist) {
 
 // aerial perspective: the surface radiance attenuated by the air in front of it, plus the light scattered towards the
 // camera; seen from above, the clouds in front; then exposed and compressed for the resolve
+// the mist near the camera (see codeShaftsCompute) adds the sunlight it scatters forwards (the light shafts); its
+// extinction and its sky light are left to the aerial perspective (the haze): they would only veil the view evenly
+vec3 throughMist(vec3 x, vec2 uv) {
+  if (pc.perFrame.texShafts == 0u)
+    return x;
+  return x + sunIrradiance(pc.perFrame.cameraPos.xyz) * textureBindless2DLod(pc.perFrame.texShafts, pc.perFrame.sampScene, uv, 0.0).x;
+}
+
 vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
   vec2 uv = gl_FragCoord.xy * pc.perFrame.viewport.zw;
   vec3 inscatter, T;
@@ -2945,6 +2953,7 @@ vec3 outputRadiance(vec3 radiance, vec3 worldPos) {
   float dist = length(toSurface);
   airInFront(uv, dist * 0.001, inscatter, T);
   vec3 x = radiance * T + inscatter + strikeAirlight(toSurface / max(dist, 1e-3), dist);
+  x = throughMist(x, uv);
   // the landscape stays below the cloud base: the clouds are between the camera and the surface only from above
   if (pc.perFrame.cameraPos.y > pc.perFrame.clouds.layer.x)
     x = cloudsInFront(x, uv);
@@ -3978,6 +3987,7 @@ void main() {
     }
   }
   L += strikeAirlight(dir, 3e4); // (up to the cloud base, about)
+  L = throughMist(L, gl_FragCoord.xy * pc.perFrame.viewport.zw);
   L = cloudsInFront(L, gl_FragCoord.xy * pc.perFrame.viewport.zw);
   out_FragColor = vec4(encodeResolved(L * pc.perFrame.skyLight.exposure.x), 1.0);
 }
@@ -4565,6 +4575,99 @@ void main() {
 // Depth only (the shadow maps, the depth prepass): an empty fragment shader
 const char* codeDepthOnlyFS = R"(
 void main() {}
+)";
+
+// Light shafts: a mist near the ground (densest at the ground under the camera, thinning with height) scatters the
+// sunlight that comes through the gaps of the crowns towards the camera: crepuscular rays through the forest. At half
+// resolution, a jittered march along each view ray through the shadow maps, out to the surface or 150 m. Out: x = the
+// sunlight scattered towards the camera (per unit of the sun's irradiance at the camera), y = the mist's optical depth,
+// z = its transmittance, w = the distance (m)
+const char* codeShaftsCompute = R"(
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+%BINDLESS%
+layout (set = 0, binding = 2, rgba16f) uniform image2D kTextures2DInOut[];
+
+%PER_FRAME%
+
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  uint texDepth;
+  uint sampDepth;
+  uint texOut;
+  uint width;
+  uint height;
+  float density;      // the mist's extinction at the ground (1/m)
+  float groundHeight; // under the camera (m)
+  uint frame;
+} pc;
+
+const float kShaftReach = 150.0;    // (m)
+const float kMistHeight = 25.0;     // (m) its scale height above the ground under the camera
+const int kShaftSteps = 24;
+
+layout (set = 0, binding = 0) uniform texture2D kShadowMaps[];
+layout (set = 0, binding = 1) uniform samplerShadow kShadowSamplers[];
+
+float shadowCompare(uint tex, uint samp, vec3 uvw) {
+  return texture(nonuniformEXT(sampler2DShadow(kShadowMaps[tex], kShadowSamplers[samp])), uvw);
+}
+
+// the sun seen from p (camera-relative): the near map, then the far one (its trees), one bilinear comparison each
+float shaftSunlight(vec3 p) {
+  PerFrame f = pc.perFrame;
+  vec4 s = f.light * vec4(p, 1.0);
+  s /= s.w;
+  float edge = max(abs(s.x - 0.5), abs(s.y - 0.5)) * 2.0;
+  float wNear = s.z > 0.0 && s.z < 1.0 ? 1.0 - smoothstep(0.8, 1.0, edge) : 0.0;
+  float near = wNear > 0.0 ? shadowCompare(f.texShadow, f.sampShadow, vec3(s.x, 1.0 - s.y, s.z + f.lightDir.w)) : 1.0;
+  float far = 1.0;
+  if (wNear < 1.0) {
+    vec3 q = s.xyz * f.shadowFarScale.xyz + f.shadowFarOffset.xyz;
+    float e = max(abs(q.x - 0.5 - f.shadowFarFade.x), abs(q.y - 0.5 - f.shadowFarFade.y)) * 2.0;
+    float wFar = q.z > 0.0 && q.z < 1.0 ? 1.0 - smoothstep(0.85 * 0.96, 0.96, e) : 0.0;
+    if (wFar > 0.0) {
+      vec3 uvw = vec3(q.x, 1.0 - q.y, q.z + f.lightDir.w - 0.4 * f.shadowFarScale.w);
+      far = mix(1.0, shadowCompare(f.texShadowFar, f.sampShadow, uvw), wFar);
+    }
+  }
+  return mix(far, near, wNear);
+}
+
+void main() {
+  ivec2 pos = ivec2(gl_GlobalInvocationID.xy);
+  if (2 * pos.x >= int(pc.width) || 2 * pos.y >= int(pc.height))
+    return;
+  PerFrame f = pc.perFrame;
+  vec2 uv = (vec2(2 * pos) + 1.0) / vec2(pc.width, pc.height);
+  float depth = textureBindless2DLod(pc.texDepth, pc.sampDepth, uv, 0.0).r;
+  vec4 w = f.invViewProj * vec4(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0, max(depth, 1e-7), 1.0);
+  vec3 toSurface = w.xyz / w.w;
+  float dist = depth > 0.0 ? length(toSurface) : 1e9;
+  vec3 dir = normalize(toSurface);
+  float reach = min(dist, kShaftReach);
+  float dt = reach / float(kShaftSteps);
+  // jitter: interleaved gradient noise, a new offset every frame
+  float jitter = fract(52.9829189 * fract(dot(vec2(pos) + 5.588238 * float(pc.frame & 63u), vec2(0.06711056, 0.00583715))));
+  float camHeight = f.cameraPos.y - pc.groundHeight;
+  float sun = 0.0, sky = 0.0, opticalDepth = 0.0;
+  for (int i = 0; i < kShaftSteps; i++) {
+    float t = (float(i) + jitter) * dt;
+    vec3 p = dir * t;
+    // the mist thins with height, and fades out towards the reach (no edge where the march ends)
+    float sigma = pc.density * exp(-max(camHeight + p.y, 0.0) / kMistHeight) * (1.0 - smoothstep(0.6, 1.0, t / kShaftReach));
+    float T = exp(-opticalDepth - 0.5 * sigma * dt);
+    sun += sigma * shaftSunlight(p) * T * dt;
+    sky += sigma * T * dt;
+    opticalDepth += sigma * dt;
+  }
+  // forward scattering (Henyey-Greenstein, g = 0.75: droplets and pollen), a little isotropic: shafts from the side too
+  float mu = dot(dir, normalize(f.lightDir.xyz));
+  float g = 0.75;
+  float hg = (1.0 - g * g) / (4.0 * 3.14159265 * pow(1.0 + g * g - 2.0 * g * mu, 1.5));
+  float phase = 0.9 * hg + 0.1 / (4.0 * 3.14159265);
+  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(sun * phase, sky, exp(-opticalDepth), min(dist, 6e4)));
+}
 )";
 
 // SSAO compute shader: hemisphere sampling from depth buffer, at half resolution (see codeSSAOBlurCompute): a texel per
@@ -7250,7 +7353,7 @@ struct PerFrame {
   uint32_t texSceneDepth;
   uint32_t texSceneColor;
   uint32_t sampScene;
-  uint32_t pad;
+  uint32_t texShafts;
 };
 static_assert(sizeof(PerFrame) == 6 * 64 + 6 * 16 + 40 * 4 + 32);
 
@@ -7776,7 +7879,7 @@ const GpuStage kGpuStages[] = {
     {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Grass motion", "Tree animation", "Forest"}},
     {"Lighting", ImVec4(1.0f, 0.85f, 0.3f, 1.0f), {"Terrain light", "Atmosphere LUTs", "Clouds"}},
     {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow near", "Shadow far"}},
-    {"Depth, SSAO, Hi-Z", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO", "Hi-Z"}},
+    {"Depth, SSAO, Hi-Z", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO", "Light shafts", "Hi-Z"}},
     {"Scene", ImVec4(0.4f, 0.7f, 1.0f, 1.0f), {"Trees", "Impostors", "Grass", "Terrain", "Sky", "Rain"}},
     {"Post", ImVec4(0.75f, 0.6f, 1.0f, 1.0f), {"Bloom", "Post", "ImGui"}},
 };
@@ -9424,6 +9527,7 @@ VULKAN_APP_MAIN {
   // --airplane --no-occlusion --no-shadow-cache --tree-shadow-distance <m>
   // --record <file.avi> [--record-fps <n>] [--record-frames <n>]: an uncompressed video (see recordFrame())
   int initialPreset = 0;
+  float mistDensity = 0.0003f; // the mist near the ground (1/m): the light shafts through the crowns
   vec3 cameraOffset(0.0f); // moves the camera preset (repeatable motion tests together with --screenshot-frame)
   float season = 2.0f; // summer
   float sunElevation = 15.0f; // degrees from horizontal
@@ -9460,6 +9564,8 @@ VULKAN_APP_MAIN {
     else if (!strcmp(argv[i], "--sun") && i + 2 < argc) {
       sunElevation = (float)atof(argv[++i]);
       sunAzimuth = (float)atof(argv[++i]);
+    } else if (!strcmp(argv[i], "--mist") && i + 1 < argc) {
+      mistDensity = (float)atof(argv[++i]);
     } else if (!strcmp(argv[i], "--exposure") && i + 1 < argc) {
       exposure = (float)atof(argv[++i]);
       autoExposure = false;
@@ -10709,6 +10815,7 @@ VULKAN_APP_MAIN {
 
   // SSAO compute pipelines
   const ComputeProgram pipelineSSAO = createComputeProgram(codeSSAOCompute, "Pipeline: SSAO");
+  const ComputeProgram pipelineShafts = createComputeProgram(codeShaftsCompute, "Pipeline: light shafts");
 
   const ComputeProgram pipelineSSAOBlur = createComputeProgram(codeSSAOBlurCompute, "Pipeline: SSAO blur");
 
@@ -11421,6 +11528,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> ssaoDepthPrepass;
   lvk::Holder<lvk::TextureHandle> hizDepth; // the main pass's depth, the farthest sample of each pixel
   lvk::Holder<lvk::TextureHandle> ssaoRaw;
+  lvk::Holder<lvk::TextureHandle> shaftsTex;
   lvk::Holder<lvk::TextureHandle> ssaoBlurred;
   uint32_t msaaWidth = 0, msaaHeight = 0;
 
@@ -11745,6 +11853,7 @@ VULKAN_APP_MAIN {
         if (ImGui::BeginTabItem("Sky")) {
           ImGui::SliderFloat("Aerial Perspective", &aerialScale, 0.0f, 4.0f);
           ImGui::SliderFloat("Haze", &haze, 0.0f, 12.0f, "%.1f");
+          ImGui::SliderFloat("Ground Mist", &mistDensity, 0.0f, 0.001f, "%.4f / m");
           ImGui::Separator();
           ImGui::Checkbox("Clouds", &cloudsEnabled);
           ImGui::SliderFloat("Cloud Coverage", &cloudCoverage, 0.0f, 1.0f, "%.2f");
@@ -11972,6 +12081,7 @@ VULKAN_APP_MAIN {
           .debugName = "Texture: SSAO depth prepass",
       });
       ssaoRaw = createStorageTexture({(width + 1) / 2, (height + 1) / 2}, lvk::Format_RGBA_F16, "Texture: SSAO raw");
+      shaftsTex = createStorageTexture({(width + 1) / 2, (height + 1) / 2}, lvk::Format_RGBA_F16, "Texture: light shafts");
       ssaoBlurred = createStorageTexture({width, height}, lvk::Format_RGBA_F16, "Texture: SSAO blurred");
     }
 
@@ -12357,6 +12467,7 @@ VULKAN_APP_MAIN {
         .texSceneDepth = ssaoDepthPrepass.index(),
         .texSceneColor = screenReflections && sceneColorValid ? bloomDown[0].index() : 0u,
         .sampScene = ssaoSampler.index(),
+        .texShafts = mistDensity > 0.0f ? shaftsTex.index() : 0u,
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -13131,6 +13242,35 @@ VULKAN_APP_MAIN {
       markPass("SSAO");
     }
 
+    if (mistDensity > 0.0f) {
+      const struct {
+        uint64_t perFrame;
+        uint32_t texDepth;
+        uint32_t sampDepth;
+        uint32_t texOut;
+        uint32_t width;
+        uint32_t height;
+        float density;
+        float groundHeight;
+        uint32_t frame;
+      } shaftsPC = {
+          .perFrame = ctx->gpuAddress(bufPerFrame),
+          .texDepth = ssaoDepthPrepass.index(),
+          .sampDepth = ssaoSampler.index(),
+          .texOut = shaftsTex.index(),
+          .width = width,
+          .height = height,
+          .density = mistDensity,
+          .groundHeight = groundHeight(cameraPos.x, cameraPos.z),
+          .frame = cloudFrame,
+      };
+      buffer.cmdBindComputePipeline(pipelineShafts);
+      buffer.cmdPushConstants(shaftsPC);
+      lvk::TextureHandle shaftsSampled[] = {ssaoDepthPrepass, shadowMap, shadowMapFar};
+      buffer.cmdDispatch(numGroups((width + 1) / 2, (height + 1) / 2, 8), {.sampledImages = shaftsSampled, .storageImages = {shaftsTex}});
+    }
+    markPass("Light shafts");
+
     // Main render pass (4x MSAA, resolved into hdrColor), reversed-Z
     {
       lvk::Framebuffer framebuffer = {
@@ -13138,6 +13278,7 @@ VULKAN_APP_MAIN {
           .depthStencil = {.texture = msaaDepth, .resolveTexture = hizDepth},
       };
       lvk::TextureHandle sampled[] = {
+          shaftsTex,
           windTexture,
           grassFieldCur,
           ssaoEnabled ? lvk::TextureHandle(ssaoBlurred) : lvk::TextureHandle(whiteTex),
