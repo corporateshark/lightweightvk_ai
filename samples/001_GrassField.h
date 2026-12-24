@@ -1239,6 +1239,64 @@ float grassDensity(vec2 p, vec4 attr) {
   }
   return density * (1.0 - 0.7 * forest) * clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
 }
+
+// the meadow's plants among the blades (see emitPlants() in the grass mesh shader): wildflowers and broad-leaved herbs,
+// each a small mesh of a stem and a head, a spike or a rosette of leaves. Their densities at p over kPlantDensity: x =
+// daisies (drifts in the open meadows), y = buttercups (the wet ground), z = spikes of fireweed and foxglove (the forest
+// edges and the clearings), w = forbs (broad-leaved herbs, everywhere in the grass); times the grass's cover
+const float kPlantDensity = 4.0;      // candidates per square meter
+const float kPlantFullDistance = 20.0; // all of them up to here, then fewer and larger (the same coverage on screen)
+const float kPlantRange = 160.0;
+const uint kPlantVertices = 32u, kPlantTriangles = 24u;
+
+vec4 plantShares(vec2 p, vec4 attr, float wet, float cover, float season, float footprint) {
+  float tanSlope = attr.a * 4.0;
+  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  float open = (1.0 - smoothstep(0.1, 0.45, attr.g)) * (1.0 - smoothstep(0.25, 0.45, slope));
+  // (drifts of 20 to 60 m, clumped inside: a meadow's flowers come in colonies)
+  float drift = noised(p * 0.02 + vec2(41.0, 7.0)).x + 0.6 * noised(p * 0.07 + vec2(3.0, 29.0)).x +
+                0.35 * noised(p * 0.25 + vec2(17.0, 5.0)).x * (1.0 - smoothstep(1.0, 4.0, footprint));
+  float daisy = 1.8 * smoothstep(0.05, 0.6, drift) * open;
+  float buttercup = (0.2 + 0.6 * smoothstep(0.25, 0.6, wet)) * smoothstep(0.0, 0.4, noised(p * 0.03 + vec2(13.0, 5.0)).x);
+  float edge = smoothstep(0.08, 0.3, attr.g) * (1.0 - smoothstep(0.5, 0.85, attr.g));
+  float spike = 0.35 * edge * smoothstep(0.05, 0.45, noised(p * 0.06 + vec2(71.0, 19.0)).x);
+  float forb = max(0.1 + 0.15 * smoothstep(0.1, 0.6, wet) + 0.1 * noised(p * 0.1 + vec2(5.0, 61.0)).x, 0.0);
+  float bloom = smoothstep(1.1, 1.5, season) * (1.0 - smoothstep(2.8, 3.2, season));
+  return vec4(vec3(daisy, buttercup, spike) * bloom, forb) * cover;
+}
+
+float plantKeep(float d) {
+  float k = kPlantFullDistance / max(d, 1e-3);
+  return min(k * k, 1.0);
+}
+
+const float kPlantMaxScale = 2.5; // (see emitPlants())
+
+// the share of the plants' coverage that their geometry still shows at d: past it, the blades' tips and the terrain
+// show the rest (see plantBloom())
+float plantShown(float d) {
+  return min(plantKeep(d) * kPlantMaxScale * kPlantMaxScale, 1.0) * (1.0 - smoothstep(0.7 * kPlantRange, kPlantRange, d));
+}
+
+// the flowers past the plants' range (the blades' tips, the terrain): their color (premultiplied) and the share of the
+// ground their heads cover, seen from above (over the cosine of the view: at grazing angles they hide the grass behind)
+vec4 plantBloom(vec4 shares) {
+  vec3 area = kPlantDensity * vec3(0.0055, 0.002, 0.02) * shares.xyz; // a daisy's head, a buttercup's, a spike seen side-on
+  vec3 color = area.x * vec3(0.86, 0.86, 0.82) + area.y * vec3(0.92, 0.76, 0.10) + area.z * vec3(0.75, 0.31, 0.68);
+  return vec4(color, dot(area, vec3(1.0)));
+}
+
+// the rocks in the grass (see emitRocks() in the grass mesh shader): boulders fallen from the steep slopes above and
+// scattered in fields, half-buried in the turf; a few stones everywhere. Their density at p over kRockDensity
+const float kRockDensity = 0.06; // candidates per square meter
+const uint kRockVertices = 19u, kRockTriangles = 30u;
+
+float rockShare(vec2 p, vec4 attr) {
+  float tanSlope = attr.a * 4.0;
+  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  float field = smoothstep(0.35, 0.75, noised(p * 0.012 + vec2(23.0, 47.0)).x + 0.4 * noised(p * 0.05 + vec2(9.0, 3.0)).x);
+  return (0.012 + 1.5 * smoothstep(0.12, 0.35, slope) + 0.8 * field) * (1.0 - 0.6 * attr.g);
+}
 )";
 
 // Terrain generation follows the production pipelines of Ubisoft's open worlds ("Ghost Recon Wildlands: Terrain Tools and
@@ -2149,7 +2207,13 @@ void main() {
   float flowers = bloom > 0.0 ? bloom * smoothstep(0.25, 0.8, patchNoise(xz + vec2(310.0, 77.0), 0.012, 3, footprint)) : 0.0;
   vec3 flowerTint = mix(vec3(0.55, 0.50, 0.12), vec3(0.62, 0.60, 0.55), smoothstep(-0.3, 0.3, noised(xz * 0.004).x));
   flowerTint = mix(flowerTint, vec3(0.45, 0.33, 0.45), 0.4 * smoothstep(0.2, 0.7, noised(xz * 0.003 + vec2(5.0)).x));
-  meadow = mix(meadow, flowerTint, 0.22 * flowers * smoothstep(0.3, 0.7, wet + 0.2));
+  vec3 tinted = mix(meadow, flowerTint, 0.22 * flowers * smoothstep(0.3, 0.7, wet + 0.2));
+  // the flowers past the plants' range (see plantShares(), plantBloom()), as the blades' tips show them
+  vec4 bloomed = plantBloom(plantShares(xz, attr, wet, grassDensity(xz, attr), S, footprint));
+  float viewDist = distance(pc.perFrame.cameraPos.xyz, surf);
+  float cosView = abs(pc.perFrame.cameraPos.y - surf.y) / max(viewDist, 1e-3);
+  float flowerShare = min(bloomed.a / max(cosView, 0.15), 0.22) * (1.0 - plantShown(viewDist));
+  meadow = mix(mix(meadow, bloomed.rgb / max(bloomed.a, 1e-4), flowerShare), tinted, kept); // (the kept hill: as before)
   // shrubs and young trees scattered along the forest edges and over the high pastures
   float edge = smoothstep(0.02, 0.15, forest) * (1.0 - smoothstep(0.4, 0.8, forest)) + 0.35 * smoothstep(80.0, 400.0, h);
   // (painted for the distance only: up close they would be flat green stains, the bushes are geometry there)
@@ -4291,6 +4355,7 @@ layout(push_constant) uniform constants {
   ivec2 fieldOrigin;     // the grass's motion: the cell of its texel (0, 0) (see codeGrassFieldCompute)
   uint texField;
   float baseDensity;     // blades per square meter beyond the near grass
+  float bladeRange;      // no blades and plants beyond (the rocks go on to range: their shadows reach further)
 } pc;
 )";
 
@@ -4328,6 +4393,11 @@ struct GrassTile {
   uint numBlades;  // candidates processed in this tile
   uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices), kGrassFolded
   uint firstGroup; // first mesh workgroup of this tile
+  uint bladeGroups; // its blades' workgroups, then its plants' (see emitPlants())
+  uint numPlants;   // plant candidates processed in this tile (the low 16 bits), rock candidates (the high 16 bits: their
+                    // workgroups after the plants'; another member of the payload breaks it on some drivers)
+  uvec4 plants[2];  // the plants' shares at the corners (see plantShares(); half floats), interpolated for each plant and
+                    // blade (past the plants, the blades' tips take the flowers' colors)
   vec4 dryness;    // the meadow's patches (see meadowDryness()) and the gust fronts (gustFronts()) at the tile's corners
   vec4 fronts;     // (x0z0, x1z0, x0z1, x1z1): the blades interpolate them, the tiles share their edges (no squares)
 };
@@ -4376,6 +4446,21 @@ float grassKeep(float d, float cosView) {
   float pixel = d * pc.pixelAngle;
   float footprint = pixel * pixel / max(cosView, 0.15);
   return min(pc.bladesPerPixel / (pc.density * footprint + 1e-9), grassNearCap(d));
+}
+
+vec4 tilePlants(GrassTile tile, vec2 inTile) {
+  vec4 c[4];
+  for (int k = 0; k != 4; k++)
+    c[k] = vec4(unpackHalf2x16(tile.plants[k >> 1][(k & 1) * 2]), unpackHalf2x16(tile.plants[k >> 1][(k & 1) * 2 + 1]));
+  return mix(mix(c[0], c[1], inTile.x), mix(c[2], c[3], inTile.x), inTile.y);
+}
+
+uint plantsPerGroup() {
+  return min(kMaxMeshVertices / kPlantVertices, kMaxMeshPrimitives / kPlantTriangles);
+}
+
+uint rocksPerGroup() {
+  return min(kMaxMeshVertices / kRockVertices, kMaxMeshPrimitives / kRockTriangles);
 }
 
 )";
@@ -4434,7 +4519,9 @@ void main() {
     float hmax = -1e9;
     vec4 corner;
     float coverMax = 0.0;
-    for (int k = 0; k != 5; k++) {
+    // (past the blades, only rocks: the center alone, the box as steep as 45 degrees)
+    bool rocksOnly = length(max(abs(cam.xz - (o + 0.5 * T)) - 0.5 * T, vec2(0.0))) >= pc.bladeRange;
+    for (int k = rocksOnly ? 4 : 0; k != 5; k++) {
       vec2 p = o + (k == 4 ? vec2(0.5 * T) : vec2(k & 1, k >> 1) * T);
       float h = terrainHeight(p, 1.0);
       if (k < 4)
@@ -4443,6 +4530,8 @@ void main() {
       hmax = max(hmax, h);
       coverMax = max(coverMax, grassCover(p, h).x);
     }
+    hmin -= rocksOnly ? 0.5 * T : 0.0;
+    hmax += rocksOnly ? 0.5 * T : 0.0;
     vec3 bmin = vec3(o.x, hmin - 0.3, o.y) - cam;
     vec3 bmax = vec3(o.x + T, hmax + 1.8, o.y + T) - cam;
     float dMin = length(max(max(bmin, -bmax), vec3(0.0)));
@@ -4457,7 +4546,11 @@ void main() {
       vec3 sweep = -L * min((bmax.y - bmin.y + 2.0) / max(L.y, 0.05), 40.0);
       visible = boxVisible(camera.proj * camera.view, bmin, bmax, sweep);
     }
-    if (visible) {
+    uint numPlants = 0u;
+    tile.numBlades = 0u;
+    tile.segments = 1u;
+    tile.bladeGroups = 0u;
+    if (visible && dMin < pc.bladeRange) {
       float maxBlades = pc.density * T * T;
       // conservative: the nearest point of the tile and the steepest view
       float cosViewMax = min(max(abs(bmin.y), abs(bmax.y)) / max(dMin, 1e-3), 1.0);
@@ -4465,13 +4558,31 @@ void main() {
       float dCenter = length(0.5 * (bmin + bmax));
       tile.segments = dCenter < pc.lodDist.x ? (dCenter < 6.0 ? 3u | kGrassFolded : 3u) : dCenter < pc.lodDist.y ? 2u : 1u;
       groups = (tile.numBlades + bladesPerGroup(tile.segments) - 1u) / bladesPerGroup(tile.segments);
+      tile.bladeGroups = groups;
+      float plantsMax = 0.0;
       for (int k = 0; k != 4; k++) {
         vec2 c = o + vec2(k & 1, k >> 1) * T;
         vec4 attr = terrainAttrib(c, 0.0);
+        float wet = terrainEco(c, 0.0).r;
         float footprint = distance(vec3(c.x, corner[k], c.y), cam) * pc.pixelAngle; // (the same for the tiles sharing it)
-        tile.dryness[k] = meadowDryness(c, terrainEco(c, 0.0).r, attr.r * 2.0 - 1.0, attr.b - 0.5, footprint);
+        tile.dryness[k] = meadowDryness(c, wet, attr.r * 2.0 - 1.0, attr.b - 0.5, footprint);
         tile.fronts[k] = gustFronts(c);
+        vec4 shares = plantShares(c, attr, wet, coverMax, pc.perFrame.season, 0.0);
+        tile.plants[k >> 1][(k & 1) * 2] = packHalf2x16(shares.xy);
+        tile.plants[k >> 1][(k & 1) * 2 + 1] = packHalf2x16(shares.zw);
+        plantsMax = max(plantsMax, dot(shares, vec4(1.0)));
       }
+      numPlants = dMin < kPlantRange ? uint(ceil(kPlantDensity * T * T * plantKeep(dMin) * min(1.25 * plantsMax, 2.5))) : 0u;
+      groups += (numPlants + plantsPerGroup() - 1u) / plantsPerGroup();
+    }
+    if (visible) {
+      // (the expected number of rocks, rounded up or down at random: a few tiles out of many have one)
+      vec2 c = o + vec2(0.5 * T);
+      uvec2 h = pcg2d(uvec2(tile.tile) * uvec2(2654435761u, 805459861u));
+      float rocks = kRockDensity * T * T * rockShare(c, terrainAttrib(c, 0.0));
+      uint numRocks = uint(rocks + float(h.x >> 8u) * (1.0 / 16777216.0));
+      groups += (numRocks + rocksPerGroup() - 1u) / rocksPerGroup();
+      tile.numPlants = numPlants | (numRocks << 16u);
     }
   }
 
@@ -4584,6 +4695,322 @@ vec2 rand2(inout uvec2 state) {
   return vec2(state >> 8u) * (1.0 / 16777216.0);
 }
 
+void plantVertex(uint o, vec3 rel, vec3 N, vec3 color, float height, vec3 cam, mat4 viewProj) {
+  v_Color[o] = color;
+  v_Height[o] = height;
+  v_BendAmount[o] = 0.0;
+  v_Gust[o] = 0.0;
+  v_Normal[o] = N;
+  v_WorldPos[o] = cam + rel;
+  gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
+}
+
+void plantTriangle(uint k, uvec3 tri) {
+  gl_PrimitiveTriangleIndicesEXT[k] = tri;
+#ifdef COARSE_RATES
+  gl_MeshPrimitivesEXT[k].gl_PrimitiveShadingRateEXT = 0;
+#endif
+}
+
+// a kite (a petal, a leaf) out of the shared vertex b: its sides at sideAt of its length, then the tip; 3 vertices, 2
+// triangles
+void plantKite(uint v, uint k, uint b, vec3 base, vec3 along, vec3 across, float len, float wid, float sideAt, vec3 N,
+               vec3 color, vec3 tipColor, float height, vec3 cam, mat4 viewProj) {
+  plantVertex(v, base + along * (sideAt * len) + across * (0.5 * wid), N, color, height, cam, viewProj);
+  plantVertex(v + 1u, base + along * len, N, tipColor, height, cam, viewProj);
+  plantVertex(v + 2u, base + along * (sideAt * len) - across * (0.5 * wid), N, color, height, cam, viewProj);
+  plantTriangle(k, uvec3(b, v, v + 1u));
+  plantTriangle(k + 1u, uvec3(b, v + 1u, v + 2u));
+}
+
+// a stem: a thin strip from the root to the top, 4 vertices and 2 triangles
+void plantStem(uint v, uint k, vec3 root, vec3 top, vec3 across, float wid, vec3 N, vec3 color, vec3 cam, mat4 viewProj) {
+  plantVertex(v, root - across * (0.5 * wid), N, color, 0.0, cam, viewProj);
+  plantVertex(v + 1u, root + across * (0.5 * wid), N, color, 0.0, cam, viewProj);
+  plantVertex(v + 2u, top - across * (0.4 * wid), N, color, 0.9, cam, viewProj);
+  plantVertex(v + 3u, top + across * (0.4 * wid), N, color, 0.9, cam, viewProj);
+  plantTriangle(k, uvec3(v, v + 1u, v + 2u));
+  plantTriangle(k + 1u, uvec3(v + 1u, v + 3u, v + 2u));
+}
+// a leaf: a lanceolate outline (widest below its middle, a pointed tip), folded along its midrib (its sides droop below
+// it: a crease catching the light) and arching over; 6 vertices, 4 triangles
+void plantLeaf(uint v, uint k, vec3 base, vec3 dir, vec3 across, float len, float wid, vec3 N, vec3 color, float height,
+               vec3 cam, mat4 viewProj) {
+  vec3 droop = -N * (0.2 * wid);
+  vec3 arch = vec3(0.0, -0.25 * len, 0.0);
+  vec3 nL = normalize(N + across * 0.5), nR = normalize(N - across * 0.5);
+  vec3 side = color * 0.85;
+  plantVertex(v, base, N, color * 0.9, height, cam, viewProj);
+  plantVertex(v + 1u, base + dir * (0.2 * len) + across * (0.3 * wid) + droop, nL, side, height, cam, viewProj);
+  plantVertex(v + 2u, base + dir * (0.2 * len) - across * (0.3 * wid) + droop, nR, side, height, cam, viewProj);
+  plantVertex(v + 3u, base + dir * (0.5 * len) + across * (0.5 * wid) + droop + 0.3 * arch, nL, side, height, cam, viewProj);
+  plantVertex(v + 4u, base + dir * (0.5 * len) - across * (0.5 * wid) + droop + 0.3 * arch, nR, side, height, cam, viewProj);
+  plantVertex(v + 5u, base + dir * len + arch, N, color * 1.1, height, cam, viewProj); // (the midrib paler)
+  plantTriangle(k, uvec3(v, v + 1u, v + 3u));
+  plantTriangle(k + 1u, uvec3(v, v + 3u, v + 5u));
+  plantTriangle(k + 2u, uvec3(v, v + 5u, v + 4u));
+  plantTriangle(k + 3u, uvec3(v, v + 4u, v + 2u));
+}
+
+// the plants of a tile (see plantShares()): one thread per plant candidate, the survivors packed like the blades
+void emitPlants(GrassTile tile, uint group) {
+  uint lane = gl_LocalInvocationIndex;
+  uint idx = group * plantsPerGroup() + lane;
+  uvec2 state = pcg2d(uvec2(tile.tile) * uvec2(2246822519u, 3266489917u) + uvec2(idx ^ 0x27d4eb2du, idx + 0x165667b1u));
+  vec2 u0 = rand2(state);
+  vec2 u1 = rand2(state);
+  vec2 u2 = rand2(state);
+  vec2 u3 = rand2(state);
+  vec2 xz = (vec2(tile.tile) + u0) * pc.tileSize;
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  float ground = terrainHeight(xz, 1.0);
+  vec2 inTile = xz / pc.tileSize - vec2(tile.tile);
+  vec4 shares = tilePlants(tile, inTile);
+  float total = dot(shares, vec4(1.0));
+  float d = distance(vec3(xz.x, ground, xz.y), cam);
+  float keep = plantKeep(d);
+  float kept = kPlantDensity * pc.tileSize * pc.tileSize * keep * total;
+  float fade = clamp((kept - float(idx)) / max(0.25 * kept, 1.0), 0.0, 1.0) * (1.0 - smoothstep(0.7 * kPlantRange, kPlantRange, d));
+  float r = u1.x * total;
+  uint type = r < shares.x ? 0u : r < shares.x + shares.y ? 1u : r < shares.x + shares.y + shares.z ? 2u : 3u;
+  bool visible = lane < plantsPerGroup() && idx < (tile.numPlants & 0xffffu) && fade > 0.02;
+
+  uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
+  barrier();
+  uint count = sVisible;
+  SetMeshOutputsEXT(count * kPlantVertices, count * kPlantTriangles);
+  if (!visible)
+    return;
+
+  // fewer and larger further away (see plantKeep()), grown in as they are kept
+  float scale = fade * min(inversesqrt(keep), kPlantMaxScale) * mix(0.8, 1.2, u1.y);
+  mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
+  vec2 camRightXZ = normalize(vec2(pc.perFrame.view[0][0], pc.perFrame.view[2][0]));
+  vec3 right = vec3(camRightXZ.x, 0.0, camRightXZ.y);
+  vec3 root = vec3(xz.x, ground, xz.y) - cam;
+  // the wind and the walker sway the stems (stiffer than the blades), a little lean of their own
+  mat2 motion = grassMotion(xz);
+  float phase = u3.x * 6.2831853;
+  vec2 sway = motion[0] * 0.5 + motion[1] * 0.8 + (u3 - 0.5) * 0.35 + 0.05 * sin(2.3 * pc.perFrame.time + phase);
+  vec3 up = normalize(vec3(sway.x, 1.0, sway.y));
+  vec2 toCam = normalize(cam.xz - xz + vec2(1e-4, 0.0));
+  // the stems: thinner than a pixel past a few meters, then gone (lost among the blades)
+  float stemWidth = (1.0 - smoothstep(25.0, 40.0, d)) * max(0.004, 0.6 * d * pc.pixelAngle);
+  vec3 stemColor = vec3(0.16, 0.24, 0.09);
+  uint v = slot * kPlantVertices;
+  uint k = slot * kPlantTriangles;
+  uint used = 0u, usedTris = 0u;
+
+  if (type <= 1u) {
+    // daisies and buttercups: a stem and a head turned up to the sky and half towards the camera (seen edge-on, the drifts
+    // would vanish at a distance)
+    bool daisy = type == 0u;
+    float h = daisy ? mix(0.4, 0.75, u2.x) : mix(0.3, 0.6, u2.x); // (up to the grass's tops)
+    float radius = (daisy ? mix(0.03, 0.042, u2.y) : mix(0.018, 0.026, u2.y)) * scale;
+    vec3 top = root + up * h;
+    plantStem(v, k, root, top, right, stemWidth, normalize(cross(right, up)), stemColor, cam, viewProj);
+    vec3 axis = normalize(vec3(0.6 * toCam.x, 1.0, 0.6 * toCam.y) + 0.5 * vec3(sway.x, 0.0, sway.y));
+    vec3 t0 = normalize(cross(axis, vec3(0.0, 0.0, 1.0)));
+    vec3 t1 = cross(axis, t0);
+    if (daisy) {
+      // a domed yellow disc (an apex and a ring of 6) over 10 white rays, strap-like wedges out of a hub hidden under it,
+      // their tips blunt (some tinged pink), a little uneven
+      vec3 ray = vec3(0.92, 0.92, 0.9);
+      vec3 rayTip = mix(ray, vec3(0.95, 0.78, 0.86), step(0.7, u3.x));
+      float disc = 0.3 * radius;
+      plantVertex(v + 4u, top + axis * (0.45 * disc), axis, vec3(0.72, 0.48, 0.04), 1.0, cam, viewProj);
+      for (uint i = 0u; i != 6u; i++) {
+        float a = (float(i) + u3.y) * (6.2831853 / 6.0);
+        vec3 out_ = cos(a) * t0 + sin(a) * t1;
+        plantVertex(v + 5u + i, top + out_ * disc + axis * (0.15 * disc), normalize(axis + out_), vec3(0.88, 0.66, 0.08), 1.0,
+                    cam, viewProj);
+        plantTriangle(k + 2u + i, uvec3(v + 4u, v + 5u + i, v + 5u + (i + 1u) % 6u));
+      }
+      plantVertex(v + 11u, top - axis * (0.05 * radius), axis, ray, 1.0, cam, viewProj);
+      for (uint i = 0u; i != 10u; i++) {
+        float a = (float(i) + u3.y + 0.2 * (fract(float(i) * 0.618 + u3.x) - 0.5)) * (6.2831853 / 10.0);
+        float len = radius * mix(0.85, 1.1, fract(float(i) * 0.382 + u2.y));
+        vec3 along = cos(a) * t0 + sin(a) * t1;
+        vec3 across = cross(axis, along) * (0.13 * radius);
+        vec3 tip = top + along * len - axis * (0.12 * len);
+        plantVertex(v + 12u + 2u * i, tip + across, axis, rayTip, 1.0, cam, viewProj);
+        plantVertex(v + 13u + 2u * i, tip - across, axis, rayTip, 1.0, cam, viewProj);
+        plantTriangle(k + 8u + i, uvec3(v + 11u, v + 12u + 2u * i, v + 13u + 2u * i));
+      }
+      used = 32u;
+      usedTris = 18u;
+    } else {
+      // a cup of 5 round, glossy petals (each a fan of 3 triangles) around a green-yellow center
+      vec3 petal = vec3(0.95, 0.78, 0.08);
+      plantVertex(v + 4u, top, axis, vec3(0.70, 0.62, 0.10), 1.0, cam, viewProj);
+      for (uint i = 0u; i != 5u; i++) {
+        float a = (float(i) + u3.y) * (6.2831853 / 5.0);
+        vec3 along = normalize(cos(a) * t0 + sin(a) * t1 + axis * 0.5);
+        vec3 across = cross(axis, cos(a) * t0 + sin(a) * t1);
+        vec3 n = normalize(axis - along * 0.5);
+        uint b = v + 5u + 4u * i;
+        plantVertex(b, top + along * (0.55 * radius) + across * (0.42 * radius), n, petal * 0.9, 1.0, cam, viewProj);
+        plantVertex(b + 1u, top + along * radius + across * (0.25 * radius), n, petal, 1.0, cam, viewProj);
+        plantVertex(b + 2u, top + along * radius - across * (0.25 * radius), n, petal, 1.0, cam, viewProj);
+        plantVertex(b + 3u, top + along * (0.55 * radius) - across * (0.42 * radius), n, petal * 0.9, 1.0, cam, viewProj);
+        plantTriangle(k + 2u + 3u * i, uvec3(v + 4u, b, b + 1u));
+        plantTriangle(k + 3u + 3u * i, uvec3(v + 4u, b + 1u, b + 2u));
+        plantTriangle(k + 4u + 3u * i, uvec3(v + 4u, b + 2u, b + 3u));
+      }
+      used = 25u;
+      usedTris = 17u;
+    }
+  } else if (type == 2u) {
+    // fireweed, foxglove, lupine: a tall stem, its upper part a raceme of florets turning around it (the golden angle),
+    // open and large at its base, small buds towards the tip
+    float h = mix(0.7, 1.3, u2.x);
+    vec3 top = root + up * h;
+    vec3 N = normalize(cross(right, up));
+    plantStem(v, k, root, top, right, stemWidth, N, stemColor, cam, viewProj);
+    float floret = mix(0.03, 0.045, u2.y) * scale;
+    vec3 bloomColor = u3.y < 0.6 ? vec3(0.80, 0.30, 0.62) : vec3(0.62, 0.32, 0.78);
+    // 4 open florets turning up the stem, each a shallow cup of 5 lobes facing outwards, and a bud at the tip
+    for (uint i = 0u; i != 4u; i++) {
+      float f = float(i) / 4.0;
+      float a = float(i) * 2.39996 + phase;
+      vec3 out_ = vec3(cos(a), 0.0, sin(a));
+      vec3 along = normalize(out_ + up * mix(0.0, 0.8, f));
+      vec3 t0 = normalize(cross(along, up + vec3(1e-3, 0.0, 0.0)));
+      vec3 t1 = cross(along, t0);
+      vec3 at = mix(root + up * (0.62 * h), root + up * (0.92 * h), f) + along * (0.3 * floret);
+      float len = floret * mix(1.0, 0.75, f);
+      vec3 c = bloomColor * mix(1.0, 0.9, f);
+      uint b = v + 4u + 6u * i;
+      plantVertex(b, at, along, c * 0.55, 0.95, cam, viewProj); // (the throat darker)
+      for (uint e = 0u; e != 5u; e++) {
+        float ea = (float(e) + fract(float(i) * 0.618)) * (6.2831853 / 5.0);
+        vec3 rim = cos(ea) * t0 + sin(ea) * t1;
+        plantVertex(b + 1u + e, at + along * (0.35 * len) + rim * len * mix(0.85, 1.1, fract(float(e) * 0.618 + f)),
+                    normalize(rim + 2.0 * along), c * mix(1.0, 1.15, fract(float(e) * 0.382)), 1.0, cam, viewProj);
+        plantTriangle(k + 2u + 5u * i + e, uvec3(b, b + 1u + e, b + 1u + (e + 1u) % 5u));
+      }
+    }
+    // the bud: a closed, greener diamond
+    vec3 budColor = mix(bloomColor, vec3(0.35, 0.45, 0.2), 0.5);
+    vec3 N2 = normalize(cross(right, up));
+    plantVertex(v + 28u, top - up * (1.2 * floret), N2, budColor, 0.95, cam, viewProj);
+    plantVertex(v + 29u, top - up * (0.5 * floret) + right * (0.35 * floret), N2, budColor, 1.0, cam, viewProj);
+    plantVertex(v + 30u, top + up * (0.4 * floret), N2, budColor * 1.1, 1.0, cam, viewProj);
+    plantVertex(v + 31u, top - up * (0.5 * floret) - right * (0.35 * floret), N2, budColor, 1.0, cam, viewProj);
+    plantTriangle(k + 22u, uvec3(v + 28u, v + 29u, v + 30u));
+    plantTriangle(k + 23u, uvec3(v + 28u, v + 30u, v + 31u));
+    used = 32u;
+    usedTris = 24u;
+  } else {
+    // forbs: broad leaves at different heights up a hidden stem (plantain, sorrel, dock), turned out and up
+    float h = mix(0.12, 0.35, u2.x);
+    float len = mix(0.14, 0.24, u2.y) * scale;
+    float wid = len * mix(0.35, 0.6, u3.x); // (narrow plantain to broad dock)
+    vec3 leaf = mix(vec3(0.07, 0.15, 0.04), vec3(0.12, 0.21, 0.05), u3.y);
+    for (uint i = 0u; i != 5u; i++) {
+      float a = (float(i) * 2.39996 + u3.x * 6.2831853); // (the golden angle)
+      float rise = mix(0.4, 1.1, fract(float(i) * 0.618 + u2.x));
+      vec3 dir = normalize(vec3(cos(a), rise, sin(a)));
+      vec3 across = normalize(vec3(-sin(a), 0.0, cos(a)));
+      vec3 N = normalize(cross(across, dir));
+      N = N.y < 0.0 ? -N : N;
+      float heightAt = h * (0.2 + 0.8 * float(i) / 4.0);
+      plantLeaf(v + 6u * i, k + 4u * i, root + up * heightAt, dir, across, len * mix(1.1, 0.8, float(i) / 4.0), wid, N,
+                leaf * mix(0.9, 1.1, fract(float(i) * 0.7 + u2.y)), 0.75 + 0.25 * float(i) / 4.0, cam, viewProj);
+    }
+    used = 30u;
+    usedTris = 20u;
+  }
+  for (uint i = used; i < kPlantVertices; i++)
+    plantVertex(v + i, root, vec3(0.0, 1.0, 0.0), stemColor, 0.0, cam, viewProj);
+  for (uint i = usedTris; i < kPlantTriangles; i++)
+    plantTriangle(k + i, uvec3(v));
+}
+
+// a rock: three rings of 6 vertices and a top, jittered. Each rock its own shape: a flat slab, a blocky, angular one or a
+// rounded boulder, stretched, tilted, rough or smooth, its own stone (grey, brownish, dark or pale). The lowest ring hugs
+// the ground below it (sunk into it), the rest is sunk by a third or so; its foot takes the dark of the soil and the
+// litter washed against it (no seam with the ground). The fragment shader adds the grain, cracks, lichen and the moss on
+// its top (v_BendAmount = how mossy). Rocks smaller than a few pixels sink into the ground (no popping)
+void emitRocks(GrassTile tile, uint group) {
+  uint lane = gl_LocalInvocationIndex;
+  uint idx = group * rocksPerGroup() + lane;
+  uvec2 state = pcg2d(uvec2(tile.tile) * uvec2(3266489917u, 668265263u) + uvec2(idx ^ 0x9e3779b9u, idx + 0x7f4a7c15u));
+  vec2 u0 = rand2(state);
+  vec2 u1 = rand2(state);
+  vec2 u2 = rand2(state);
+  vec2 u3 = rand2(state);
+  vec2 u4 = rand2(state);
+  vec2 xz = (vec2(tile.tile) + u0) * pc.tileSize;
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  float ground = terrainHeight(xz, 1.0);
+  float r = mix(0.12, 1.3, u1.x * u1.x * u1.x); // (mostly stones, a few boulders)
+  float d = distance(vec3(xz.x, ground, xz.y), cam);
+  float fade = smoothstep(2.0, 5.0, r / max(d * pc.pixelAngle, 1e-6)); // (its size in pixels)
+  // (the far shadow cascade, rocks only: its texels are most of a meter, only the boulders)
+  bool visible = lane < rocksPerGroup() && idx < (tile.numPlants >> 16u) && fade > 0.0 && (pc.bladeRange > 0.0 || r > 0.5);
+
+  uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
+  barrier();
+  uint count = sVisible;
+  SetMeshOutputsEXT(count * kRockVertices, count * kRockTriangles);
+  if (!visible)
+    return;
+
+  mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
+  // the shape: its rings' radii and heights (ring 0 at the ground), its top's height, how rough
+  float kind = u4.x;
+  bool slab = kind < 0.25, block = kind >= 0.25 && kind < 0.5;
+  vec2 ring1 = slab ? vec2(1.0, 0.6) : block ? vec2(1.02, 0.55) : vec2(0.92, 0.38);
+  vec2 ring2 = slab ? vec2(0.85, 0.95) : block ? vec2(0.85, 0.97) : vec2(mix(0.45, 0.7, u4.y), 0.8);
+  float rough = slab ? 0.2 : block ? mix(0.25, 0.45, u4.y) : mix(0.1, 0.3, u4.y);
+  float tall = slab ? mix(0.25, 0.45, u2.y) : block ? mix(0.8, 1.3, u2.y) : mix(0.6, 1.0, u2.y);
+  vec3 axes = r * vec3(mix(1.0, slab ? 2.0 : 1.5, u2.x), tall, mix(0.7, 1.0, u3.x));
+  float sink = mix(1.05 * axes.y, r * mix(0.1, 0.3, u3.y), fade);
+  vec3 center = vec3(xz.x, ground - sink, xz.y);
+  float yaw = u1.y * 6.2831853;
+  // tilted (heaved by the frost, fallen): around a horizontal axis
+  float tilt = (slab ? 0.35 : 0.2) * (u4.y - 0.5) * 2.0;
+  vec3 tiltAxis = vec3(cos(yaw + 1.3), 0.0, sin(yaw + 1.3));
+  vec3 stone = u3.x < 0.4 ? vec3(0.37, 0.36, 0.34) : u3.x < 0.65 ? vec3(0.40, 0.35, 0.29) : u3.x < 0.85 ? vec3(0.25, 0.25, 0.24) :
+               vec3(0.52, 0.50, 0.46);
+  stone *= mix(0.85, 1.1, u2.x);
+  float mossy = smoothstep(0.2, 0.9, u3.y + 0.3 * u2.y);
+  vec3 foot = vec3(0.11, 0.12, 0.07);
+  uint v = slot * kRockVertices;
+  uint k = slot * kRockTriangles;
+  for (uint i = 0u; i != 19u; i++) {
+    vec2 j = rand2(state) - 0.5;
+    uint ringIdx = i / 6u;
+    vec2 ring = ringIdx == 0u ? vec2(1.0, 0.0) : ringIdx == 1u ? ring1 : ringIdx == 2u ? ring2 : vec2(0.0, 1.0);
+    float offset = ringIdx == 1u ? 0.5 : 0.0;
+    float a = yaw + (float(i % 6u) + offset + 0.3 * j.x) * (6.2831853 / 6.0);
+    vec3 local = vec3(cos(a) * axes.x, 0.0, sin(a) * axes.z) * ring.x * (1.0 + 2.0 * rough * j.y);
+    local.y = ring.y * axes.y * (1.0 + rough * j.x);
+    local.xz = i == 18u ? 0.3 * j * axes.xz : local.xz;
+    vec3 n = normalize(vec3(local.x / (axes.x * axes.x), (local.y - 0.3 * axes.y) / (axes.y * axes.y), local.z / (axes.z * axes.z)));
+    n = normalize(n + (0.3 + rough) * vec3(j.x, 0.3 * j.y, j.y)); // (facets)
+    // the tilt (Rodrigues)
+    local = local * cos(tilt) + cross(tiltAxis, local) * sin(tilt) + tiltAxis * dot(tiltAxis, local) * (1.0 - cos(tilt));
+    n = n * cos(tilt) + cross(tiltAxis, n) * sin(tilt) + tiltAxis * dot(tiltAxis, n) * (1.0 - cos(tilt));
+    vec3 p = center + local;
+    if (i < 6u)
+      p.y = terrainHeight(p.xz, 1.0) - 0.1 * r;
+    vec3 color = stone * mix(0.9, 1.1, j.x + 0.5);
+    color = i < 6u ? mix(color, foot, 0.7) : color;
+    plantVertex(v + i, p - cam, n, color, 2.0, cam, viewProj); // (2: solid, see the fragment shader)
+    v_BendAmount[v + i] = mossy;
+  }
+  for (uint i = 0u; i != 6u; i++) {
+    uint i1 = (i + 1u) % 6u;
+    plantTriangle(k + i, uvec3(v + i, v + i1, v + 6u + i));
+    plantTriangle(k + 6u + i, uvec3(v + 6u + i, v + i1, v + 6u + i1));
+    plantTriangle(k + 12u + i, uvec3(v + 6u + i, v + 12u + i1, v + 12u + i));
+    plantTriangle(k + 18u + i, uvec3(v + 6u + i, v + 6u + i1, v + 12u + i1));
+    plantTriangle(k + 24u + i, uvec3(v + 12u + i, v + 12u + i1, v + 18u));
+  }
+}
+
 void main() {
   if (gl_LocalInvocationIndex == 0u)
     sVisible = 0u;
@@ -4595,6 +5022,15 @@ void main() {
     if (payload.tiles[k].firstGroup <= g)
       t = k;
   GrassTile tile = payload.tiles[t];
+  if (g - tile.firstGroup >= tile.bladeGroups) {
+    uint group = g - tile.firstGroup - tile.bladeGroups;
+    uint plantGroups = ((tile.numPlants & 0xffffu) + plantsPerGroup() - 1u) / plantsPerGroup();
+    if (group < plantGroups)
+      emitPlants(tile, group);
+    else
+      emitRocks(tile, group - plantGroups);
+    return;
+  }
   uint lane = gl_LocalInvocationIndex;
   uint idx = (g - tile.firstGroup) * bladesPerGroup(tile.segments) + lane;
 
@@ -4764,6 +5200,12 @@ void main() {
     baseColor = vec3(0.22, 0.27, 0.10);
     tipColor = mix(vec3(0.46, 0.41, 0.24), vec3(0.40, 0.31, 0.30), fract(u3.y * 9.7));
   }
+  // past the plants (see emitPlants()), a share of the blades' tips takes the flowers' colors: the drifts stay
+  float shown = plantShown(d);
+  vec4 bloomed = shown < 1.0 ? plantBloom(tilePlants(tile, inTile)) : vec4(0.0);
+  float flowerShare = min(bloomed.a / max(cosView, 0.15), 0.22) * (1.0 - shown);
+  if (!stalk && fract(cv * 13.37 + u2.y) < flowerShare)
+    tipColor = bloomed.rgb / max(bloomed.a, 1e-4);
   // seasons: grass dries out in late fall and winter and gets dusted with snow
   float season = pc.perFrame.season;
   float dry = max(smoothstep(2.9, 3.7, season), 1.0 - smoothstep(0.6, 1.4, season)) * (0.4 + 0.4 * cv);
@@ -4906,6 +5348,51 @@ layout(push_constant) uniform constants {
 %SHADOW_FUNC%
 %AERIAL_FUNC%
 
+float rockHash(vec3 p) {
+  p = fract(p * 0.1031);
+  p += dot(p, p.zyx + 31.32);
+  return fract((p.x + p.y) * p.z);
+}
+
+// value noise [0..1]
+float rockNoise(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  const vec2 o = vec2(0.0, 1.0);
+  return mix(mix(mix(rockHash(i), rockHash(i + o.yxx), f.x), mix(rockHash(i + o.xyx), rockHash(i + o.yyx), f.x), f.y),
+             mix(mix(rockHash(i + o.xxy), rockHash(i + o.yxy), f.x), mix(rockHash(i + o.xyy), rockHash(i + o.yyy), f.x), f.y), f.z);
+}
+
+// a rock's surface (see emitRocks()): the grain and the bumps of the stone, its cracks, the crusts of lichen and the moss
+// on its top. Bumped from the screen-space derivatives of the relief (Mikkelsen 2010, "Bump Mapping Unparametrized
+// Surfaces on the GPU"); the fine detail fades out with distance (no shimmer). N is perturbed, returns the albedo
+vec3 rockSurface(vec3 color, float mossy, float dist, inout vec3 N) {
+  // (wrapped: the noise's precision at a few km; turned off the axes: no lattice showing)
+  const mat3 turn = mat3(0.788, -0.346, 0.509, 0.567, 0.624, -0.537, -0.132, 0.701, 0.701);
+  vec3 p = turn * mod(v_WorldPos, 256.0);
+  float near = 1.0 - smoothstep(10.0, 40.0, dist);
+  float n1 = rockNoise(p * 2.3);
+  float n2 = rockNoise(turn * p * 7.1 + 7.0);
+  float n3 = rockNoise(turn * (turn * p) * 23.0 + 3.0) * near;
+  float crack = (1.0 - smoothstep(0.0, 0.025, abs(rockNoise(p * 1.7 + 11.0) - 0.5))) * smoothstep(0.45, 0.6, n2);
+  float relief = 0.03 * (0.6 * n1 + 0.3 * n2 + 0.15 * n3) - 0.012 * crack;
+  vec3 dpdx = dFdx(p), dpdy = dFdy(p);
+  vec3 r1 = cross(dpdy, N), r2 = cross(N, dpdx);
+  float det = dot(dpdx, r1);
+  vec3 grad = sign(det) * (dFdx(relief) * r1 + dFdy(relief) * r2);
+  N = normalize(mix(N, normalize(abs(det) * N - grad), 1.0 - smoothstep(30.0, 80.0, dist)));
+  vec3 a = color * (0.75 + 0.4 * n1 + 0.2 * (n3 - 0.5)) * (1.0 - 0.35 * crack);
+  // lichen: pale grey-green crusts and orange-yellow spots, dark specks
+  float crust = smoothstep(0.66, 0.74, rockNoise(p * 9.0 + 5.0) + 0.25 * (n3 - 0.5)) * smoothstep(0.35, 0.65, n1);
+  a = mix(a, mix(vec3(0.55, 0.56, 0.48), vec3(0.58, 0.48, 0.24), step(0.75, n2)), 0.5 * crust);
+  a *= 1.0 - 0.3 * smoothstep(0.72, 0.78, rockNoise(p * 31.0 + 9.0)) * near;
+  // the moss on its top and in its hollows, its edge broken up
+  float moss = mossy * smoothstep(0.4, 0.75, N.y + 0.4 * (n1 - 0.5) + 0.2 * (n2 - 0.5));
+  a = mix(a, mix(vec3(0.13, 0.19, 0.05), vec3(0.24, 0.28, 0.10), n2), moss);
+  return a;
+}
+
 void main() {
   vec3 N = normalize(v_Normal + vec3(0.0, 1e-4, 0.0));
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
@@ -4914,14 +5401,16 @@ void main() {
   float dist = length(pc.perFrame.cameraPos.xyz - v_WorldPos);
   // a blade is two-sided: the side facing the camera reflects, the light from the other side comes through. A normal
   // facing away is mirrored across the view plane (continuous: a hard flip pops as the blades sway)
-  N = normalize(N - 2.0 * (1.0 - smoothstep(30.0, 40.0, dist)) * min(dot(N, V), 0.0) * V);
+  bool solid = v_Height > 1.5; // a rock (see emitRocks()): opaque, no blades around it
+  N = solid ? N : normalize(N - 2.0 * (1.0 - smoothstep(30.0, 40.0, dist)) * min(dot(N, V), 0.0) * V);
+  vec3 albedo = solid ? rockSurface(v_Color, v_BendAmount, dist, N) : v_Color;
   // the wind's sheen: a gust bends the blades over, turning their flat, waxy sides up to the sky and the sun, out of the
   // canopy's shade: the waves of lighter, silkier grass that run over a meadow (Ghost of Tsushima)
   float comb = v_Gust;
   N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.5 * comb));
   float NdotL = dot(N, L);
-  vec3 a = wetAlbedo(linearAlbedo(v_Color), pc.perFrame.wetness, 0.2) * (1.0 + 0.2 * comb);
-  vec3 aT = a * kBladeTransmission;
+  vec3 a = wetAlbedo(linearAlbedo(albedo), pc.perFrame.wetness, 0.2) * (1.0 + 0.2 * comb);
+  vec3 aT = solid ? vec3(0.0) : a * kBladeTransmission;
 
   // the canopy: the blades above shade the ones below (Beer-Lambert in a turbid medium of randomly oriented blades,
   // G = 0.5; a meadow's leaf area index ~2): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit);
@@ -4929,7 +5418,7 @@ void main() {
   // (the multisampled interpolants extrapolate outside the blade: clamped)
   // (the bend along the blade, as in the mesh shader: per pixel, so that it does not depend on the blade's segments)
   float t = clamp(v_Height, 0.0, 1.0);
-  float above = 2.0 * (1.0 - t) * (1.0 + clamp(v_BendAmount * t * t * t * 0.8, 0.0, 0.5)) * (1.0 - 0.4 * comb);
+  float above = solid ? 0.0 : 2.0 * (1.0 - t) * (1.0 + clamp(v_BendAmount * t * t * t * 0.8, 0.0, 0.5)) * (1.0 - 0.4 * comb);
   // the hotspot: with the sun behind the camera, the gaps a blade is seen through are the gaps the sun shines through
   // (correlated gaps, Kuusk 1985: over the angular width of a blade across the canopy's depth)
   float hotspot = 1.0 - exp(-acos(clamp(dot(L, V), -1.0, 1.0)) / 0.1);
@@ -4937,7 +5426,7 @@ void main() {
   float skyGap = exp(-0.9 * above);
   // depth in the sward: dark crevices between the blades' bases (the ground and the litter the light hardly reaches),
   // bright tips standing clear of their neighbours (about as much light overall)
-  float crevice = mix(0.55, 1.0, smoothstep(0.0, 0.25, v_Height)) * (1.0 + 0.3 * smoothstep(0.6, 1.0, v_Height));
+  float crevice = solid ? 1.0 : mix(0.55, 1.0, smoothstep(0.0, 0.25, v_Height)) * (1.0 + 0.3 * smoothstep(0.6, 1.0, v_Height));
   vec4 shadowCoords = pc.perFrame.light * vec4(v_WorldPos - pc.perFrame.cameraPos.xyz, 1.0);
   vec3 E0 = sunIrradiance(v_WorldPos) * shadow(shadowCoords) * canopySunlight(v_WorldPos, 4.0, shadowMapWeight(shadowCoords));
   vec3 E = E0 * sunGap;
@@ -4952,7 +5441,7 @@ void main() {
   vec3 R = reflect(-V, N);
   float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyVisibility(v_WorldPos, 4.0);
   // (the sun's highlights on swaying blades thinner than a few pixels twinkle: rougher, gone by 15 m)
-  float roughness = wetRoughness(mix(0.5, 0.75, smoothstep(4.0, 25.0, dist)), pc.perFrame.wetness);
+  float roughness = wetRoughness(solid ? 0.85 : mix(0.5, 0.75, smoothstep(4.0, 25.0, dist)), pc.perFrame.wetness);
   float sheen = 1.0 - smoothstep(5.0, 15.0, dist);
   vec3 color = crevice * (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
                E * specularGGX(N, V, L, roughness, 0.04) * sheen + skySpecular(N, V, roughness, 0.04, 1.0) * specGap;
@@ -7688,6 +8177,7 @@ struct GrassPushConstants {
   glm::ivec2 fieldOrigin;
   uint32_t texField;
   float baseDensity;
+  float bladeRange;
 };
 
 struct PerFrame {

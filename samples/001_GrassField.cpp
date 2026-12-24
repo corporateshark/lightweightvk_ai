@@ -3228,7 +3228,9 @@ VULKAN_APP_MAIN {
           buffer.cmdDrawIndexed(numPatchIndices, numNodes);
         };
     // GPU-driven grass: a grid of tiles around the camera, one task shader thread per tile
-    auto drawGrass = [&](lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, uint32_t pass, float range) {
+    // (blades and plants up to bladeRange, the rocks up to range)
+    auto drawGrass = [&](lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, uint32_t pass, float range,
+                         float bladeRange) {
       if (!grassEnabled || range <= 0.0f)
         return;
       const uint32_t gridSize = 2 * uint32_t(ceilf(range / grassTileSize)) + 1;
@@ -3250,6 +3252,7 @@ VULKAN_APP_MAIN {
           .fieldOrigin = fieldOrigin,
           .texField = grassFieldCur.index(),
           .baseDensity = grassDensity,
+          .bladeRange = bladeRange,
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
@@ -3697,7 +3700,7 @@ VULKAN_APP_MAIN {
       {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTerrain(pipelineShadowTerrain, bufPerFrameShadow, bufTerrainNodesShadow, (uint32_t)terrainNodesShadow.size());
-        drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, std::min(grassRange, grassShadowRange));
+        drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, grassRange, std::min(grassRange, grassShadowRange));
         drawTrees(buffer, bufPerFrameShadow, pipelineShadowStem, pipelineShadowLeaf, 1);
         drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadow, 1);
         drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadow, false);
@@ -3735,6 +3738,7 @@ VULKAN_APP_MAIN {
       {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTrees(buffer, bufPerFrameShadowFar, pipelineShadowStem, pipelineShadowLeaf, 1, false);
+        drawGrass(pipelineShadowGrass, bufPerFrameShadowFar, 2, grassRange, 0.0f); // the boulders' shadows
         drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadowFar, false); // its shadow out to the far cascade
       }
       buffer.cmdEndRendering();
@@ -3761,7 +3765,7 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
         // the nearest first: the depth test rejects more of what is behind
         drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf, 0);
-        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange);
+        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange, grassRange);
         drawTerrain(pipelineDepthTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
       }
       buffer.cmdEndRendering();
@@ -3976,7 +3980,7 @@ VULKAN_APP_MAIN {
         // the grass and the terrain choose the rates of their primitives (COARSE_RATES)
         if (coarseShading)
           buffer.cmdSetFragmentShadingRate({1u, 1u, 1}, lvk::ShadingRateCombinerOp_Replace);
-        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange);
+        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange, grassRange);
         markPass("Grass");
         drawTerrain(pipelineTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
         markPass("Terrain");
