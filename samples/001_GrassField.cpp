@@ -687,6 +687,34 @@ VULKAN_APP_MAIN {
     ctx->wait(ctx->submit(buffer));
   }
 
+  // the rock detail texture (see codeDetailTextureCompute): its first level computed, the others filtered from it
+  constexpr uint32_t kDetailTextureSize = 1024;
+  lvk::Holder<lvk::TextureHandle> detailTexture = ctx->createTexture({
+      .format = lvk::Format_RGBA_UN8,
+      .dimensions = {kDetailTextureSize, kDetailTextureSize},
+      .usage = lvk::TextureUsageBits_Sampled,
+      .numMipLevels = lvk::calcNumMipLevels(kDetailTextureSize, kDetailTextureSize),
+      .debugName = "Texture: rock detail",
+  });
+  lvk::Holder<lvk::SamplerHandle> detailSampler =
+      ctx->createSampler({.mipMap = lvk::SamplerMip_Linear, .maxAnisotropic = 8, .debugName = "Sampler: rock detail"});
+  {
+    const ComputeProgram program = createComputeProgram(codeDetailTextureCompute, "Pipeline: rock detail");
+    lvk::Holder<lvk::TextureHandle> level =
+        createStorageTexture({kDetailTextureSize, kDetailTextureSize}, lvk::Format_RGBA_UN8, "Texture: rock detail level 0");
+    lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+    buffer.cmdBindComputePipeline(program.pipeline);
+    const struct {
+      uint32_t texOut, size;
+    } pc = {level.index(), kDetailTextureSize};
+    buffer.cmdPushConstants(pc);
+    lvk::TextureHandle images[] = {level};
+    buffer.cmdDispatch(numGroups(kDetailTextureSize, kDetailTextureSize, 16), {.storageImages = images});
+    buffer.cmdCopyImage(level, detailTexture, {kDetailTextureSize, kDetailTextureSize, 1});
+    buffer.cmdGenerateMipmap(detailTexture);
+    ctx->wait(ctx->submit(buffer));
+  }
+
   lvk::Holder<lvk::BufferHandle> bufLeafClusters =
       createDeviceBuffer(leafClusters.size() * sizeof(LeafCluster), leafClusters.data(), "Buffer: leaf clusters");
 
@@ -3090,6 +3118,8 @@ VULKAN_APP_MAIN {
         .texSceneColor = screenReflections && sceneColorValid ? bloomDown[0].index() : 0u,
         .sampScene = ssaoSampler.index(),
         .texShafts = mistDensity > 0.0f ? shaftsTex.index() : 0u,
+        .texDetail = detailTexture.index(),
+        .sampDetail = detailSampler.index(),
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels

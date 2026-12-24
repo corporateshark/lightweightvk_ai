@@ -267,6 +267,8 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texSceneColor;       // the previous frame's image at half resolution (the first level of the bloom)
   uint sampScene;
   uint texShafts;           // the light shafts in the mist (see codeShaftsCompute), or 0: none
+  uint texDetail;           // the rock detail texture (see codeDetailTextureCompute)
+  uint sampDetail;
 };
 )";
 
@@ -954,6 +956,16 @@ float hashCell(ivec2 p) {
   return float(pcg2d(uvec2(p)).x >> 8u) * (1.0 / 16777216.0);
 }
 
+// the hill below the highest summit, seen in the Sunset shot of the fly-by (and from the Summit), keeps its look from
+// before the gullies, the landform and the steep faces' detail (1 = as before): around the line from the summit 3.2 km
+// down towards the central valley
+float keptHill(vec2 p) {
+  const vec2 summit = vec2(1762.0, 5218.0);
+  const vec2 down = vec2(-0.3199, -0.9474); // (towards the center)
+  float t = clamp(dot(p - summit, down), -400.0, 3200.0);
+  return 1.0 - smoothstep(1800.0, 2600.0, distance(p, summit + t * down));
+}
+
 // value noise in [-1..1] with its analytic derivatives in yz (Quilez)
 vec3 noised(vec2 p) {
   vec2 fl = floor(p);
@@ -1168,19 +1180,64 @@ float windGust(vec2 p) {
 // the meadow's grass and its patches, shared by the blades and the terrain past them (where the blades end, the terrain has
 // to look like the canopy they form). The colors are authored display-referred (see linearAlbedo()): the blades' bases
 // and tips, cool blue-greens, and the straw of the dry patches
-const vec3 kGrassLushBase = vec3(0.10, 0.19, 0.10), kGrassLushTip = vec3(0.17, 0.31, 0.13);
-const vec3 kGrassFreshBase = vec3(0.13, 0.23, 0.11), kGrassFreshTip = vec3(0.23, 0.37, 0.14);
-const vec3 kGrassOliveBase = vec3(0.17, 0.24, 0.10), kGrassOliveTip = vec3(0.29, 0.37, 0.13);
+const vec3 kGrassLushBase = vec3(0.09, 0.17, 0.11), kGrassLushTip = vec3(0.15, 0.28, 0.16);
+const vec3 kGrassFreshBase = vec3(0.11, 0.20, 0.12), kGrassFreshTip = vec3(0.20, 0.33, 0.18);
+const vec3 kGrassOliveBase = vec3(0.14, 0.20, 0.11), kGrassOliveTip = vec3(0.24, 0.31, 0.16);
 const vec3 kGrassStrawBase = vec3(0.27, 0.26, 0.13), kGrassStrawTip = vec3(0.55, 0.48, 0.27);
 
 // how far the grass has dried towards straw [0..1]: in patches from ~400 m down to a few meters, drier on the crests
 // and on dry ground, lush in the wet hollows (curvature > 0: concave)
-const float kGrassStrawShare = 0.7; // the blades gone to straw in the driest patches
+const float kGrassStrawShare = 0.3; // the blades gone to straw in the driest patches
 
 float meadowDryness(vec2 p, float wet, float curvature, float breakup, float footprint) {
   float n = patchNoise(p, 0.004, 3, footprint) + 0.6 * patchNoise(p + vec2(23.0, 61.0), 0.03, 3, footprint);
   n += 0.2 * breakup - curvature + 0.3 * (1.0 - smoothstep(0.05, 0.35, wet)) - 0.3 * smoothstep(0.6, 0.95, wet);
-  return smoothstep(0.0, 0.6, n);
+  return smoothstep(0.2, 0.8, n);
+}
+
+// tussocks: the lumps of a meadow's turf, ~2 to 7 m across and a few tens of cm high, the grass taller and denser on
+// them, lower and thinner in the gaps between them, where the thatch shows in their shade (the velvet of a grassy slope
+// seen from afar). [0..1], 1 the tops; grad: the slope of the relief. Faded out as the pixel (footprint, m) outgrows them
+const float kTussockRelief = 1.6; // m per unit of the noise
+
+// holes in the turf: burrows, hoof prints, the shade under an overhanging tussock, ~0.6 to 1.5 m across, one in about every
+// fifth 3 m cell: the dark speckle of a grassy slope. [0..1] how dark; past a pixel their mean (no aliasing, no loss of tone)
+float turfPits(vec2 p, float footprint) {
+  const float kCell = 3.0, kShare = 0.22;
+  // (a pit sits at least 0.6 m from its cell's edges and is at most 0.75 m wide: its own cell is enough)
+  ivec2 id = ivec2(floor(p / kCell));
+  float pit = 0.0;
+  if (hashCell(id + ivec2(911, 77)) < kShare) {
+    vec2 center = 0.2 + 0.6 * vec2(hashCell(id), hashCell(id + ivec2(31, 517)));
+    float r = (0.3 + 0.45 * hashCell(id + ivec2(5, 3))) / kCell;
+    pit = 1.0 - smoothstep(0.35 * r, r, length(fract(p / kCell) - center));
+  }
+  float resolved = 1.0 - smoothstep(0.4, 1.5, footprint);
+  return mix(0.05, pit, resolved); // (the mean: kShare times a pit's area over a cell's, times its darkness)
+}
+float tussocks(vec2 p, float footprint, out vec2 grad) {
+  vec3 a = noised(p * 0.15 + vec2(7.0, 3.0));
+  vec3 b = noised(p * 0.4 + vec2(1.0, 13.0));
+  float fa = 0.65 * (1.0 - smoothstep(0.12, 0.45, footprint * 0.15));
+  float fb = 0.35 * (1.0 - smoothstep(0.12, 0.45, footprint * 0.4));
+  grad = kTussockRelief * (fa * 0.15 * a.yz + fb * 0.4 * b.yz);
+  return smoothstep(-0.55, 0.3, fa * a.x + fb * b.x); // (broad tops, narrow gaps)
+}
+
+// how dense the grass grows [0..1], from the terrain attributes (see texAttrib); the blades (grassCover()) and the
+// terrain (the ground shows through where they thin out) share it: none on the rock, sparser on the steep slopes and
+// under the trees (no forest floor on the faces too steep for them), thinned out in patches
+float grassDensity(vec2 p, vec4 attr) {
+  float tanSlope = attr.a * 4.0;
+  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  float forest = attr.g * (1.0 - smoothstep(0.18, 0.33, slope));
+  float density = 1.0 - smoothstep(0.32, 0.52, slope + 0.12 * (attr.b - 0.5) - 0.12 * (attr.r * 2.0 - 1.0)); // (up to the rock)
+  float kept = keptHill(p); // (the hill kept as before, see keptHill(): the old rule, the slope only)
+  if (kept > 0.0) {
+    density = mix(density, 1.0 - smoothstep(0.12, 0.34, slope + 0.12 * (attr.b - 0.5) - 0.25 * (attr.r * 2.0 - 1.0)), kept);
+    forest = mix(forest, attr.g, kept);
+  }
+  return density * (1.0 - 0.7 * forest) * clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
 }
 )";
 
@@ -1378,14 +1435,31 @@ vec2 macroRelief(vec2 p) {
   return r;
 }
 
-float terrainShape(vec2 p, int octaves) {
+// Gullies (after Clay John's eroded terrain noise, 2020): the water running down a slope cuts it into parallel channels.
+// One octave: cosine waves across the slope (dir = the unit contour direction), so that their crests and troughs run
+// downhill, blended over jittered points of the cells around (no grid shows); [-1..1]
+float gullies(vec2 p, vec2 dir) {
+  vec2 ip = floor(p);
+  vec2 fp = p - ip;
+  float sum = 0.0;
+  float weight = 0.0;
+  for (int j = -1; j <= 2; j++)
+    for (int i = -1; i <= 2; i++) {
+      ivec2 c = ivec2(ip) + ivec2(i, j);
+      vec2 d = fp - vec2(i, j) - 0.5 * vec2(hashCell(c), hashCell(c + ivec2(4099, 7919)));
+      float w = exp(-2.0 * dot(d, d));
+      sum += w * cos(12.566371 * dot(d, dir));
+      weight += w;
+    }
+  return sum / weight;
+}
+
+// the relief before the gullies and the rock detail; macro = the eroded macro relief (x = height, y = uplift)
+float baseRelief(vec2 p, out vec2 macro) {
   vec2 q = p * 0.001; // km
   vec2 qw = terrainWarp(q);
   float dist = length(q);
-  vec2 macro = macroRelief(p);
-  // the rock detail below the macro grid: gullies, spurs and outcrops on the slopes of the ranges
-  float rock = smoothstep(0.05, 0.4, macro.y) * smoothstep(30.0, 300.0, macro.x);
-  float detail = rock * 30.0 * erodedFbm(qw * 2.5 + vec2(2.3, 8.1), octaves);
+  macro = macroRelief(p);
   // hills: stronger where no mountain range rises, plus rolling relief of a few hundred meters; both fade out towards
   // the central meadow
   float ranges = smoothstep(-0.2, 0.35, fbmValue(qw * 0.12 + vec2(5.0, 2.0), 3));
@@ -1393,7 +1467,34 @@ float terrainShape(vec2 p, int octaves) {
   float hillAmp = mix(3.0, mix(80.0, 140.0, 1.0 - ranges), smoothstep(0.1, 1.5, dist));
   float rolling = fbmValue(qw * 2.6 + vec2(4.1, 0.3), 4);
   float rollAmp = 38.0 * smoothstep(0.25, 1.5, dist);
-  return hillAmp * hills + rollAmp * rolling + macro.x + detail;
+  return hillAmp * hills + rollAmp * rolling + macro.x;
+}
+
+float terrainShape(vec2 p, int octaves) {
+  vec2 macro, unused;
+  float h = baseRelief(p, macro);
+  // the slope and the crests of the relief at the scale of the gullies (smaller bumps would curl them into worms)
+  const float e = 150.0;
+  vec4 around = vec4(baseRelief(p + vec2(e, 0.0), unused), baseRelief(p - vec2(e, 0.0), unused),
+                     baseRelief(p + vec2(0.0, e), unused), baseRelief(p - vec2(0.0, e), unused));
+  vec2 grad = vec2(around.x - around.y, around.z - around.w) / (2.0 * e);
+  float crest = smoothstep(0.0005, 0.003, (4.0 * h - dot(around, vec4(1.0))) / (e * e));
+  // gullies 960 m apart down to 240 m (finer ones the heightmap does not resolve), shallower towards the smaller ones; on
+  // the slopes only, not in the central meadow, and faint on the crests (those of both sides would meet out of phase: a
+  // saw edge). The waves are about zero-mean: where the masks fade, the ground is neither raised nor lowered as a whole
+  // (a fade of a one-sided cut leaves a scarp along it)
+  float depth = 55.0 * smoothstep(0.15, 0.45, length(grad)) * smoothstep(0.8, 1.8, length(p) * 0.001) * (1.0 - 0.6 * crest) *
+                (1.0 - keptHill(p));
+  vec2 dir = vec2(-grad.y, grad.x) / max(length(grad), 1e-4);
+  float L = 960.0;
+  for (int i = 0; i != 3 && L >= 4.0 * pc.texel && depth > 0.0; i++) {
+    h += 0.5 * depth * (gullies(p / (2.0 * L) + vec2(37.1, 11.3) * float(i), dir) - 0.2);
+    L *= 0.5;
+    depth *= i == 0 ? 0.35 * (1.0 - 0.8 * crest) : 0.35;
+  }
+  // the rock detail below the macro grid: spurs and outcrops on the slopes of the ranges
+  float rock = smoothstep(0.05, 0.4, macro.y) * smoothstep(30.0, 300.0, macro.x);
+  return h + rock * 30.0 * erodedFbm(terrainWarp(p * 0.001) * 2.5 + vec2(2.3, 8.1), octaves);
 }
 
 void main() {
@@ -1459,22 +1560,35 @@ void main() {
   int r2 = 2 * r;
   vec2 gradXL = vec2(H(xy + ivec2(r2, 0)) - H(xy - ivec2(r2, 0)), H(xy + ivec2(0, r2)) - H(xy - ivec2(0, r2))) / (2.0 * float(r2) * pc.texel);
 
+  // the landform over 64..160 m: the mean height around minus the height here (m); ridges and spurs, gullies and hollows
+  float form = 0.0;
+  for (int k = 0; k != 2; k++) {
+    int rr = max(1, int((k == 0 ? 64.0 : 160.0) / pc.texel + 0.5));
+    form += 0.125 * (H(xy + ivec2(rr, 0)) + H(xy - ivec2(rr, 0)) + H(xy + ivec2(0, rr)) + H(xy - ivec2(0, rr))) - 0.5 * h;
+  }
+  float ridge = smoothstep(3.0, 18.0, -form);
+  float hollow = smoothstep(3.0, 18.0, form);
+
   // ragged natural boundaries: the large-scale masks look up a domain-warped position
   vec2 q = p + 150.0 * vec2(fbmValue(p * 0.004 + vec2(1.3, 7.1), 3), fbmValue(p * 0.004 + vec2(8.2, 3.4), 3));
+  float kept = keptHill(p); // (as before there: see keptHill())
 
   // aspect: slopes facing the sun are warmer and drier, shaded slopes cooler and moister
   float warmth = dot(-grad / max(slope, 1e-4), vec2(0.8, 0.6)) * smoothstep(0.05, 0.4, slope);
   // temperature as an altitude: the tree line climbs on sunny slopes
-  float hEff = h - 180.0 * warmth + 120.0 * fbmValue(q * 0.003 + vec2(5.2, 0.4), 3);
+  // the wind sweeps the ridges (the trees give up lower there), the forest climbs the sheltered, moister gullies
+  float hEff = h - 180.0 * warmth + 120.0 * fbmValue(q * 0.003 + vec2(5.2, 0.4), 3) + 150.0 * (ridge - hollow) * (1.0 - kept);
 
   // altitudinal zones: lowland broadleaves -> montane mixed forest -> subalpine conifers -> tree line -> alpine meadows
   float climate = 1.0 - smoothstep(1550.0, 1950.0, hEff);
   // soil: forests hold on to slopes up to ~40 degrees (the terrain shades the ground under them as forest floor, not
   // rock); cliffs and outcrops break them up, and the soil is thinner on convex ridges
   float slope1 = 1.0 - inversesqrt(1.0 + slope * slope);
-  float outcrop = smoothstep(0.16, 0.36, slope1 + 0.12 * (breakup - 0.5) - 0.25 * curvature);
-  float cliff = smoothstep(1.0, 1.5, 0.5 * (slopeL + length(gradXL)) + 0.4 * (breakup - 0.5));
-  float soil = (1.0 - cliff) * (1.0 - 0.5 * outcrop) * (1.0 - 0.3 * smoothstep(0.2, 0.8, -curvature));
+  float outcropAt = slope1 + 0.12 * (breakup - 0.5) - 0.25 * curvature;
+  float cliffAt = 0.5 * (slopeL + length(gradXL)) + 0.4 * (breakup - 0.5);
+  float outcrop = mix(smoothstep(0.26, 0.46, outcropAt), smoothstep(0.16, 0.36, outcropAt), kept);
+  float cliff = mix(smoothstep(1.2, 1.8, cliffAt), smoothstep(1.0, 1.5, cliffAt), kept);
+  float soil = (1.0 - cliff) * (1.0 - mix(0.8, 0.5, kept) * outcrop) * (1.0 - 0.3 * smoothstep(0.2, 0.8, -curvature));
   // waterlogged flats: fens and wet meadows instead of forest
   float fen = smoothstep(0.8, 0.95, wet) * (1.0 - smoothstep(0.03, 0.08, slopeL));
   // land use: about half of the flat, low valley floors are kept open as hay meadows and pastures; the central meadow
@@ -1486,7 +1600,10 @@ void main() {
   glade = max(glade, 0.85 * smoothstep(0.35, 0.5, fbmValue(q * 0.011 + vec2(3.3, 9.9), 3)));
   // climate and soil thin the forest out gradually (the tree line is a wide belt of scattered, stunted trees); land use
   // and disturbance cut it with crisp, ragged edges a few tens of meters wide
-  float open = (1.0 - fen) * (1.0 - pasture) * (1.0 - glade);
+  // the subalpine ridges and spurs are open grassland (grazed, wind-swept, thin soil): the forest edge follows the landform
+  float ridgeMeadow = smoothstep(0.3, 0.8, ridge + 0.3 * fbmValue(q * 0.006 + vec2(1.9, 4.2), 3)) * smoothstep(1200.0, 1500.0, hEff) *
+                      (1.0 - kept);
+  float open = (1.0 - fen) * (1.0 - pasture) * (1.0 - glade) * (1.0 - ridgeMeadow);
   open = smoothstep(0.42, 0.58, open + 0.12 * fbmValue(p * 0.03 + vec2(2.2, 6.6), 3));
   float canopy = smoothstep(0.05, 0.75, climate * soil) * open;
 
@@ -1502,6 +1619,85 @@ void main() {
 
   imageStore(kTextures2DInOut[pc.texOut], xy, vec4(curv, canopy, breakup, clamp(slope * 0.25, 0.0, 1.0)));
   imageStore(kTextures2DInOut[pc.texEcoOut], xy, vec4(wet, conifer, clamp(vigour, 0.0, 1.0), stand));
+}
+)";
+
+// The rock detail texture: a periodic tile of rock surface (blocks split by cracks, smaller fractures, a rough grain, pits),
+// generated once and mipmapped; the steep faces sample it hex-tiled (see hexTiled()) at a few scales: the detail far
+// below the heightmap's meters. r = albedo variation, g = height, ba = the height gradient (per tile, / 64)
+const char* codeDetailTextureCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout (set = 0, binding = 2, rgba8) uniform writeonly image2D kTextures2DOut[];
+
+layout(push_constant) uniform constants {
+  uint texOut;
+  uint size;
+} pc;
+
+%HASH_FUNC%
+
+// periodic value noise and Voronoi distances (F1, F2) over a tile of period cells
+float cellHash(ivec2 c, int period, int seed) {
+  return hashCell(((c % period) + period) % period + ivec2(period * 1031 + seed, seed * 17));
+}
+
+float periodicNoise(vec2 p, int period, int seed) {
+  vec2 i = floor(p);
+  vec2 f = p - i;
+  vec2 u = f * f * (3.0 - 2.0 * f);
+  ivec2 c = ivec2(i);
+  return 2.0 * mix(mix(cellHash(c, period, seed), cellHash(c + ivec2(1, 0), period, seed), u.x),
+                   mix(cellHash(c + ivec2(0, 1), period, seed), cellHash(c + ivec2(1, 1), period, seed), u.x), u.y) - 1.0;
+}
+
+vec2 periodicVoronoi(vec2 p, int period) {
+  vec2 i = floor(p);
+  vec2 f = p - i;
+  vec2 d = vec2(8.0);
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      ivec2 c = ivec2(i) + ivec2(x, y);
+      vec2 r = vec2(x, y) + vec2(cellHash(c, period, 1), cellHash(c, period, 2)) - f;
+      float dd = dot(r, r);
+      d = dd < d.x ? vec2(dd, d.x) : vec2(d.x, min(d.y, dd));
+    }
+  return sqrt(d);
+}
+
+float grain(vec2 uv, int seed) {
+  float s = 0.0;
+  float a = 0.5;
+  for (int period = 8; period <= 256; period *= 2) {
+    s += a * periodicNoise(uv * float(period), period, seed + period);
+    a *= 0.6;
+  }
+  return s;
+}
+
+// x = height, y = albedo variation
+vec2 rockSurface(vec2 uv) {
+  vec2 blocks = periodicVoronoi(uv * 5.0, 5);
+  float crack = 1.0 - smoothstep(0.0, 0.1, blocks.y - blocks.x);
+  vec2 small = periodicVoronoi(uv * 19.0, 19);
+  float fracture = 1.0 - smoothstep(0.0, 0.07, small.y - small.x);
+  float pits = 1.0 - smoothstep(0.0, 0.22, periodicVoronoi(uv * 83.0, 83).x);
+  float rough = grain(uv, 0);
+  float h = 0.3 * (1.0 - blocks.x) + 0.35 * rough - 0.45 * crack - 0.2 * fracture - 0.1 * pits;
+  float tint = 0.3 * periodicNoise(uv * 4.0, 4, 7) + 0.3 * grain(uv, 50);
+  return vec2(h, tint - 0.45 * crack - 0.2 * fracture - 0.15 * pits + 0.15 * rough);
+}
+
+void main() {
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= int(pc.size) || xy.y >= int(pc.size))
+    return;
+  float texel = 1.0 / float(pc.size);
+  vec2 uv = (vec2(xy) + 0.5) * texel;
+  vec2 s = rockSurface(uv);
+  vec2 grad = vec2(rockSurface(uv + vec2(texel, 0.0)).x - s.x, rockSurface(uv + vec2(0.0, texel)).x - s.x) / texel;
+  imageStore(kTextures2DOut[pc.texOut], xy,
+             0.5 + 0.5 * clamp(vec4(s.y, s.x, grad / 64.0), vec4(-1.0), vec4(1.0)));
 }
 )";
 
@@ -1599,6 +1795,67 @@ vec3 rockBump(vec3 p, vec3 N, float footprint) {
     amp *= 0.55;
   }
   return g - N * dot(g, N);
+}
+
+// Hex-tiling (Mikkelsen 2022, "Practical Real-Time Hex-Tiling"; bgfx's example 49): the plane is split into triangles,
+// each vertex of the grid gets the detail texture at a random offset and rotation, the three around a point blend by
+// their sharpened barycentrics: no period shows (a plain tile repeats in a grid, in stripes at a distance). The gradients
+// are explicit (the offsets break the screen-space derivatives). Returns the albedo variation around 0 (the blend keeps
+// its variance: an average would wash it out) and the height gradient in uv
+vec3 hexTiled(vec2 uv, vec2 dx, vec2 dy) {
+  vec2 skewed = mat2(1.0, 0.0, -0.57735027, 1.15470054) * (uv * 3.4641016);
+  vec2 base = floor(skewed);
+  vec3 f = vec3(fract(skewed), 0.0);
+  f.z = 1.0 - f.x - f.y;
+  float s = step(0.0, -f.z);
+  float s2 = 2.0 * s - 1.0;
+  vec3 w = pow(vec3(-f.z * s2, s - f.y * s2, s - f.x * s2), vec3(7.0));
+  w /= w.x + w.y + w.z;
+  const vec2 corners[3] = vec2[3](vec2(1.0, 1.0), vec2(1.0, 0.0), vec2(0.0, 1.0));
+  vec3 r = vec3(0.0);
+  for (int i = 0; i != 3; i++) {
+    ivec2 v = ivec2(base + mix(1.0 - corners[i], corners[i], s));
+    float a = 6.2831853 * hashCell(v + ivec2(7919, 104729));
+    mat2 rot = mat2(cos(a), sin(a), -sin(a), cos(a));
+    vec2 offset = vec2(hashCell(v), hashCell(v + ivec2(31337, 0)));
+    vec4 t = textureGrad(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texDetail], kSamplers[pc.perFrame.sampDetail])),
+                         rot * uv + offset, rot * dx, rot * dy);
+    r += w[i] * vec3(2.0 * t.r - 1.0, transpose(rot) * (2.0 * t.ba - 1.0));
+  }
+  return r * inversesqrt(dot(w, w));
+}
+
+// the detail of the steep faces: the detail texture, triplanar (projected along the axes: one over xz would stretch down
+// the faces) and hex-tiled, as 23 m, 5.3 m and 1.1 m tiles 1 m, 15 cm and 4 cm deep. x = albedo variation, yzw = the
+// slope of the surface (world, tangent to N); fine = the finest tile alone (the turf's clods and stones: the blocks and
+// cracks of the larger ones would craze it like a glaze)
+vec4 faceDetail(vec3 p, vec3 dpdx, vec3 dpdy, vec3 N, out vec4 fine) {
+  vec3 w = pow(abs(N), vec3(4.0));
+  w = max(w / (w.x + w.y + w.z) - 0.05, 0.0); // (the faint projections skipped)
+  w /= w.x + w.y + w.z;
+  const vec3 tiles = vec3(23.0, 5.3, 1.1), depths = vec3(1.0, 0.15, 0.04), weights = vec3(0.45, 0.35, 0.2);
+  vec4 sum = vec4(0.0);
+  for (int i = 0; i != 3; i++) {
+    float k = 64.0 * depths[i] / tiles[i]; // (the texture's gradients -> world)
+    vec3 q = p / tiles[i] + vec3(0.37, 0.11, 0.73) * float(i), qx = dpdx / tiles[i], qy = dpdy / tiles[i];
+    vec4 d = vec4(0.0);
+    if (w.x > 0.0) {
+      vec3 t = hexTiled(q.zy, qx.zy, qy.zy);
+      d += w.x * vec4(3.0 * t.x, 0.0, k * t.z, k * t.y);
+    }
+    if (w.y > 0.0) {
+      vec3 t = hexTiled(q.xz, qx.xz, qy.xz);
+      d += w.y * vec4(3.0 * t.x, k * t.y, 0.0, k * t.z);
+    }
+    if (w.z > 0.0) {
+      vec3 t = hexTiled(q.xy, qx.xy, qy.xy);
+      d += w.z * vec4(3.0 * t.x, k * t.y, k * t.z, 0.0);
+    }
+    sum += vec4(weights[i], 1.0, 1.0, 1.0) * d;
+    fine = d;
+  }
+  fine.yzw -= N * dot(fine.yzw, N);
+  return vec4(sum.x, sum.yzw - N * dot(sum.yzw, N));
 }
 
 // Distant vegetation: where the grass blades end, the terrain has to look like the canopy they form. A grass canopy seen
@@ -1829,6 +2086,11 @@ vec3 puddleReflection(vec3 p, vec3 R, vec4 site) {
 void main() {
   vec2 xz = v_WorldPos.xz;
   float footprint = max(length(dFdx(v_WorldPos)), length(dFdy(v_WorldPos))); // world-space size of a pixel
+  // the patterns are fixed to the heightmap's surface, not to the mesh: its triangles morph with the distance (see the
+  // vertex shader), their heights between the vertices move by meters on the steep faces, and the patterns projected
+  // across them would slide up and down the faces
+  vec3 surf = vec3(xz.x, terrainHeight(xz, 1.0), xz.y);
+  vec3 surfDx = dFdx(surf), surfDy = dFdy(surf);
   vec2 dzduv = shadowDepthGradient(v_ShadowCoords);
   float e = max(footprint, 0.5);
   float hL = terrainHeight(xz - vec2(e, 0.0), e);
@@ -1840,17 +2102,18 @@ void main() {
   vec4 attr = terrainAttrib(xz, footprint);
   vec4 eco = terrainEco(xz, footprint);
   float curvature = attr.r * 2.0 - 1.0;
-  float forest = attr.g;
   float wet = eco.r;
   float breakup = attr.b - 0.5;
-  float h = v_WorldPos.y;
+  float h = surf.y;
   float slope = 1.0 - N.y;
+  // no forest floor on the faces too steep for the trees (see codeForestCompute)
+  float kept = keptHill(xz); // (the hill kept as before, see keptHill())
+  float forest = attr.g * (1.0 - (1.0 - kept) * smoothstep(0.18, 0.33, slope));
 
   // close-range noise, faded out once it would alias
   float fineFade = 1.0 - smoothstep(0.3, 1.5, footprint);
   float n0 = noised(xz * 0.03).x;
   float n1 = noised(xz * 0.4).x * fineFade;
-  float n2 = noised(xz * 3.1).x * (1.0 - smoothstep(0.05, 0.25, footprint));
 
   // seasons: grass dries out in late fall and winter
   float S = pc.perFrame.season;
@@ -1859,8 +2122,9 @@ void main() {
   float nMid = noised(xz * 0.07).x * (1.0 - smoothstep(4.0, 12.0, footprint));
   // the canopy of the grass blades (see the grass): their colors mixed towards their darker bases as a canopy does, the
   // greens varying, and the same dry patches of straw
-  vec3 green = mix(mix(kGrassLushBase, kGrassLushTip, 0.6), mix(kGrassFreshBase, kGrassFreshTip, 0.6),
-                   clamp(0.5 + 0.4 * n0 + 0.25 * nMid + 0.15 * n1, 0.0, 1.0));
+  // greens varying (the blades' colors do not follow these: up close, among them, they would be green smudges)
+  float greens = (0.4 * n0 + 0.25 * nMid + 0.15 * n1) * mix(smoothstep(0.12, 0.5, footprint), 1.0, kept);
+  vec3 green = mix(mix(kGrassLushBase, kGrassLushTip, 0.6), mix(kGrassFreshBase, kGrassFreshTip, 0.6), clamp(0.5 + greens, 0.0, 1.0));
   float dryness = meadowDryness(xz, wet, curvature, breakup, footprint);
   vec3 meadow = mix(green, mix(kGrassStrawBase, kGrassStrawTip, 0.6), kGrassStrawShare * dryness);
   meadow = mix(meadow, vec3(0.30, 0.26, 0.13), dry * 0.7);
@@ -1868,6 +2132,18 @@ void main() {
   float pLarge = patchNoise(xz, 0.0025, 3, footprint);
   float pSmall = patchNoise(xz, 0.04, 4, footprint);
   meadow *= 1.0 + 0.1 * pLarge + 0.1 * pSmall;
+  // the tussocks (see tussocks()): the gaps between them shaded, thatch showing; past a pixel their mean, a darker tone
+  vec2 tussockGrad;
+  float tussock = tussocks(xz, footprint, tussockGrad);
+  tussockGrad *= 1.6 * (1.0 - kept);
+  float pits = turfPits(xz, footprint) * (1.0 - kept); // (the blades leave them open, see the grass)
+  vec3 tufted = mix(meadow, vec3(0.20, 0.17, 0.10), 0.4 * max(0.5 - tussock, 0.0)) * mix(0.8, 1.06, tussock);
+  tufted *= 1.0 - 0.7 * pits;
+  meadow = mix(tufted, meadow, kept);
+  // where the blades thin out (see grassDensity()), the ground between them shows: thatch and soil, not the canopy's green
+  // (up close, among the blades, smooth green smudges); less so in the distance, where the slopes read as grassland
+  float bare = (1.0 - grassDensity(xz, attr)) * (1.0 - 0.5 * smoothstep(0.3, 1.5, footprint)) * (1.0 - kept);
+  meadow = mix(meadow, mix(vec3(0.20, 0.17, 0.10), meadow, 0.4), bare);
   // flowering patches in spring and early summer: buttercups in the moist meadows, daisies, clover; at a distance a tint
   float bloom = smoothstep(0.8, 1.2, S) * (1.0 - smoothstep(1.9, 2.4, S));
   float flowers = bloom > 0.0 ? bloom * smoothstep(0.25, 0.8, patchNoise(xz + vec2(310.0, 77.0), 0.012, 3, footprint)) : 0.0;
@@ -1876,6 +2152,8 @@ void main() {
   meadow = mix(meadow, flowerTint, 0.22 * flowers * smoothstep(0.3, 0.7, wet + 0.2));
   // shrubs and young trees scattered along the forest edges and over the high pastures
   float edge = smoothstep(0.02, 0.15, forest) * (1.0 - smoothstep(0.4, 0.8, forest)) + 0.35 * smoothstep(80.0, 400.0, h);
+  // (painted for the distance only: up close they would be flat green stains, the bushes are geometry there)
+  edge *= mix(smoothstep(0.15, 0.6, footprint), 1.0, kept);
   float shrubs = edge > 0.0 ? edge * smoothstep(0.35, 0.75, patchNoise(xz + vec2(41.0, 9.0), 0.08, 3, footprint)) : 0.0;
   meadow = mix(meadow, vec3(0.13, 0.17, 0.05), 0.8 * shrubs);
   // under the trees: litter and shade
@@ -1883,7 +2161,8 @@ void main() {
   vec3 forestFloor = mix(vec3(0.07, 0.10, 0.04), vec3(0.11, 0.12, 0.06), 0.5 + 0.3 * n0 + 0.3 * crowns);
   vec3 alpine = mix(vec3(0.24, 0.25, 0.15), vec3(0.34, 0.31, 0.25), 0.5 + 0.5 * n0);
   float strata = noised(vec2(h * 0.05 + 3.0 * n0, xz.x * 0.002)).x * (1.0 - smoothstep(0.5, 2.0, footprint));
-  vec3 rock = mix(vec3(0.30, 0.29, 0.27), vec3(0.48, 0.45, 0.41), 0.5 + 0.12 * strata + 0.25 * n1 + 0.15 * n2 + 0.3 * breakup);
+  // (weathered: darkened by lichen, soil and the water running down, not the pale stone of a fresh break)
+  vec3 rock = mix(vec3(0.21, 0.20, 0.18), vec3(0.33, 0.31, 0.28), 0.5 + 0.12 * strata + 0.3 * breakup);
 
   vec3 albedo = meadow;
   // the alpine pastures are patchy too: thinner turf, scree, dwarf shrubs
@@ -1893,13 +2172,53 @@ void main() {
   albedo = mix(albedo, alpine, smoothstep(1450.0, 1900.0, h + 150.0 * n0 + 300.0 * breakup));
   albedo = mix(albedo, forestFloor, forest);
   float meadowShare = (1.0 - forest);
-  // rock on steep slopes and exposed ridges, vegetation holds on in the gullies
-  float rockAmount = smoothstep(0.18, 0.42, slope + 0.12 * breakup + 0.04 * n1 - 0.25 * curvature) * (1.0 - 0.85 * forest);
+  // rock on the steep slopes and sharp crests; vegetation holds on in the gullies and on the rounded ridges
+  float rockAmount = mix(smoothstep(0.28, 0.52, slope + 0.12 * breakup + 0.04 * n1 - 0.12 * curvature),
+                         smoothstep(0.18, 0.42, slope + 0.12 * breakup + 0.04 * n1 - 0.25 * curvature), kept) * (1.0 - 0.85 * forest);
   rockAmount = max(rockAmount, smoothstep(2100.0, 2500.0, h + 200.0 * breakup) * smoothstep(0.03, 0.15, slope));
+  // the steep faces: the heightmap's texels are meters tall on them, the detail texture holds what it cannot
+  float steep = smoothstep(0.1, 0.3, slope) * (1.0 - kept);
+  float turf = steep * meadowShare * (1.0 - rockAmount);
+  vec4 detail = vec4(0.0), fine = vec4(0.0);
+  float detailFade = (1.0 - smoothstep(1.0, 4.0, footprint)) * max(steep, rockAmount) * (1.0 - kept);
+  if (detailFade > 0.0) {
+    detail = detailFade * faceDetail(surf, surfDx, surfDy, N, fine);
+    fine *= detailFade;
+  }
+  if (turf > 0.0) {
+    // the turf is broken up: soil and stones show through, the grazing leaves terracettes along the contours (in patches)
+    float soil = smoothstep(0.1, 0.6, 0.3 * steep - detail.x - 0.2);
+    float tracks = smoothstep(0.1, 0.5, noised(surf.xz * 0.04 + surf.y * 0.03 + vec2(7.1, 2.9)).x);
+    float terrace = smoothstep(0.6, 0.95, abs(fract(h * 0.8 + 0.5 * detail.x) * 2.0 - 1.0)) * tracks * fineFade;
+    vec3 broken = mix(albedo * (1.0 + 0.15 * fine.x) * (1.0 - 0.2 * terrace), mix(vec3(0.17, 0.14, 0.10), rock, 0.4), 0.4 * soil);
+    albedo = mix(albedo, broken, turf);
+  }
+  if (rockAmount > 0.0) {
+    // the faces: the ledges of the beds (warped), lichen, the stains of the water running down them, the detail
+    float ledges = noised(vec2(h * 0.4 + 0.7 * detail.x, 0.37)).x * (1.0 - smoothstep(0.3, 1.2, footprint));
+    float lichen = smoothstep(0.1, 0.5, noised(surf.xz * 0.15 + 0.3 * surf.y).x + 0.2 * detail.x);
+    float stains = smoothstep(0.0, 0.6, noised(vec2(surf.x + surf.z, surf.y * 0.05) * 0.4).x);
+    rock *= clamp(1.0 + 0.45 * detail.x + 0.1 * ledges, 0.35, 1.15) * (1.0 - 0.2 * stains);
+    rock = mix(rock, rock * vec3(0.85, 0.95, 0.7) + vec3(0.02, 0.025, 0.0), 0.5 * lichen);
+    // the less steep rock is not bare: moss, grass and scrub hold on in its cracks and on its ledges
+    rock = mix(rock, vec3(0.12, 0.15, 0.08), 0.45 * (1.0 - smoothstep(0.4, 0.65, slope)) * (0.6 + 0.4 * lichen));
+    // the scarps in the woods, too steep for the trees: overgrown with brush and the roots and litter of the trees above
+    // (the woods around them: the forest share averaged over ~100 m)
+    float woods = max(attr.g, terrainAttrib(xz, max(footprint, 50.0)).g);
+    rock = mix(rock, vec3(0.09, 0.11, 0.06), 0.65 * smoothstep(0.15, 0.5, woods) * (1.0 - 0.5 * smoothstep(0.8, 1.2, slope)));
+  }
+  if (kept > 0.0) { // (the rock as before)
+    float n2 = noised(xz * 3.1).x * (1.0 - smoothstep(0.05, 0.25, footprint));
+    float tone = 0.5 + 0.12 * strata + 0.25 * n1 + 0.15 * n2 + 0.3 * breakup;
+    rock = mix(rock, mix(vec3(0.30, 0.29, 0.27), vec3(0.48, 0.45, 0.41), tone), kept);
+  }
   albedo = mix(albedo, rock, rockAmount);
   float bumpAmount = 0.12 * (1.0 - rockAmount) * meadowShare;
-  N = normalize(N + 0.45 * rockAmount * rockBump(v_WorldPos, N, footprint) +
-                (bumpAmount > 0.0 ? bumpAmount * meadowBump(xz, N, footprint) : vec3(0.0)));
+  float rockBumpAmount = mix(mix(0.45, 0.7, smoothstep(0.3, 0.6, slope)), 0.45, kept) * rockAmount;
+  N = normalize(N - rockAmount * detail.yzw - turf * fine.yzw +
+                (rockBumpAmount > 0.0 ? rockBumpAmount * rockBump(surf, N, footprint) : vec3(0.0)) +
+                (bumpAmount > 0.0 ? bumpAmount * meadowBump(xz, N, footprint) : vec3(0.0)) -
+                (1.0 - rockAmount) * meadowShare * vec3(tussockGrad.x, 0.0, tussockGrad.y));
 
   // snow: seasonal cover everywhere plus the snow line on the mountains; it slides off steep rock
   float snowLine = smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup + 120.0 * n0 + 400.0 * max(curvature, 0.0));
@@ -1926,9 +2245,8 @@ void main() {
   // bends them over in waves, showing their paler sides (and a sheen)
   float grass = vegetation * meadowShare;
   float grazing = 1.0 - clamp(dot(N, V), 0.0, 1.0);
-  float gust = grass > 0.0 ? grass * windGust(xz) : 0.0;
+  float gust = grass > 0.0 ? grass * windGust(xz) * (1.0 - steep) : 0.0; // (not on the steep turf, see the grass)
   a *= mix(1.0, mix(0.8, 1.12, smoothstep(0.3, 0.95, grazing)) * (1.0 + 0.3 * gust), grass);
-  a = mix(a, a * vec3(1.05, 1.03, 0.85) + vec3(0.004, 0.004, 0.0), grass * smoothstep(0.5, 0.95, grazing)); // yellower tips
   // the wet ground (less of the rain gets through the canopy): soil soaks it up, the blades and the rock get a film. It
   // dries in patches: the slopes, the knolls and the dry ground first, the wet hollows last
   float dries = clamp(0.2 + 0.4 * (1.0 - wet) + 4.0 * slope - 0.5 * curvature + 0.3 * n1 + 0.3 * breakup, 0.0, 1.0);
@@ -1953,8 +2271,8 @@ void main() {
   float diffuse = mix(max(dot(N, L), 0.0), max(0.0, (dot(N, L) + 0.15) / 1.15), vegetation);
   float trans = vegetation * (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0));
   float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25 + 0.5 * gust, vegetation);
-  vec3 color = (E * (a * diffuse + a * kLeafTransmission * trans) + a * (skyIrradiance(N) * multiBounceAO(ao, a) +
-                                                                         strikeIrradiance(v_WorldPos, N))) / PI +
+  vec3 aT = a * mix(kLeafTransmission, kBladeTransmission, meadowShare);
+  vec3 color = (E * (a * diffuse + aT * trans) + a * (skyIrradiance(N) * multiBounceAO(ao, a) + strikeIrradiance(v_WorldPos, N))) / PI +
                E * specular + skySpecular(N, V, roughness, 0.03, ao) * mix(1.0, 0.25, vegetation);
   if (puddle > 0.0) {
     // the water's surface (n = 1.33): a sharp mirror, more so at grazing angles, over the ground seen through it
@@ -2649,6 +2967,8 @@ const char* codeAerialFunc = R"(
 // total minus the cuticle's surface reflection): more light comes through than is reflected, nearly none of it blue
 // (chlorophyll and carotenoids absorb it on the way through): light through a leaf is yellower
 const vec3 kLeafTransmission = vec3(1.3, 1.2, 0.05);
+// a grass blade is thinner than a leaf (less chlorophyll on the way through): its light is greener, less yellow
+const vec3 kBladeTransmission = vec3(1.1, 1.2, 0.3);
 
 // material colors are authored display-referred: linearized and a little desaturated, closer to measured albedos
 vec3 linearAlbedo(vec3 c) {
@@ -3870,6 +4190,8 @@ vec3 agx(vec3 c) {
   float luma = dot(c, vec3(0.2126, 0.7152, 0.0722));
   c = pow(max(c, vec3(0.0)), vec3(1.15));
   c = luma + 1.15 * (c - luma);
+  // the yellow-greens of the foliage pulled towards the cooler, bluer greens of real vegetation (as in photographs)
+  c += max(c.g - max(c.r, c.b), 0.0) * vec3(-0.03, -0.02, 0.12);
   return pow(max(kOutset * c, vec3(0.0)), vec3(2.2)); // linear again
 }
 
@@ -4019,24 +4341,25 @@ struct GrassPayload {
 vec2 grassCover(vec2 p, float h) {
   vec4 a = textureBindless2DLod(pc.perFrame.texAttrib, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0);
   float curvature = a.r * 2.0 - 1.0;
-  float forest = a.g;
   float breakup = a.b - 0.5;
   float tanSlope = a.a * 4.0;
   float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  float forest = a.g * (1.0 - (1.0 - keptHill(p)) * smoothstep(0.18, 0.33, slope));
   float wet = textureBindless2DLod(pc.perFrame.texEco, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0).r;
-  // no grass on rock (same rule as the terrain material, slightly earlier), above the alpine zone and the snow line
-  float cover = 1.0 - smoothstep(0.12, 0.34, slope + 0.12 * breakup - 0.25 * curvature);
+  // none above the alpine zone and the snow line either; the turf of the steep slopes is shorter
+  float steep = smoothstep(0.1, 0.3, slope);
+  float cover = grassDensity(p, a);
   float alpine = smoothstep(1450.0, 1900.0, h + 300.0 * breakup);
   cover *= 1.0 - smoothstep(2000.0, 2300.0, h + 200.0 * breakup);
   cover *= 1.0 - smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup);
-  cover *= (1.0 - 0.7 * forest) * (1.0 - 0.4 * alpine);
-  cover *= clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
+  cover *= 1.0 - 0.4 * alpine;
   cover *= 1.0 - terrainFarBlend(p);
   cover *= 1.0 - 0.5 * pc.perFrame.snow; // seasonal snow buries the short grass
   cover *= 1.0 - puddleShare(p, wet, slope, curvature, pc.perFrame.puddles, 0.0); // the water of the puddles
   // sparse and short under a dense canopy, tall and lush where it is wet, shorter on dry ground
   float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x) * mix(0.8, 1.25, wet);
   heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
+  heightScale *= 1.0 - 0.4 * steep * (1.0 - keptHill(p));
   return vec2(cover, heightScale);
 }
 
@@ -4346,6 +4669,9 @@ void main() {
   vec3 cam = pc.perFrame.cameraPos.xyz;
   float ground = terrainHeight(xz, 1.0);
   vec2 cover = grassCover(xz, ground);
+  vec2 lumpGrad; // (the tussocks, see tussocks(): taller and denser on them, thinner in the gaps)
+  float lump = tussocks(xz, 0.0, lumpGrad);
+  cover *= mix(vec2(mix(0.75, 1.0, smoothstep(0.0, 0.5, lump)), mix(0.7, 1.15, lump)), vec2(1.0), keptHill(xz));
   float d = distance(vec3(xz.x, ground, xz.y), cam);
   float cosView = abs(cam.y - ground) / max(d, 1e-3);
   float keep = grassKeep(d, cosView);
@@ -4432,8 +4758,11 @@ void main() {
   float season = pc.perFrame.season;
   float dry = max(smoothstep(2.9, 3.7, season), 1.0 - smoothstep(0.6, 1.4, season)) * (0.4 + 0.4 * cv);
 
-  // the gusts running over the meadow (see windGust()): the blades' sheen
-  float gust = smoothstep(0.25, 0.85, clamp(windLen * tile.fronts, 0.0, 1.0));
+  // the gusts running over the meadow (see windGust()): the blades' sheen; not on the steep slopes, their turf is short and
+  // stiff (and the gusts, over xz, would run up and down the faces stretched)
+  float tanSlope = textureBindless2DLod(pc.perFrame.texAttrib, pc.perFrame.sampTerrain, xz / (2.0 * kWorldHalf) + 0.5, 0.0).a * 4.0;
+  float steepTurf = smoothstep(0.15, 0.45, tanSlope) * (1.0 - keptHill(xz));
+  float gust = smoothstep(0.25, 0.85, clamp(windLen * tile.fronts, 0.0, 1.0)) * (1.0 - steepTurf);
 
   // a row of 2 vertices across (3: the midrib between them) per segment, then the tip: all but the offset across the blade
   // is computed once per row
@@ -4578,7 +4907,7 @@ void main() {
   N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.5 * comb));
   float NdotL = dot(N, L);
   vec3 a = wetAlbedo(linearAlbedo(v_Color), pc.perFrame.wetness, 0.2) * (1.0 + 0.2 * comb);
-  vec3 aT = a * kLeafTransmission;
+  vec3 aT = a * kBladeTransmission;
 
   // the canopy: the blades above shade the ones below (Beer-Lambert in a turbid medium of randomly oriented blades,
   // G = 0.5; a meadow's leaf area index ~2): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit);
@@ -7106,6 +7435,13 @@ void main() {
   float pBush = (0.04 + 0.35 * edge * (1.0 - canopy) + 0.1 * smoothstep(80.0, 400.0, h) + 0.1 * smoothstep(0.1, 0.4, tanSlope)) *
                 clumps * (1.0 - smoothstep(0.5, 0.9, canopy)) * (1.0 - smoothstep(1900.0, 2300.0, h)) *
                 (1.0 - smoothstep(0.6, 1.0, tanSlope)); // (not on the rock)
+  // no trees on the faces too steep to hold their roots: the canopy cover is smoothed over the cells, the slope here is not
+  float rooted = 1.0 - smoothstep(0.7, 1.1, 0.5 * length(vec2(terrainHeight(p + vec2(2.0, 0.0), 2.0) - h,
+                                                              terrainHeight(p + vec2(0.0, 2.0), 2.0) - h)));
+  rooted = mix(rooted, 1.0, keptHill(p));
+  pTree *= rooted;
+  pYoung *= rooted;
+  pSolitary *= rooted;
   if (r1.x >= pTree + pYoung + pSolitary + pBush)
     return;
   bool young = r1.x >= pTree && r1.x < pTree + pYoung;
@@ -7398,8 +7734,10 @@ struct PerFrame {
   uint32_t texSceneColor;
   uint32_t sampScene;
   uint32_t texShafts;
+  uint32_t texDetail;
+  uint32_t sampDetail;
 };
-static_assert(sizeof(PerFrame) == 6 * 64 + 6 * 16 + 40 * 4 + 32);
+static_assert(sizeof(PerFrame) == 6 * 64 + 6 * 16 + 42 * 4 + 32);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
