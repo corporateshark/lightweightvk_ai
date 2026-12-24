@@ -1180,9 +1180,9 @@ float windGust(vec2 p) {
 // the meadow's grass and its patches, shared by the blades and the terrain past them (where the blades end, the terrain has
 // to look like the canopy they form). The colors are authored display-referred (see linearAlbedo()): the blades' bases
 // and tips, cool blue-greens, and the straw of the dry patches
-const vec3 kGrassLushBase = vec3(0.09, 0.17, 0.11), kGrassLushTip = vec3(0.15, 0.28, 0.16);
-const vec3 kGrassFreshBase = vec3(0.11, 0.20, 0.12), kGrassFreshTip = vec3(0.20, 0.33, 0.18);
-const vec3 kGrassOliveBase = vec3(0.14, 0.20, 0.11), kGrassOliveTip = vec3(0.24, 0.31, 0.16);
+const vec3 kGrassLushBase = vec3(0.11, 0.18, 0.09), kGrassLushTip = vec3(0.21, 0.32, 0.15);
+const vec3 kGrassFreshBase = vec3(0.13, 0.21, 0.10), kGrassFreshTip = vec3(0.26, 0.37, 0.17);
+const vec3 kGrassOliveBase = vec3(0.16, 0.21, 0.10), kGrassOliveTip = vec3(0.30, 0.36, 0.17);
 const vec3 kGrassStrawBase = vec3(0.27, 0.26, 0.13), kGrassStrawTip = vec3(0.55, 0.48, 0.27);
 
 // how far the grass has dried towards straw [0..1]: in patches from ~400 m down to a few meters, drier on the crests
@@ -4328,8 +4328,8 @@ struct GrassTile {
   uint numBlades;  // candidates processed in this tile
   uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices), kGrassFolded
   uint firstGroup; // first mesh workgroup of this tile
-  float dryness;   // the meadow's patches (see meadowDryness()) and the gust fronts (gustFronts()) at the tile's center:
-  float fronts;    // they vary over tens of meters, the blades take them from here
+  vec4 dryness;    // the meadow's patches (see meadowDryness()) and the gust fronts (gustFronts()) at the tile's corners
+  vec4 fronts;     // (x0z0, x1z0, x0z1, x1z1): the blades interpolate them, the tiles share their edges (no squares)
 };
 
 struct GrassPayload {
@@ -4432,10 +4432,13 @@ void main() {
     vec3 cam = pc.perFrame.cameraPos.xyz;
     float hmin = 1e9;
     float hmax = -1e9;
+    vec4 corner;
     float coverMax = 0.0;
     for (int k = 0; k != 5; k++) {
       vec2 p = o + (k == 4 ? vec2(0.5 * T) : vec2(k & 1, k >> 1) * T);
       float h = terrainHeight(p, 1.0);
+      if (k < 4)
+        corner[k] = h;
       hmin = min(hmin, h);
       hmax = max(hmax, h);
       coverMax = max(coverMax, grassCover(p, h).x);
@@ -4462,10 +4465,13 @@ void main() {
       float dCenter = length(0.5 * (bmin + bmax));
       tile.segments = dCenter < pc.lodDist.x ? (dCenter < 6.0 ? 3u | kGrassFolded : 3u) : dCenter < pc.lodDist.y ? 2u : 1u;
       groups = (tile.numBlades + bladesPerGroup(tile.segments) - 1u) / bladesPerGroup(tile.segments);
-      vec2 c = o + 0.5 * T;
-      vec4 attr = terrainAttrib(c, 0.0);
-      tile.dryness = meadowDryness(c, terrainEco(c, 0.0).r, attr.r * 2.0 - 1.0, attr.b - 0.5, dCenter * pc.pixelAngle);
-      tile.fronts = gustFronts(c);
+      for (int k = 0; k != 4; k++) {
+        vec2 c = o + vec2(k & 1, k >> 1) * T;
+        vec4 attr = terrainAttrib(c, 0.0);
+        float footprint = distance(vec3(c.x, corner[k], c.y), cam) * pc.pixelAngle; // (the same for the tiles sharing it)
+        tile.dryness[k] = meadowDryness(c, terrainEco(c, 0.0).r, attr.r * 2.0 - 1.0, attr.b - 0.5, footprint);
+        tile.fronts[k] = gustFronts(c);
+      }
     }
   }
 
@@ -4671,7 +4677,9 @@ void main() {
   vec2 cover = grassCover(xz, ground);
   vec2 lumpGrad; // (the tussocks, see tussocks(): taller and denser on them, thinner in the gaps)
   float lump = tussocks(xz, 0.0, lumpGrad);
-  cover *= mix(vec2(mix(0.75, 1.0, smoothstep(0.0, 0.5, lump)), mix(0.7, 1.15, lump)), vec2(1.0), keptHill(xz));
+  float hillKept = keptHill(xz);
+  cover *= mix(vec2(mix(0.75, 1.0, smoothstep(0.0, 0.5, lump)), mix(0.7, 1.15, lump)), vec2(1.0), hillKept);
+  cover.x *= 1.0 - (1.0 - hillKept) * smoothstep(0.2, 0.6, turfPits(xz, 0.0)); // (the holes in the turf)
   float d = distance(vec3(xz.x, ground, xz.y), cam);
   float cosView = abs(cam.y - ground) / max(d, 1e-3);
   float keep = grassKeep(d, cosView);
@@ -4739,7 +4747,9 @@ void main() {
   // specular lobe: linear sRGB ~(0.06, 0.10, 0.015) at the tip, darker and older towards the base). The patches of the
   // meadow (the same as the terrain's past the blades): in the dry ones a share of the blades has gone to straw, the
   // rest leans olive; in the lush ones the greens are deeper
-  float dryness = tile.dryness;
+  vec2 inTile = clamp(xz / pc.tileSize - vec2(tile.tile), 0.0, 1.0);
+  vec2 dryEdges = mix(tile.dryness.xz, tile.dryness.yw, inTile.x);
+  float dryness = mix(dryEdges.x, dryEdges.y, inTile.y);
   vec3 baseColor, tipColor;
   if (cv < kGrassStrawShare * dryness) {
     float f = fract(cv * 7.31); // straw, some still greenish
@@ -4762,7 +4772,9 @@ void main() {
   // stiff (and the gusts, over xz, would run up and down the faces stretched)
   float tanSlope = textureBindless2DLod(pc.perFrame.texAttrib, pc.perFrame.sampTerrain, xz / (2.0 * kWorldHalf) + 0.5, 0.0).a * 4.0;
   float steepTurf = smoothstep(0.15, 0.45, tanSlope) * (1.0 - keptHill(xz));
-  float gust = smoothstep(0.25, 0.85, clamp(windLen * tile.fronts, 0.0, 1.0)) * (1.0 - steepTurf);
+  vec2 frontEdges = mix(tile.fronts.xz, tile.fronts.yw, inTile.x);
+  float fronts = mix(frontEdges.x, frontEdges.y, inTile.y);
+  float gust = smoothstep(0.25, 0.85, clamp(windLen * fronts, 0.0, 1.0)) * (1.0 - steepTurf);
 
   // a row of 2 vertices across (3: the midrib between them) per segment, then the tip: all but the offset across the blade
   // is computed once per row
@@ -4822,6 +4834,8 @@ void main() {
     // two halves meet at about 110 degrees
     vec3 foldN = normalize(cross(vec3(widthDir.x, 0.0, widthDir.y), tangent));
     foldN = foldN.y < 0.0 ? -foldN : foldN;
+    // flattened before the tiles drop it (their centers past 6 m, their blades from ~3.2 m): no tile switches its shading
+    float folded = fold ? 1.0 - smoothstep(1.5, 3.0, d) : 0.0;
 
     vec3 color = mix(baseColor, tipColor, t);
     color = mix(color, vec3(0.42, 0.36, 0.18) * (0.35 + 0.65 * t), dry);
@@ -4838,8 +4852,8 @@ void main() {
       float halfW = widthScale * bladeWidth * 0.5;
       vec3 rel = center + vec3(halfW * widthDir.x, 0.0, halfW * widthDir.y);
       if (fold && !tip && j == 1u)
-        rel -= foldN * (0.35 * bladeWidth * (1.0 - t));
-      vec3 bladeN = normalize(sideN + bladeSide * (widthScale * (fold ? 0.9 : 0.5)));
+        rel -= foldN * (0.35 * folded * bladeWidth * (1.0 - t));
+      vec3 bladeN = normalize(sideN + bladeSide * (widthScale * mix(0.5, 0.9, folded)));
       bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
 
       uint o = baseVertex + r * across + j;
