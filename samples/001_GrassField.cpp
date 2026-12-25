@@ -80,6 +80,9 @@
 #include "001_GrassField.h"
 
 #include <filesystem>
+#include <future>
+#include <unordered_map>
+
 
 // a whole binary file; empty if there is none
 static std::vector<uint8_t> readBinaryFile(const std::string& fileName) {
@@ -121,13 +124,15 @@ VULKAN_APP_MAIN {
   // the expected time of each step (as measured on an RTX 3070 Ti); the first frame compiles the pipelines unless they
   // are in the cache (and bakes the impostors)
   const float loadFirstFrame = pipelineCache.empty() ? 5.0f : 0.4f;
+  const float loadModule = 0.002f; // per shader module (64): compiled ahead on the worker threads
   struct {
     float done = 0.0f;
-    float total = 11.6f; // (seconds: the steps below)
+    float total = 2.2f; // (seconds: the steps below)
     const char* stage = "";
     double lastDraw = -1.0;
+    double stageStart = 0.0;
   } loading;
-  loading.total += loadFirstFrame;
+  loading.total += 64 * loadModule + loadFirstFrame;
   auto drawLoading = [&](bool force) {
     const double now = glfwGetTime();
     if (!force && now - loading.lastDraw < 1.0 / 30.0)
@@ -165,7 +170,11 @@ VULKAN_APP_MAIN {
   };
   // a new stage of the loading; a step of it done, which takes about this long (seconds)
   auto loadingStage = [&](const char* stage) {
+    const double now = glfwGetTime();
+    if (*loading.stage)
+      LLOGL("Loading: %s in %.0f ms\n", loading.stage, (now - loading.stageStart) * 1000.0);
     loading.stage = stage;
+    loading.stageStart = now;
     drawLoading(true);
   };
   auto loadingStep = [&](float seconds) {
@@ -322,16 +331,39 @@ VULKAN_APP_MAIN {
     }
     return s;
   };
-  auto createShader = [&](const char* src, lvk::ShaderStage stage, const char* debugName) {
-    const std::string code = buildShader(src);
-    loadingStep(0.06f);
+  // SPIR-V compiled on the worker threads, by stage and GLSL
+  struct ShaderJob {
+    std::string code;
+    lvk::ShaderStage stage;
+    ldr::Span<const uint8_t> spirv;
+    std::future<void> done;
+  };
+  std::unordered_map<std::string, std::unique_ptr<ShaderJob>> shaderJobs;
+  uint32_t numModules = 0, numPrefetched = 0;
+  // from the prefetched SPIR-V (waits for it), else compiled here
+  auto createModule = [&](const std::string& code, lvk::ShaderStage stage, const char* debugName) {
+    loadingStep(loadModule);
+    numModules++;
+    const auto it = shaderJobs.find(std::to_string(int(stage)) + code);
+    if (it != shaderJobs.end()) {
+      ShaderJob& job = *it->second;
+      job.done.wait();
+      if (!job.spirv.empty()) {
+        numPrefetched++;
+        lvk::Holder<lvk::ShaderModuleHandle> module = ctx->createShaderModule({job.spirv.data(), job.spirv.size(), stage, debugName});
+        ctx->freeSPIRV(job.spirv);
+        job.spirv = {};
+        return module;
+      }
+    }
     return ctx->createShaderModule({code.c_str(), stage, debugName});
+  };
+  auto createShader = [&](const char* src, lvk::ShaderStage stage, const char* debugName) {
+    return createModule(buildShader(src), stage, debugName);
   };
   // the same shader with preprocessor definitions in front of it
   auto createShaderVariant = [&](const char* defines, const char* src, lvk::ShaderStage stage, const char* debugName) {
-    const std::string code = std::string(defines) + buildShader(src);
-    loadingStep(0.06f);
-    return ctx->createShaderModule({code.c_str(), stage, debugName});
+    return createModule(std::string(defines) + buildShader(src), stage, debugName);
   };
   // debugName: "Pipeline: <name>", a string literal (the pipeline keeps it until it is created)
   auto createComputeProgram = [&](const char* src, const char* debugName, const char* defines = "") {
@@ -360,6 +392,61 @@ VULKAN_APP_MAIN {
         .debugName = debugName,
     });
   };
+
+  // the grass's mesh workgroups (vertices, triangles and invocations for as many blades of 1 segment as fit): as large as they
+  // get in the depth passes, smaller in the main pass, whose vertices carry attributes
+  const char* kGrassMeshDepth = "#define GRASS_MESH_VERTICES 255\n#define GRASS_MESH_PRIMITIVES 250\n#define GRASS_MESH_THREADS 96\n";
+  const char* kGrassMeshMain = "#define GRASS_MESH_VERTICES 128\n#define GRASS_MESH_PRIMITIVES 120\n#define GRASS_MESH_THREADS 64\n";
+  // every shader module, compiled on the worker threads while the terrain and the trees are generated (unlisted ones compile on use)
+  auto prefetchShader = [&](const char* defines, const char* src, lvk::ShaderStage stage) {
+    std::string code = std::string(defines) + buildShader(src);
+    std::string key = std::to_string(int(stage)) + code;
+    if (shaderJobs.count(key))
+      return;
+    ShaderJob* job = new ShaderJob();
+    job->code = std::move(code);
+    job->stage = stage;
+    shaderJobs[std::move(key)].reset(job);
+    job->done = loaderExecutor().async([job, ctx]() { job->spirv = ctx->compileShaderToSPIRV({job->code.c_str(), job->stage, ""}); });
+  };
+  {
+    const lvk::ShaderStage comp = lvk::Stage_Comp, vert = lvk::Stage_Vert, frag = lvk::Stage_Frag;
+    const lvk::ShaderStage task = lvk::Stage_Task, mesh = lvk::Stage_Mesh;
+    // (the slowest first: the grass, the trees, the terrain)
+    prefetchShader(kGrassMeshMain, codeGrassMesh, mesh);
+    prefetchShader(kGrassMeshDepth, codeGrassMesh, mesh);
+    prefetchShader(kGrassMeshMain, codeGrassTask, task);
+    prefetchShader(kGrassMeshDepth, codeGrassTask, task);
+    prefetchShader("", codeTerrainFS, frag);
+    prefetchShader("", codeGrassFS, frag);
+    prefetchShader("", codeStemMesh, mesh);
+    prefetchShader("", codeLeafMesh, mesh);
+    for (const char* src : {codeTransmittanceLutCompute, codeMultiScatLutCompute, codeTerrainErodeCompute, codeTerrainGenCompute,
+                            codeTerrainAttribCompute, codeLeafAtlasCompute, codeDetailTextureCompute, codeWindCompute,
+                            codeGrassFieldCompute, codeTreeAnimCompute, codeSkyViewLutCompute, codeAerialLutCompute,
+                            codeSkyLightCompute, codeTerrainLightCompute, codeBloomCompute, codeExposureCompute,
+                            codeCloudNoiseCompute, codeCloudShadowCompute, codeCloudCompute, codeCloudTemporalCompute,
+                            codeForestCompute, codeForestIndirectCompute, codeHiZCompute, codeImpostorBoundsCompute,
+                            codeSSAOCompute, codeShaftsCompute, codeSSAOBlurCompute})
+      prefetchShader("", src, comp);
+    prefetchShader("#define SKY_VISIBILITY\n", codeTerrainLightCompute, comp);
+    prefetchShader("#define CLOUD_PANORAMA\n", codeCloudCompute, comp);
+    for (const char* src : {codeTerrainVS, codeFullscreenVS, codeImpostorVS, codeAirplaneVS, codeRainVS, codeBoltVS})
+      prefetchShader("", src, vert);
+    for (const char* src : {codeSkyFS, codePostFS, codeDepthOnlyFS, codeGrassDepthFS, codeLeafShadowFS, codeImpostorFS,
+                            codeAirplaneFS, codeRainFS, codeBoltFS})
+      prefetchShader("", src, frag);
+    prefetchShader("", codeStemTask, task);
+    prefetchShader("", codeLeafTask, task);
+    for (const char* defines : {"#define DEPTH_EQUAL\n", "#define DEPTH_PREPASS\n", "#define IMPOSTOR_BAKE\n"}) {
+      prefetchShader(defines, codeStemFS, frag);
+      prefetchShader(defines, codeLeafFS, frag);
+    }
+    prefetchShader("#define COARSE\n", codeImpostorFS, frag);
+    prefetchShader("#define SHADOW_PASS\n", codeImpostorFS, frag);
+    prefetchShader("#define BLADES\n", codeAirplaneVS, vert);
+    prefetchShader("#define BLADES\n", codeAirplaneFS, frag);
+  }
 
   loadingStage("Generating the terrain");
   // Terrain: generate the heightmaps and attributes on the GPU, then read the heights back for the CPU
@@ -595,6 +682,22 @@ VULKAN_APP_MAIN {
     }
 
     std::vector<TreeSegment> segmentsByLevel[kMaxStemLevels];
+    // each tree's elements, for its crown's occlusion (see computeCanopyAO()): all at once, once all the trees are grown
+    struct Canopy {
+      size_t segStart[kMaxStemLevels];
+      size_t segEnd[kMaxStemLevels];
+      size_t leafStart, leafEnd;
+      int proto; // (-1: a field tree)
+    };
+    std::vector<Canopy> canopies;
+    auto canopyOf = [&](const size_t (&segStart)[kMaxStemLevels], size_t leafStart, int proto) {
+      Canopy c = {.leafStart = leafStart, .leafEnd = treeLeaves.size(), .proto = proto};
+      for (uint32_t l = 0; l != kMaxStemLevels; l++) {
+        c.segStart[l] = segStart[l];
+        c.segEnd[l] = segmentsByLevel[l].size();
+      }
+      return c;
+    };
     for (uint32_t t = 0; t != positions.size(); t++) {
       loadingStep(0.01f);
       float roll = dist01(treeRng);
@@ -616,7 +719,7 @@ VULKAN_APP_MAIN {
 
       TreeBuilder builder(sp, t, treeRng, segmentsByLevel, treeLeaves);
       const float height = builder.build(base);
-      computeCanopyAO(segmentsByLevel, segStart, treeLeaves, leafStart);
+      canopies.push_back(canopyOf(segStart, leafStart, -1));
 
       treeInfos.push_back({
           .base = vec4(base, float(id)),
@@ -676,8 +779,8 @@ VULKAN_APP_MAIN {
         std::vector<TreeLeaf> scratchLeaves;
         TreeBuilder(oldLeaves, (uint32_t)treeInfos.size(), treeRng, scratchSegments, scratchLeaves).build(vec3(0.0f));
       }
-      protoExtinction[p] = computeCanopyAO(segmentsByLevel, segStart, treeLeaves, leafStart);
-      loadingStep(giant ? 1.2f : 0.03f); // (the giants take most of the time)
+      canopies.push_back(canopyOf(segStart, leafStart, int(p)));
+      loadingStep(giant ? 0.06f : 0.01f);
       treeInfos.push_back({
           .base = vec4(0.0f, 0.0f, 0.0f, float(protoSpecies[p])),
           .params = vec4((dist01(treeRng) - 0.5f) * 0.25f, sp.evergreen ? 1.0f : 0.0f, float(sp.lobes), sp.lobeDepth),
@@ -709,6 +812,23 @@ VULKAN_APP_MAIN {
       protoSphere[p] = vec4(center, radius);
       protoLeafFirst[p] = (uint32_t)leafStart;
       protoLeafCount[p] = uint32_t(treeLeaves.size() - leafStart);
+    }
+
+    // the crowns' occlusion: the trees in parallel, each one's directions in parallel (the arrays grow no more)
+    {
+      // (a task each, the largest first)
+      std::sort(canopies.begin(), canopies.end(), [](const Canopy& x, const Canopy& y) {
+        return x.leafEnd - x.leafStart > y.leafEnd - y.leafStart;
+      });
+      tf::Taskflow taskflow;
+      for (const Canopy& c : canopies)
+        taskflow.emplace([&]() {
+          const float extinction = computeCanopyAO(segmentsByLevel, c.segStart, c.segEnd, treeLeaves, c.leafStart, c.leafEnd);
+          if (c.proto >= 0)
+            protoExtinction[c.proto] = extinction;
+        });
+      loaderExecutor().run(taskflow).wait();
+      loadingStep(0.35f);
     }
 
     // concatenate stem levels (one draw call per level) and remap the encoded segment references
@@ -1065,10 +1185,6 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smFullscreenVert = createShader(codeFullscreenVS, lvk::Stage_Vert, "Shader Module: fullscreen (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smSkyFrag = createShader(codeSkyFS, lvk::Stage_Frag, "Shader Module: sky (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smPostFrag = createShader(codePostFS, lvk::Stage_Frag, "Shader Module: post (frag)");
-  // the grass's mesh workgroups (vertices, triangles and invocations for as many blades of 1 segment as fit): as large as they
-  // get in the depth passes, smaller in the main pass, whose vertices carry attributes
-  const char* kGrassMeshDepth = "#define GRASS_MESH_VERTICES 255\n#define GRASS_MESH_PRIMITIVES 250\n#define GRASS_MESH_THREADS 96\n";
-  const char* kGrassMeshMain = "#define GRASS_MESH_VERTICES 128\n#define GRASS_MESH_PRIMITIVES 120\n#define GRASS_MESH_THREADS 64\n";
   lvk::Holder<lvk::ShaderModuleHandle> smGrassTask =
       createShaderVariant(kGrassMeshMain, codeGrassTask, lvk::Stage_Task, "Shader Module: grass (task)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassMesh =
@@ -2764,6 +2880,11 @@ VULKAN_APP_MAIN {
   };
 
   loadingStage(pipelineCache.empty() ? "Compiling the pipelines (the first run only)" : "Baking the impostors");
+  for (const auto& job : shaderJobs) { // (the unused ones too)
+    job.second->done.wait();
+    ctx->freeSPIRV(job.second->spirv);
+  }
+  LLOGL("Loading: %.2f s until the first frame; %u of %u shader modules compiled ahead\n", glfwGetTime(), numPrefetched, numModules);
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
     LVK_PROFILER_FUNCTION();
     if (g_recordToggle) {

@@ -63,6 +63,7 @@ include_directories(third-party/deps/src)
 include_directories(third-party/deps/src/lightweightvk/third-party/deps/src/glm)
 include_directories(third-party/deps/src/lightweightvk/third-party/deps/src/imgui)
 include_directories(third-party/deps/src/lightweightvk/third-party/deps/src/3D-Graphics-Rendering-Cookbook)
+include_directories(third-party/deps/src/lightweightvk/third-party/deps/src/taskflow)
 
 set_property(TARGET LUtils          PROPERTY FOLDER "third-party")
 

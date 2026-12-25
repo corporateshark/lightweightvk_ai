@@ -21,6 +21,8 @@
 
 #define CGLTF_IMPLEMENTATION
 #include <cgltf/cgltf.h>
+#include <taskflow/taskflow.hpp>
+#include <taskflow/algorithm/for_each.hpp>
 #include <glm/gtc/matrix_inverse.hpp>
 #include <glm/gtc/packing.hpp>
 #include <glm/gtc/type_ptr.hpp>
@@ -10268,20 +10270,28 @@ static void buildLeafClusters(std::vector<TreeLeaf>& leaves,
   }
 }
 
+// the worker threads of the loading (Taskflow): all the cores
+static tf::Executor& loaderExecutor() {
+  static tf::Executor executor;
+  return executor;
+}
+
 // canopy occlusion: the share of the sky each element sees through the crown. The leaves are splatted into a grid of
 // leaf area density; rays over the upper hemisphere (cosine-weighted) gather the optical depth of the foliage, Beer-Lambert
 // with randomly oriented leaves (G = 0.5, Monsi and Saeki 1953; the turbid-medium model of canopy radiative transfer).
 // Returns the mean extinction coefficient of the crown (1/m): G * leaf area / crown volume (the 1 m cells with leaves)
 static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels],
                             const size_t (&segStart)[kMaxStemLevels],
+                            const size_t (&segEnd)[kMaxStemLevels],
                             std::vector<TreeLeaf>& leaves,
-                            size_t leafStart) {
-  if (leafStart >= leaves.size())
+                            size_t leafStart,
+                            size_t leafEnd) {
+  if (leafStart >= leafEnd)
     return 0.0f;
   constexpr float kVoxel = 0.3f; // m
   constexpr float kLeafArea = 0.4f; // one side of a leaf, relative to its length squared
   vec3 lo(FLT_MAX), hi(-FLT_MAX);
-  for (size_t i = leafStart; i < leaves.size(); i++) {
+  for (size_t i = leafStart; i < leafEnd; i++) {
     lo = glm::min(lo, leaves[i].pos - vec3(leaves[i].size));
     hi = glm::max(hi, leaves[i].pos + vec3(leaves[i].size));
   }
@@ -10296,7 +10306,7 @@ static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels
     return true;
   };
   const float cellVolume = cell.x * cell.y * cell.z;
-  for (size_t i = leafStart; i < leaves.size(); i++) {
+  for (size_t i = leafStart; i < leafEnd; i++) {
     size_t idx;
     if (index(leaves[i].pos, idx))
       lad[idx] += kLeafArea * leaves[i].size * leaves[i].size / cellVolume;
@@ -10316,48 +10326,104 @@ static float computeCanopyAO(std::vector<TreeSegment> (&segments)[kMaxStemLevels
     const float r = sqrtf(u);
     dirs[i] = vec3(r * cosf(phi), sqrtf(1.0f - u), r * sinf(phi));
   }
-  const float step = std::min(cell.x, std::min(cell.y, cell.z));
-  auto ao = [&](const vec3& p) {
-    float sum = 0.0f;
-    for (const vec3& d : dirs) {
-      float tau = 0.0f;
-      for (float t = 0.5f * kVoxel; tau < 8.0f; t += step) {
-        size_t idx;
-        const vec3 q = p + d * t;
-        if (glm::any(glm::lessThan(q, lo)) || glm::any(glm::greaterThan(q, hi)))
-          break;
-        if (index(q, idx))
-          tau += 0.5f * lad[idx] * step;
-      }
-      sum += expf(-tau);
+  // the elements: the leaves, then both ends of the segments
+  std::vector<vec3> points;
+  for (size_t i = leafStart; i < leafEnd; i++)
+    points.push_back(leaves[i].pos);
+  for (uint32_t l = 0; l != kMaxStemLevels; l++)
+    for (size_t i = segStart[l]; i < segEnd[l]; i++) {
+      points.push_back(segments[l][i].p0);
+      points.push_back(segments[l][i].p1);
     }
-    return sum / float(kRays);
-  };
-  // in parallel: every thread takes every n-th element
-  const uint32_t numThreads = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
-  std::vector<std::thread> threads;
-  for (uint32_t k = 0; k != numThreads; k++) {
-    threads.emplace_back([&, k]() {
-      for (size_t i = leafStart + k; i < leaves.size(); i += numThreads)
-        leaves[i].ao = ao(leaves[i].pos);
-      for (uint32_t l = 0; l != kMaxStemLevels; l++) {
-        for (size_t i = segStart[l] + k; i < segments[l].size(); i += numThreads) {
-          segments[l][i].ao0 = ao(segments[l][i].p0);
-          segments[l][i].ao1 = ao(segments[l][i].p1);
+  // the optical depth along a direction from every voxel center out of the grid, swept layer by layer from the side the
+  // rays leave by (along the direction's dominant axis): a voxel's is the next layer's (bilinear) and the foliage between
+  // them (trapezoidal). Each element then looks its own up (trilinear), a little way out of its own voxel. One direction a
+  // task, on all cores; each has its own grid and sums
+  const size_t numCells = lad.size();
+  auto at = [&](int x, int y, int z) { return (size_t(z) * dim.y + y) * dim.x + x; };
+  std::vector<std::vector<float>> sums(kRays);
+  tf::Taskflow taskflow;
+  taskflow.for_each_index(0u, kRays, 1u, [&](uint32_t r) {
+    const vec3 d = dirs[r];
+    const int a = fabsf(d.x) >= fabsf(d.y) && fabsf(d.x) >= fabsf(d.z) ? 0 : fabsf(d.y) >= fabsf(d.z) ? 1 : 2;
+    const int b = (a + 1) % 3, c = (a + 2) % 3;
+    const int sa = d[a] > 0.0f ? 1 : -1;
+    const float len = cell[a] / fabsf(d[a]); // (from a layer to the next)
+    const float db = d[b] * len / cell[b], dc = d[c] * len / cell[c]; // (the shift across, in cells)
+    std::vector<float> tau(numCells, 0.0f);
+    // the next layer at (b + db, c + dc): the same offsets and bilinear weights for every voxel; 0 outside the grid (the
+    // ray has left it)
+    const int ob = int(floorf(db)), oc = int(floorf(dc));
+    const float fb = db - float(ob), fc = dc - float(oc);
+    const float wk[4] = {(1.0f - fb) * (1.0f - fc), fb * (1.0f - fc), (1.0f - fb) * fc, fb * fc};
+    size_t stride[3] = {1, size_t(dim.x), size_t(dim.x) * dim.y};
+    const ptrdiff_t next = ptrdiff_t(stride[a]) * sa;
+    for (int m = sa > 0 ? dim[a] - 1 : 0; m >= 0 && m < dim[a]; m -= sa) {
+      const bool last = m + sa < 0 || m + sa >= dim[a];
+      for (int vc = 0; vc != dim[c]; vc++)
+        for (int vb = 0; vb != dim[b]; vb++) {
+          const size_t idx = size_t(m) * stride[a] + size_t(vb) * stride[b] + size_t(vc) * stride[c];
+          float t = 0.0f, l = 0.0f;
+          if (!last)
+            for (int k = 0; k != 4; k++) {
+              const int qb = vb + ob + (k & 1), qc = vc + oc + (k >> 1);
+              if (qb < 0 || qb >= dim[b] || qc < 0 || qc >= dim[c])
+                continue;
+              const size_t q = size_t(ptrdiff_t(idx) + next) + size_t(qb - vb) * stride[b] + size_t(qc - vc) * stride[c];
+              t += wk[k] * tau[q];
+              l += wk[k] * lad[q];
+            }
+          tau[idx] = last ? 0.25f * lad[idx] * len : t + 0.25f * (lad[idx] + l) * len; // (G = 0.5)
         }
+    }
+    // the elements' share of the sky this way
+    std::vector<float>& sum = sums[r];
+    sum.resize(points.size());
+    for (size_t i = 0; i != points.size(); i++) {
+      const vec3 f = (points[i] + d * (0.5f * kVoxel) - lo) / cell - 0.5f;
+      const glm::ivec3 f0 = glm::ivec3(glm::floor(f));
+      const vec3 t = f - vec3(f0);
+      float depth = 0.0f;
+      for (int k = 0; k != 8; k++) {
+        const glm::ivec3 q = f0 + glm::ivec3(k & 1, (k >> 1) & 1, k >> 2);
+        if (glm::any(glm::lessThan(q, glm::ivec3(0))) || glm::any(glm::greaterThanEqual(q, dim)))
+          continue;
+        depth += ((k & 1) ? t.x : 1.0f - t.x) * ((k & 2) ? t.y : 1.0f - t.y) * ((k & 4) ? t.z : 1.0f - t.z) * tau[at(q.x, q.y, q.z)];
       }
-    });
-  }
-  for (std::thread& t : threads)
-    t.join();
+      sum[i] = expf(-depth);
+    }
+  });
+  // (from a worker: the trees' occlusion runs in parallel too, see the caller)
+  tf::Executor& executor = loaderExecutor();
+  if (executor.this_worker_id() >= 0)
+    executor.corun(taskflow);
+  else
+    executor.run(taskflow).wait();
+  std::vector<float> aoOf(points.size(), 0.0f);
+  for (const std::vector<float>& sum : sums)
+    for (size_t i = 0; i != points.size(); i++)
+      aoOf[i] += sum[i] * (1.0f / float(kRays));
+  size_t n = 0;
+  for (size_t i = leafStart; i < leafEnd; i++)
+    leaves[i].ao = aoOf[n++];
+  for (uint32_t l = 0; l != kMaxStemLevels; l++)
+    for (size_t i = segStart[l]; i < segEnd[l]; i++) {
+      segments[l][i].ao0 = aoOf[n++];
+      segments[l][i].ao1 = aoOf[n++];
+    }
+  // the 1 m cells with leaves
   float leafArea = 0.0f;
-  std::unordered_set<uint64_t> crownCells;
-  for (size_t i = leafStart; i < leaves.size(); i++) {
+  const glm::ivec3 meters = glm::ivec3(glm::floor(hi - lo)) + 1;
+  std::vector<bool> crown(size_t(meters.x) * meters.y * meters.z, false);
+  size_t crownCells = 0;
+  for (size_t i = leafStart; i < leafEnd; i++) {
     leafArea += kLeafArea * leaves[i].size * leaves[i].size;
-    const glm::ivec3 c = glm::ivec3(glm::floor(leaves[i].pos - lo)) & 0xFFFF;
-    crownCells.insert(uint64_t(c.x) | (uint64_t(c.y) << 16u) | (uint64_t(c.z) << 32u));
+    const glm::ivec3 c = glm::clamp(glm::ivec3(glm::floor(leaves[i].pos - lo)), glm::ivec3(0), meters - 1);
+    const size_t k = (size_t(c.z) * meters.y + c.y) * meters.x + c.x;
+    crownCells += crown[k] ? 0 : 1;
+    crown[k] = true;
   }
-  const float extinction = 0.5f * leafArea / float(crownCells.size());
+  const float extinction = 0.5f * leafArea / float(crownCells);
   return extinction;
 }
 
