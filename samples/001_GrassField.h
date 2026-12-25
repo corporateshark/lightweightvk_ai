@@ -1237,18 +1237,30 @@ float grassDensity(vec2 p, vec4 attr) {
     forest = mix(forest, attr.g, kept);
   }
   // under a closed canopy thinner grass: a sparse cover, denser patches of it in the lighter spots
-  float glades = 0.15 + 0.35 * smoothstep(0.3, 0.75, noised(p * 0.05 + vec2(11.3, 4.7)).x + 0.35 * noised(p * 0.3).x);
+  float glades = 0.28 + 0.4 * smoothstep(0.3, 0.75, noised(p * 0.05 + vec2(11.3, 4.7)).x + 0.35 * noised(p * 0.3).x);
   return density * mix(1.0, glades, forest) * clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
 }
 
 // the meadow's plants among the blades (see emitPlants() in the grass mesh shader): wildflowers and broad-leaved herbs,
 // each a small mesh of a stem and a head, a spike or a rosette of leaves. Their densities at p over kPlantDensity: x =
 // daisies (drifts in the open meadows), y = buttercups (the wet ground), z = spikes of fireweed and foxglove (the forest
-// edges and the clearings), w = forbs (broad-leaved herbs, everywhere in the grass); times the grass's cover
+// edges and the clearings), w = forbs (broad-leaved herbs, everywhere in the grass); times the grass's cover. Plus in
+// w the ferns of the forest floor (see fernShare()), whatever the grass
 const float kPlantDensity = 4.0;      // candidates per square meter
 const float kPlantFullDistance = 20.0; // all of them up to here, then fewer and larger (the same coverage on screen)
 const float kPlantRange = 160.0;
 const uint kPlantVertices = 32u, kPlantTriangles = 24u;
+
+// the ferns' share (see emitPlants()): colonies on the forest floor, thicker on the moist ground; up in spring, rusty
+// in the fall, gone in the winter
+float fernShare(vec2 p, vec4 attr, float wet, float season) {
+  float tanSlope = attr.a * 4.0;
+  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  float forest = smoothstep(0.3, 0.7, attr.g) * (1.0 - smoothstep(0.3, 0.5, slope));
+  float colony = smoothstep(0.0, 0.5, noised(p * 0.035 + vec2(19.0, 73.0)).x + 0.5 * noised(p * 0.13 + vec2(7.0, 37.0)).x);
+  float up = smoothstep(0.8, 1.2, season) * (1.0 - smoothstep(3.4, 3.8, season));
+  return 0.45 * forest * colony * (0.5 + 0.7 * wet) * up;
+}
 
 vec4 plantShares(vec2 p, vec4 attr, float wet, float cover, float season, float footprint) {
   float tanSlope = attr.a * 4.0;
@@ -1263,7 +1275,7 @@ vec4 plantShares(vec2 p, vec4 attr, float wet, float cover, float season, float 
   float spike = 0.35 * edge * smoothstep(0.05, 0.45, noised(p * 0.06 + vec2(71.0, 19.0)).x);
   float forb = max(0.1 + 0.15 * smoothstep(0.1, 0.6, wet) + 0.1 * noised(p * 0.1 + vec2(5.0, 61.0)).x, 0.0);
   float bloom = smoothstep(1.1, 1.5, season) * (1.0 - smoothstep(2.8, 3.2, season));
-  return vec4(vec3(daisy, buttercup, spike) * bloom, forb) * cover;
+  return vec4(vec3(daisy, buttercup, spike) * (bloom * cover), forb * cover + fernShare(p, attr, wet, season));
 }
 
 float plantKeep(float d) {
@@ -1288,9 +1300,9 @@ vec4 plantBloom(vec4 shares) {
 }
 
 // the rocks in the grass (see emitRocks() in the grass mesh shader): boulders fallen from the steep slopes above and
-// scattered in fields, half-buried in the turf; a few stones everywhere. Their density at p over kRockDensity
+// scattered in fields, half-buried in the turf; a few stones everywhere. Their density at p over kRockDensity (3 rocks in
+// a tile at most: see rockLod())
 const float kRockDensity = 0.06; // candidates per square meter
-const uint kRockVertices = 19u, kRockTriangles = 30u;
 
 float rockShare(vec2 p, vec4 attr) {
   float tanSlope = attr.a * 4.0;
@@ -4486,8 +4498,9 @@ struct GrassTile {
   uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices), kGrassFolded
   uint firstGroup; // first mesh workgroup of this tile
   uint bladeGroups; // its blades' workgroups, then its plants' (see emitPlants())
-  uint numPlants;   // plant candidates processed in this tile (the low 16 bits), rock candidates (the high 16 bits: their
-                    // workgroups after the plants'; another member of the payload breaks it on some drivers)
+  uint numPlants;   // plant candidates processed in this tile (the low 16 bits), its rocks' LODs (the high 16 bits, 3 bits
+                    // a rock, see rockLod(): their workgroups after the plants'; another member of the payload breaks it on
+                    // some drivers)
   uvec4 plants[2];  // the plants' shares at the corners (see plantShares(); half floats), interpolated for each plant and
                     // blade (past the plants, the blades' tips take the flowers' colors)
   vec4 dryness;    // the meadow's patches (see meadowDryness()) and the gust fronts (gustFronts()) at the tile's corners
@@ -4551,8 +4564,40 @@ uint plantsPerGroup() {
   return min(kMaxMeshVertices / kPlantVertices, kMaxMeshPrimitives / kPlantTriangles);
 }
 
-uint rocksPerGroup() {
-  return min(kMaxMeshVertices / kRockVertices, kMaxMeshPrimitives / kRockTriangles);
+vec2 rand2(inout uvec2 state) {
+  state = pcg2d(state ^ uvec2(0x9e3779b9u, 0x85ebca6bu));
+  return vec2(state >> 8u) * (1.0 / 16777216.0);
+}
+
+// a rock's random numbers (see emitRocks())
+uvec2 rockSeed(ivec2 tile, uint idx) {
+  return pcg2d(uvec2(tile) * uvec2(3266489917u, 668265263u) + uvec2(idx ^ 0x9e3779b9u, idx + 0x7f4a7c15u));
+}
+
+// a rock's LOD, by its size in pixels: 0 none (smaller than a couple of pixels, or a stone in the far shadow cascade, whose
+// texels are most of a meter), 1..4 its meshes (see emitRocks()): a grid of 6 x 3, 12 x 5, 24 x 10 and 48 x 20 quads over
+// it, the last two cut into 4 and 16 patches. Picked by the task shader (in tile.numPlants: 3 bits a rock); precise:
+// the depth prepass and the main pass, whose shaders differ, must pick the same (an equal depth test)
+uint rockLod(ivec2 tile, uint idx) {
+  uvec2 state = rockSeed(tile, idx);
+  vec2 u0 = rand2(state);
+  vec2 u1 = rand2(state);
+  vec2 u2 = rand2(state);
+  vec2 u3 = rand2(state);
+  vec2 u4 = rand2(state);
+  vec2 xz = (vec2(tile) + u0) * pc.tileSize;
+  precise float r = mix(0.12, 1.3, u1.x * u1.x * u1.x);
+  precise float d = distance(vec3(xz.x, terrainHeight(xz, 1.0), xz.y), pc.perFrame.cameraPos.xyz);
+  precise float pixels = r / max(d * pc.pixelAngle, 1e-6);
+  if (pixels <= 2.0 || (pc.bladeRange <= 0.0 && r <= 0.5))
+    return 0u;
+  precise float extent = pixels * mix(1.0, u4.x < 0.25 ? 2.0 : 1.5, u2.x); // (its longest axis)
+  return extent < 20.0 ? 1u : extent < 50.0 ? 2u : extent < 120.0 ? 3u : 4u;
+}
+
+// the workgroups of a rock's mesh: the small ones (LOD 1) of a tile share one
+uint rockPatches(uint lod) {
+  return lod == 2u ? 1u : lod == 3u ? 4u : lod == 4u ? 16u : 0u;
 }
 
 )";
@@ -4672,9 +4717,17 @@ void main() {
       vec2 c = o + vec2(0.5 * T);
       uvec2 h = pcg2d(uvec2(tile.tile) * uvec2(2654435761u, 805459861u));
       float rocks = kRockDensity * T * T * rockShare(c, terrainAttrib(c, 0.0));
-      uint numRocks = uint(rocks + float(h.x >> 8u) * (1.0 / 16777216.0));
-      groups += (numRocks + rocksPerGroup() - 1u) / rocksPerGroup();
-      tile.numPlants = numPlants | (numRocks << 16u);
+      uint numRocks = min(uint(rocks + float(h.x >> 8u) * (1.0 / 16777216.0)), 3u);
+      uint lods = 0u;
+      bool small = false;
+      for (uint k = 0u; k < numRocks; k++) {
+        uint lod = rockLod(tile.tile, k);
+        lods |= lod << (3u * k);
+        small = small || lod == 1u;
+        groups += rockPatches(lod);
+      }
+      groups += small ? 1u : 0u;
+      tile.numPlants = numPlants | (lods << 16u);
     }
   }
 
@@ -4723,6 +4776,7 @@ layout (location=5) out float v_Gust[];
 %HASH_FUNC%
 %TERRAIN_FUNC%
 %GRASS_FUNC%
+%ROCK_FUNC%
 
 layout(std430, buffer_reference) buffer GrassCounters {
   uint count[];
@@ -4780,11 +4834,6 @@ void bladeRow(BladeBend b, float t, out vec3 center, out vec3 tangent) {
   float arcH = sin(arcAngle) * t * b.h;
   center = vec3(bendDir.x * arcH, cos(arcAngle) * t * b.h + (waves.z + waves.w) * 0.008 * detailAtten, bendDir.y * arcH);
   tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
-}
-
-vec2 rand2(inout uvec2 state) {
-  state = pcg2d(state ^ uvec2(0x9e3779b9u, 0x85ebca6bu));
-  return vec2(state >> 8u) * (1.0 / 16777216.0);
 }
 
 void plantVertex(uint o, vec3 rel, vec3 N, vec3 color, float height, vec3 cam, mat4 viewProj) {
@@ -4865,6 +4914,9 @@ void emitPlants(GrassTile tile, uint group) {
   float fade = clamp((kept - float(idx)) / max(0.25 * kept, 1.0), 0.0, 1.0) * (1.0 - smoothstep(0.7 * kPlantRange, kPlantRange, d));
   float r = u1.x * total;
   uint type = r < shares.x ? 0u : r < shares.x + shares.y ? 1u : r < shares.x + shares.y + shares.z ? 2u : 3u;
+  // (a forb or a fern: see fernShare())
+  bool fern = type == 3u && r - (shares.x + shares.y + shares.z) <
+                                fernShare(xz, terrainAttrib(xz, 0.0), terrainEco(xz, 0.0).r, pc.perFrame.season);
   bool visible = lane < plantsPerGroup() && idx < (tile.numPlants & 0xffffu) && fade > 0.02;
 
   uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
@@ -4993,6 +5045,54 @@ void emitPlants(GrassTile tile, uint group) {
     plantTriangle(k + 23u, uvec3(v + 28u, v + 30u, v + 31u));
     used = 32u;
     usedTris = 24u;
+  } else if (fern) {
+    // a fern (male fern, lady fern): a shuttlecock of 4 fronds arching up out of its crown and over, each a blade
+    // tapering to its tip, its sides drooping. Its pinnae are cut out in the fragment shader: the coordinates on the
+    // frond in v_Height (along it, 0.5..1) and v_Gust (across it, 1.5..3.5)
+    float len = mix(0.45, 0.9, u2.x) * scale;
+    float wid = len * mix(0.22, 0.3, u2.y);
+    vec3 green = mix(vec3(0.09, 0.20, 0.04), vec3(0.15, 0.26, 0.06), u3.y);
+    green = mix(green, vec3(0.36, 0.20, 0.07), smoothstep(2.7, 3.3, pc.perFrame.season + 0.3 * u3.x)); // (rusty in the fall)
+    for (uint i = 0u; i != 4u; i++) {
+      float a = (float(i) + 0.3 * (fract(float(i) * 0.618 + u2.x) - 0.5)) * 1.5707963 + u3.x * 6.2831853;
+      vec3 out_ = vec3(cos(a), 0.0, sin(a));
+      vec3 across = vec3(-out_.z, 0.0, out_.x);
+      float rise = mix(0.8, 1.4, fract(float(i) * 0.382 + u2.y)); // (how steep it rises out of the crown)
+      float l = len * mix(0.8, 1.1, fract(float(i) * 0.73 + u3.y));
+      vec3 c = green * mix(0.85, 1.1, fract(float(i) * 0.53 + u2.x));
+      uint b = v + 8u * i;
+      for (uint j = 0u; j != 5u; j++) {
+        // (a bare stalk, the blade widest past its middle)
+        float t = j == 0u ? 0.0 : j == 1u ? 0.25 : j == 2u ? 0.55 : j == 3u ? 0.82 : 1.0;
+        vec3 center = root + l * (out_ * (0.75 * t) + up * (rise * t * (1.4 - t)));
+        vec3 tangent = normalize(out_ * 0.75 + up * (rise * (1.4 - 2.0 * t)));
+        vec3 N = normalize(cross(across, tangent));
+        N = N.y < 0.0 ? -N : N;
+        float hw = (j == 1u ? 0.1 : j == 2u ? 0.5 : j == 3u ? 0.32 : 0.0) * wid;
+        float height = 0.5 + 0.5 * t;
+        if (j == 0u || j == 4u) {
+          uint o = j == 0u ? b : b + 7u;
+          plantVertex(o, center, N, c * (j == 0u ? 0.7 : 1.05), height, cam, viewProj);
+          v_Gust[o] = 2.5;
+        } else {
+          uint o = b + 2u * j - 1u;
+          vec3 droop = -N * (0.3 * hw);
+          plantVertex(o, center + across * hw + droop, normalize(N + across * 0.5), c, height, cam, viewProj);
+          plantVertex(o + 1u, center - across * hw + droop, normalize(N - across * 0.5), c, height, cam, viewProj);
+          v_Gust[o] = 3.5;
+          v_Gust[o + 1u] = 1.5;
+        }
+      }
+      uint kb = k + 6u * i;
+      plantTriangle(kb, uvec3(b, b + 1u, b + 2u));
+      plantTriangle(kb + 1u, uvec3(b + 1u, b + 3u, b + 4u));
+      plantTriangle(kb + 2u, uvec3(b + 1u, b + 4u, b + 2u));
+      plantTriangle(kb + 3u, uvec3(b + 3u, b + 5u, b + 6u));
+      plantTriangle(kb + 4u, uvec3(b + 3u, b + 6u, b + 4u));
+      plantTriangle(kb + 5u, uvec3(b + 5u, b + 7u, b + 6u));
+    }
+    used = 32u;
+    usedTris = 24u;
   } else {
     // forbs: broad leaves at different heights up a hidden stem (plantain, sorrel, dock), turned out and up
     float h = mix(0.12, 0.35, u2.x);
@@ -5019,87 +5119,157 @@ void emitPlants(GrassTile tile, uint group) {
     plantTriangle(k + i, uvec3(v));
 }
 
-// a rock: three rings of 6 vertices and a top, jittered. Each rock its own shape: a flat slab, a blocky, angular one or a
-// rounded boulder, stretched, tilted, rough or smooth, its own stone (grey, brownish, dark or pale). The lowest ring hugs
-// the ground below it (sunk into it), the rest is sunk by a third or so; its foot takes the dark of the soil and the
-// litter washed against it (no seam with the ground). The fragment shader adds the grain, cracks, lichen and the moss on
-// its top (v_BendAmount = how mossy). Rocks smaller than a few pixels sink into the ground (no popping)
-void emitRocks(GrassTile tile, uint group) {
-  uint lane = gl_LocalInvocationIndex;
-  uint idx = group * rocksPerGroup() + lane;
-  uvec2 state = pcg2d(uvec2(tile.tile) * uvec2(3266489917u, 668265263u) + uvec2(idx ^ 0x9e3779b9u, idx + 0x7f4a7c15u));
+// a rock (see emitRocks()): its shape, where it lies
+struct Rock {
+  vec3 center;
+  vec3 axes;
+  float yaw;
+  float tilt;
+  float r;
+  vec3 stone;
+  float mossy;
+  uvec2 seed;  // its fracture planes and lumps
+  vec2 cut;    // how deep its fracture planes cut into it (of the ellipsoid's extent there)
+  float soft;  // how rounded their edges
+  vec2 lumps;
+};
+
+Rock rockOf(GrassTile tile, uint idx) {
+  uvec2 state = rockSeed(tile.tile, idx);
   vec2 u0 = rand2(state);
   vec2 u1 = rand2(state);
   vec2 u2 = rand2(state);
   vec2 u3 = rand2(state);
   vec2 u4 = rand2(state);
   vec2 xz = (vec2(tile.tile) + u0) * pc.tileSize;
-  vec3 cam = pc.perFrame.cameraPos.xyz;
   float ground = terrainHeight(xz, 1.0);
-  float r = mix(0.12, 1.3, u1.x * u1.x * u1.x); // (mostly stones, a few boulders)
-  float d = distance(vec3(xz.x, ground, xz.y), cam);
-  float fade = smoothstep(2.0, 5.0, r / max(d * pc.pixelAngle, 1e-6)); // (its size in pixels)
-  // (the far shadow cascade, rocks only: its texels are most of a meter, only the boulders)
-  bool visible = lane < rocksPerGroup() && idx < (tile.numPlants >> 16u) && fade > 0.0 && (pc.bladeRange > 0.0 || r > 0.5);
-
-  uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
-  barrier();
-  uint count = sVisible;
-  SetMeshOutputsEXT(count * kRockVertices, count * kRockTriangles);
-  if (!visible)
-    return;
-
-  mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
-  // the shape: its rings' radii and heights (ring 0 at the ground), its top's height, how rough
+  Rock k;
+  k.r = mix(0.12, 1.3, u1.x * u1.x * u1.x); // (mostly stones, a few boulders)
+  float d = distance(vec3(xz.x, ground, xz.y), pc.perFrame.cameraPos.xyz);
+  float fade = smoothstep(2.0, 5.0, k.r / max(d * pc.pixelAngle, 1e-6)); // (its size in pixels)
+  // a flat slab, a blocky, angular one or a rounded boulder
   float kind = u4.x;
   bool slab = kind < 0.25, block = kind >= 0.25 && kind < 0.5;
-  vec2 ring1 = slab ? vec2(1.0, 0.6) : block ? vec2(1.02, 0.55) : vec2(0.92, 0.38);
-  vec2 ring2 = slab ? vec2(0.85, 0.95) : block ? vec2(0.85, 0.97) : vec2(mix(0.45, 0.7, u4.y), 0.8);
   float rough = slab ? 0.2 : block ? mix(0.25, 0.45, u4.y) : mix(0.1, 0.3, u4.y);
   float tall = slab ? mix(0.25, 0.45, u2.y) : block ? mix(0.8, 1.3, u2.y) : mix(0.6, 1.0, u2.y);
-  vec3 axes = r * vec3(mix(1.0, slab ? 2.0 : 1.5, u2.x), tall, mix(0.7, 1.0, u3.x));
-  float sink = mix(1.05 * axes.y, r * mix(0.1, 0.3, u3.y), fade);
-  vec3 center = vec3(xz.x, ground - sink, xz.y);
-  float yaw = u1.y * 6.2831853;
+  k.cut = slab ? vec2(0.66, 0.9) : block ? vec2(0.58, 0.84) : vec2(0.72, 0.95);
+  // (the ellipsoid larger: cut down, the rock is about as large as r)
+  k.axes = k.r * vec3(mix(1.0, slab ? 2.0 : 1.5, u2.x), tall, mix(0.7, 1.0, u3.x)) * (2.0 / (k.cut.x + k.cut.y));
+  k.soft = slab ? 0.035 : block ? 0.025 : 0.06;
+  k.lumps = vec2(0.12, 0.04) + rough * vec2(0.3, 0.1);
+  float sink = mix(1.05 * k.axes.y, k.r * mix(0.1, 0.3, u3.y), fade);
+  k.center = vec3(xz.x, ground - sink, xz.y);
+  k.yaw = u1.y * 6.2831853;
   // tilted (heaved by the frost, fallen): around a horizontal axis
-  float tilt = (slab ? 0.35 : 0.2) * (u4.y - 0.5) * 2.0;
-  vec3 tiltAxis = vec3(cos(yaw + 1.3), 0.0, sin(yaw + 1.3));
-  vec3 stone = u3.x < 0.4 ? vec3(0.37, 0.36, 0.34) : u3.x < 0.65 ? vec3(0.40, 0.35, 0.29) : u3.x < 0.85 ? vec3(0.25, 0.25, 0.24) :
-               vec3(0.52, 0.50, 0.46);
-  stone *= mix(0.85, 1.1, u2.x);
-  float mossy = smoothstep(0.2, 0.9, u3.y + 0.3 * u2.y);
-  vec3 foot = vec3(0.11, 0.12, 0.07);
-  uint v = slot * kRockVertices;
-  uint k = slot * kRockTriangles;
-  for (uint i = 0u; i != 19u; i++) {
-    vec2 j = rand2(state) - 0.5;
-    uint ringIdx = i / 6u;
-    vec2 ring = ringIdx == 0u ? vec2(1.0, 0.0) : ringIdx == 1u ? ring1 : ringIdx == 2u ? ring2 : vec2(0.0, 1.0);
-    float offset = ringIdx == 1u ? 0.5 : 0.0;
-    float a = yaw + (float(i % 6u) + offset + 0.3 * j.x) * (6.2831853 / 6.0);
-    vec3 local = vec3(cos(a) * axes.x, 0.0, sin(a) * axes.z) * ring.x * (1.0 + 2.0 * rough * j.y);
-    local.y = ring.y * axes.y * (1.0 + rough * j.x);
-    local.xz = i == 18u ? 0.3 * j * axes.xz : local.xz;
-    vec3 n = normalize(vec3(local.x / (axes.x * axes.x), (local.y - 0.3 * axes.y) / (axes.y * axes.y), local.z / (axes.z * axes.z)));
-    n = normalize(n + (0.3 + rough) * vec3(j.x, 0.3 * j.y, j.y)); // (facets)
-    // the tilt (Rodrigues)
-    local = local * cos(tilt) + cross(tiltAxis, local) * sin(tilt) + tiltAxis * dot(tiltAxis, local) * (1.0 - cos(tilt));
-    n = n * cos(tilt) + cross(tiltAxis, n) * sin(tilt) + tiltAxis * dot(tiltAxis, n) * (1.0 - cos(tilt));
-    vec3 p = center + local;
-    if (i < 6u)
-      p.y = terrainHeight(p.xz, 1.0) - 0.1 * r;
-    vec3 color = stone * mix(0.9, 1.1, j.x + 0.5);
-    color = i < 6u ? mix(color, foot, 0.7) : color;
-    plantVertex(v + i, p - cam, n, color, 2.0, cam, viewProj); // (2: solid, see the fragment shader)
-    v_BendAmount[v + i] = mossy;
+  k.tilt = (slab ? 0.35 : 0.2) * (u4.y - 0.5) * 2.0;
+  k.stone = u3.x < 0.4 ? vec3(0.37, 0.36, 0.34) : u3.x < 0.65 ? vec3(0.40, 0.35, 0.29) : u3.x < 0.85 ? vec3(0.25, 0.25, 0.24) :
+            vec3(0.52, 0.50, 0.46);
+  k.stone *= mix(0.85, 1.1, u2.x);
+  k.mossy = smoothstep(0.2, 0.9, u3.y + 0.3 * u2.y);
+  k.seed = state;
+  return k;
+}
+
+// a rock's surface along the direction d (its own frame, y up): an ellipsoid cut by 8 fracture planes (two across its top,
+// six around it), their edges rounded off by the weather (a smooth minimum of the distances along d), lumpy, lopsided
+vec3 rockPoint(Rock k, vec3 d) {
+  float rE = inversesqrt(dot(d * d, 1.0 / (k.axes * k.axes)));
+  float sum = 1.0; // (the ellipsoid's own: 1 over itself)
+  for (uint i = 0u; i != 8u; i++) {
+    uvec2 h = pcg2d(k.seed + uvec2(i * 2654435761u, i * 40503u));
+    vec2 u = vec2(h >> 8u) * (1.0 / 16777216.0);
+    float a = (float(i) + 0.8 * u.x) * (6.2831853 / 6.0);
+    vec3 n = i < 2u ? normalize(vec3(2.0 * u.x - 1.0, 1.5, 2.0 * u.y - 1.0)) : normalize(vec3(cos(a), mix(-0.3, 0.9, u.y), sin(a)));
+    float cosNd = dot(n, d);
+    float depth = length(k.axes * n) * mix(k.cut.x, k.cut.y, float(h.x & 255u) * (1.0 / 255.0)); // (the plane's distance)
+    if (cosNd > 0.02)
+      sum += exp(min((1.0 - depth / (cosNd * rE)) / k.soft, 40.0));
   }
-  for (uint i = 0u; i != 6u; i++) {
-    uint i1 = (i + 1u) % 6u;
-    plantTriangle(k + i, uvec3(v + i, v + i1, v + 6u + i));
-    plantTriangle(k + 6u + i, uvec3(v + 6u + i, v + i1, v + 6u + i1));
-    plantTriangle(k + 12u + i, uvec3(v + 6u + i, v + 12u + i1, v + 12u + i));
-    plantTriangle(k + 18u + i, uvec3(v + 6u + i, v + 6u + i1, v + 12u + i1));
-    plantTriangle(k + 24u + i, uvec3(v + 12u + i, v + 12u + i1, v + 18u));
+  vec3 o = vec3(k.seed.x & 255u, k.seed.y & 255u, (k.seed.x >> 8u) & 255u);
+  float lumps = k.lumps.x * (rockNoise(d * 1.3 + o) - 0.5) + k.lumps.y * (rockNoise(d * 3.7 + o) - 0.5);
+  return d * (rE * (1.0 - k.soft * log(sum)) * (1.0 + lumps));
+}
+
+vec3 rockTurn(Rock k, vec3 v) {
+  v = vec3(v.x * cos(k.yaw) - v.z * sin(k.yaw), v.y, v.x * sin(k.yaw) + v.z * cos(k.yaw));
+  vec3 axis = vec3(cos(k.yaw + 1.3), 0.0, sin(k.yaw + 1.3));
+  return v * cos(k.tilt) + cross(axis, v) * sin(k.tilt) + axis * dot(axis, v) * (1.0 - cos(k.tilt)); // (Rodrigues)
+}
+
+// the rocks of a tile (see rockShare(), rockLod()): each its own shape (rockPoint(): a flat slab, a blocky, angular one or a
+// rounded boulder, stretched, tilted, rough or smooth), the same surface at every LOD, its normals its own (no facets),
+// its own stone (grey, brownish, dark or pale). Its mesh: a grid around it, by rows from below the ground up to its top;
+// the near ones cut into patches, a workgroup each, the small ones of a tile share one. The lowest row hugs the ground
+// below it (sunk into it), the rest is sunk by a third or so; its foot takes the dark of the soil and the litter washed
+// against it (no seam with the ground). The fragment shader adds the grain, cracks, lichen and the moss on its top
+// (v_BendAmount = how mossy). Rocks smaller than a few pixels sink into the ground (no popping)
+void emitRocks(GrassTile tile, uint group) {
+  uint lods = tile.numPlants >> 16u;
+  // this workgroup's rocks (a bit each) and part: the small ones first, then the patches of the others
+  bool small = false;
+  for (uint i = 0u; i != 3u; i++)
+    small = small || ((lods >> (3u * i)) & 7u) == 1u;
+  uint mask = 0u;
+  uint lod = 1u;
+  uint part = 0u;
+  uint g = group - (small ? 1u : 0u);
+  for (uint i = 0u; i != 3u; i++) {
+    uint l = (lods >> (3u * i)) & 7u;
+    uint n = rockPatches(l);
+    if (small && group == 0u)
+      mask |= l == 1u ? 1u << i : 0u;
+    else if (mask == 0u && g < n) {
+      mask = 1u << i;
+      lod = l;
+      part = g;
+    } else if (mask == 0u)
+      g -= n;
+  }
+  // the grid: segments x rows over the rock, cut into patches of cols x rows (at most 77 vertices and 120 triangles)
+  uint segs = lod == 1u ? 6u : lod == 2u ? 12u : lod == 3u ? 24u : 48u;
+  uint rows = lod == 1u ? 3u : lod == 2u ? 5u : lod == 3u ? 10u : 20u;
+  uint cols = lod == 2u ? 12u : 6u;
+  uint patchRows = min(rows, 10u);
+  uint col0 = (part % (segs / cols)) * cols;
+  uint row0 = (part / (segs / cols)) * patchRows;
+  uint numVerts = (cols + 1u) * (patchRows + 1u);
+  uint numTris = 2u * cols * patchRows;
+  uint numRocks = bitCount(mask);
+  SetMeshOutputsEXT(numRocks * numVerts, numRocks * numTris);
+
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
+  vec3 foot = vec3(0.11, 0.12, 0.07);
+  for (uint v = gl_LocalInvocationIndex; v < numRocks * numVerts; v += GRASS_MESH_THREADS) {
+    uint item = v / numVerts;
+    uint rest = mask;
+    for (uint i = 0u; i != item; i++)
+      rest &= rest - 1u;
+    Rock k = rockOf(tile, uint(findLSB(rest)));
+    uint col = col0 + (v % numVerts) % (cols + 1u);
+    uint row = row0 + (v % numVerts) / (cols + 1u);
+    float e = mix(-0.45, 1.5707963, float(row) / float(rows));
+    float a = float(col % segs) * (6.2831853 / float(segs));
+    vec3 d = row == rows ? vec3(0.0, 1.0, 0.0) : vec3(cos(e) * cos(a), sin(e), cos(e) * sin(a));
+    vec3 p0 = rockPoint(k, d);
+    // the normal: the surface a little to either side
+    vec3 t1 = normalize(cross(d, abs(d.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0)));
+    vec3 t2 = cross(d, t1);
+    vec3 n = cross(rockPoint(k, normalize(d + 0.005 * t1)) - p0, rockPoint(k, normalize(d + 0.005 * t2)) - p0);
+    n = normalize(dot(n, d) < 0.0 ? -n : n);
+    vec3 p = k.center + rockTurn(k, p0);
+    float ground = terrainHeight(p.xz, 1.0);
+    p.y = row == 0u ? ground - 0.1 * k.r : p.y;
+    vec3 color = k.stone * mix(0.9, 1.1, rockNoise(d * 3.0 + vec3(k.seed & 255u, 7u)));
+    color = mix(color, foot, 0.7 * (1.0 - smoothstep(0.0, 0.15 * k.r, p.y - ground)));
+    plantVertex(v, p - cam, rockTurn(k, n), color, 2.0, cam, viewProj); // (2: solid, see the fragment shader)
+    v_BendAmount[v] = k.mossy;
+  }
+  for (uint t = gl_LocalInvocationIndex; t < numRocks * numTris; t += GRASS_MESH_THREADS) {
+    uint cell = (t % numTris) >> 1u;
+    uint v = (t / numTris) * numVerts + (cell / cols) * (cols + 1u) + cell % cols;
+    uint w = v + cols + 1u;
+    plantTriangle(t, (t & 1u) == 0u ? uvec3(v, v + 1u, w + 1u) : uvec3(v, w + 1u, w));
   }
 }
 
@@ -5421,6 +5591,44 @@ void main() {
 }
 )";
 
+// Shared GLSL: the rocks' noise (injected as %ROCK_FUNC%; the grass's mesh and fragment shaders)
+const char* codeRockFunc = R"(
+// a lattice point's hash [0..1]: integer (exact: a float hash rounds differently from the cells on either side of a corner
+// once the compiler fuses its multiply-adds, and the noise breaks along the lattice)
+float rockHash(vec3 p) {
+  uvec3 v = uvec3(ivec3(p)) * 1664525u + 1013904223u; // (pcg3d, Jarzynski and Olano 2020)
+  v.x += v.y * v.z;
+  v.y += v.z * v.x;
+  v.z += v.x * v.y;
+  v ^= v >> 16u;
+  v.x += v.y * v.z;
+  return float(v.x >> 8u) * (1.0 / 16777216.0);
+}
+
+// value noise [0..1]
+float rockNoise(vec3 p) {
+  vec3 i = floor(p);
+  vec3 f = fract(p);
+  f = f * f * (3.0 - 2.0 * f);
+  const vec2 o = vec2(0.0, 1.0);
+  return mix(mix(mix(rockHash(i), rockHash(i + o.yxx), f.x), mix(rockHash(i + o.xyx), rockHash(i + o.yyx), f.x), f.y),
+             mix(mix(rockHash(i + o.xxy), rockHash(i + o.yxy), f.x), mix(rockHash(i + o.xyy), rockHash(i + o.yyy), f.x), f.y), f.z);
+}
+)";
+
+// Shared GLSL: a fern's pinnae (injected as %FERN_FUNC%; the grass's fragment shaders)
+const char* codeFernFunc = R"(
+// a fern's frond (see emitPlants()): cut into pinnae alternating along the rachis, slanting towards its tip, each narrowing
+// to its own tip. along [0..1], x = across [-1..1] (the rachis at 0); 1 between two pinnae (cut out), 0 on them. None
+// once they are smaller than a couple of pixels: the frond stays whole (no shimmer)
+float fernGap(float along, float x) {
+  float s = along * 18.0 - abs(x) * 1.6 + (x > 0.0 ? 0.5 : 0.0);
+  float f = abs(fract(s) - 0.5) * 2.0; // (0 in the middle of a pinna, 1 between two)
+  float halfW = 0.92 * (1.0 - 0.6 * abs(x));
+  return step(halfW, f) * step(0.06, abs(x)) * (1.0 - step(0.35, fwidth(s)));
+}
+)";
+
 // Grass fragment shader
 const char* codeGrassFS = R"(
 layout (location=0) in vec3 v_Color;
@@ -5439,22 +5647,8 @@ layout(push_constant) uniform constants {
 
 %SHADOW_FUNC%
 %AERIAL_FUNC%
-
-float rockHash(vec3 p) {
-  p = fract(p * 0.1031);
-  p += dot(p, p.zyx + 31.32);
-  return fract((p.x + p.y) * p.z);
-}
-
-// value noise [0..1]
-float rockNoise(vec3 p) {
-  vec3 i = floor(p);
-  vec3 f = fract(p);
-  f = f * f * (3.0 - 2.0 * f);
-  const vec2 o = vec2(0.0, 1.0);
-  return mix(mix(mix(rockHash(i), rockHash(i + o.yxx), f.x), mix(rockHash(i + o.xyx), rockHash(i + o.yyx), f.x), f.y),
-             mix(mix(rockHash(i + o.xxy), rockHash(i + o.yxy), f.x), mix(rockHash(i + o.xyy), rockHash(i + o.yyy), f.x), f.y), f.z);
-}
+%FERN_FUNC%
+%ROCK_FUNC%
 
 // a rock's surface (see emitRocks()): the grain and the bumps of the stone, its cracks, the crusts of lichen and the moss
 // on its top. Bumped from the screen-space derivatives of the relief (Mikkelsen 2010, "Bump Mapping Unparametrized
@@ -5496,9 +5690,14 @@ void main() {
   bool solid = v_Height > 1.5; // a rock (see emitRocks()): opaque, no blades around it
   N = solid ? N : normalize(N - 2.0 * (1.0 - smoothstep(30.0, 40.0, dist)) * min(dot(N, V), 0.0) * V);
   vec3 albedo = solid ? rockSurface(v_Color, v_BendAmount, dist, N) : v_Color;
+  // a fern's frond (see emitPlants()): the gaps between its pinnae are cut out in the depth prepass (see fernGap(); the
+  // equal depth test leaves them to what is behind); its rachis darker
+  bool fern = v_Gust > 1.25;
+  if (fern)
+    albedo *= mix(0.7, 1.0, smoothstep(0.03, 0.07, abs(v_Gust - 2.5)));
   // the wind's sheen: a gust bends the blades over, turning their flat, waxy sides up to the sky and the sun, out of the
   // canopy's shade: the waves of lighter, silkier grass that run over a meadow (Ghost of Tsushima)
-  float comb = v_Gust;
+  float comb = fern ? 0.0 : v_Gust;
   N = normalize(mix(N, vec3(0.0, 1.0, 0.0), 0.5 * comb));
   float NdotL = dot(N, L);
   vec3 a = wetAlbedo(linearAlbedo(albedo), pc.perFrame.wetness, 0.2) * (1.0 + 0.2 * comb);
@@ -5533,8 +5732,8 @@ void main() {
   vec3 R = reflect(-V, N);
   float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyVisibility(v_WorldPos, 4.0);
   // (the sun's highlights on swaying blades thinner than a few pixels twinkle: rougher, gone by 15 m)
-  float roughness = wetRoughness(solid ? 0.85 : mix(0.5, 0.75, smoothstep(4.0, 25.0, dist)), pc.perFrame.wetness);
-  float sheen = 1.0 - smoothstep(5.0, 15.0, dist);
+  float roughness = wetRoughness(solid || fern ? 0.85 : mix(0.5, 0.75, smoothstep(4.0, 25.0, dist)), pc.perFrame.wetness);
+  float sheen = (1.0 - smoothstep(5.0, 15.0, dist)) * (fern ? 0.3 : 1.0); // (a fern's fronds: matte, not waxy)
   vec3 color = crevice * (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
                E * specularGGX(N, V, L, roughness, 0.04) * sheen + skySpecular(N, V, roughness, 0.04, 1.0) * specGap;
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
@@ -5544,6 +5743,17 @@ void main() {
 // Depth only (the shadow maps, the depth prepass): an empty fragment shader
 const char* codeDepthOnlyFS = R"(
 void main() {}
+)";
+
+// Depth only for the grass: the gaps between a fern's pinnae cut out (see fernGap()); the blades, plants and rocks whole
+const char* codeGrassDepthFS = R"(
+layout (location=1) in float v_Height;
+layout (location=5) in float v_Gust;
+%FERN_FUNC%
+void main() {
+  if (v_Gust > 1.25 && fernGap(clamp(v_Height * 2.0 - 1.0, 0.0, 1.0), clamp(v_Gust - 2.5, -1.0, 1.0)) > 0.5)
+    discard;
+}
 )";
 
 // Light shafts: a mist near the ground (densest at the ground under the camera, thinning with height) scatters the

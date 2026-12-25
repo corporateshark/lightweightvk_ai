@@ -212,6 +212,8 @@ VULKAN_APP_MAIN {
         {"%AERIAL_FUNC%", codeAerialFunc},
         {"%LANDSCAPE_FUNC%", codeLandscapeFunc},
         {"%GRASS_FUNC%", codeGrassFunc},
+        {"%FERN_FUNC%", codeFernFunc},
+        {"%ROCK_FUNC%", codeRockFunc},
         {"%GRASS_PC%", codeGrassPC},
         {"%OCCLUSION_FUNC%", codeOcclusionFunc},
         {"%STEM_PC%", codeStemPC},
@@ -985,6 +987,8 @@ VULKAN_APP_MAIN {
       createShaderVariant(kGrassMeshDepth, codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass depth (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassFrag = createShader(codeGrassFS, lvk::Stage_Frag, "Shader Module: grass (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smDepthOnlyFrag = createShader(codeDepthOnlyFS, lvk::Stage_Frag, "Shader Module: depth only (frag)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassDepthFrag =
+      createShader(codeGrassDepthFS, lvk::Stage_Frag, "Shader Module: grass depth (frag)");
 
   // Tree shader modules
   lvk::Holder<lvk::ShaderModuleHandle> smStemTask = createShader(codeStemTask, lvk::Stage_Task, "Shader Module: stem (task)");
@@ -1163,7 +1167,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowGrass = ctx->createRenderPipeline({
       .smTask = smGrassTaskDepth,
       .smMesh = smGrassMeshDepth,
-      .smFrag = smDepthOnlyFrag,
+      .smFrag = smGrassDepthFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: shadow grass",
@@ -1183,7 +1187,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthGrass = ctx->createRenderPipeline({
       .smTask = smGrassTaskDepth,
       .smMesh = smGrassMeshDepth,
-      .smFrag = smDepthOnlyFrag,
+      .smFrag = smGrassDepthFrag,
       .depthFormat = lvk::Format_Z_F32,
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
