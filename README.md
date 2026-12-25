@@ -38,6 +38,9 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 - Filip Strugar, ["Continuous Distance-Dependent Level of Detail for Rendering Heightmaps"](https://doi.org/10.1080/2151237X.2009.10129287), Journal of Graphics, GPU, and Game Tools 2009 – the terrain LOD (CDLOD)
 - Keith Beven and Michael Kirkby, ["A physically based, variable contributing area model of basin hydrology"](https://doi.org/10.1080/02626667909491834), Hydrological Sciences Bulletin 1979 – the topographic wetness index
 - Paul Quinn, Keith Beven, Pierre Chevallier and Olivier Planchon, ["The prediction of hillslope flow paths for distributed hydrological modelling using digital terrain models"](https://doi.org/10.1002/hyp.3360050106), Hydrological Processes 1991 – the multiple-flow-direction accumulation
+- Clay John, ["Eroded Terrain Noise"](https://www.shadertoy.com/view/MtGcWh), Shadertoy – the gullies carved into the slopes
+- Inigo Quilez, ["Gradient Noise Derivatives"](https://iquilezles.org/articles/gradientnoise/) and ["Value Noise Derivatives"](https://iquilezles.org/articles/morenoise/) – the noise with analytic derivatives and the derivative-damped fBm of the terrain
+- Morten S. Mikkelsen, ["Practical Real-Time Hex-Tiling"](https://jcgt.org/published/0011/03/05/), JCGT 2022 – the rock detail on the steep faces
 
 ### Atmosphere and sun
 
@@ -81,6 +84,8 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 - Ravi Ramamoorthi and Pat Hanrahan, ["An Efficient Representation for Irradiance Environment Maps"](https://doi.org/10.1145/383259.383317), SIGGRAPH 2001 – the sky light as spherical harmonics
 - Tae-Yong Kim and Ulrich Neumann, ["Opacity Shadow Maps"](https://doi.org/10.2312/EGWR/EGWR01/177-182), Eurographics Workshop on Rendering 2001 – the crowns' self-shadowing
 - Ned Greene, Michael Kass and Gavin Miller, ["Hierarchical Z-Buffer Visibility"](https://doi.org/10.1145/166117.166147), SIGGRAPH 1993 – the Hi-Z occlusion culling
+- Randima Fernando, ["Percentage-Closer Soft Shadows"](https://doi.org/10.1145/1187112.1187153), SIGGRAPH 2005 Sketches – the soft shadows and the sunflecks under the crowns
+- Morten S. Mikkelsen, ["Bump Mapping Unparametrized Surfaces on the GPU"](https://doi.org/10.1080/2151237X.2010.10390651), Journal of Graphics, GPU, and Game Tools 2010 – the bumps of the rocks
 
 ### Vegetation optics
 
