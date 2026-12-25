@@ -1031,6 +1031,11 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::TextureHandle> texSkyVisibilityFar =
       createStorageTexture({kTerrainLightSizeFar, kTerrainLightSizeFar}, lvk::Format_R_UN8, "Texture: sky visibility (far)");
   vec3 terrainShadowSun(0.0f); // the sun direction of the terrain shadows
+  // a slowly moving sun (a fly-by's sunset) redraws them a band of rows a frame (all at once they take ~15 ms): towards
+  // terrainShadowNext, band terrainShadowBand of kTerrainShadowBands next (-1: none under way)
+  constexpr uint32_t kTerrainShadowBands = 16;
+  vec3 terrainShadowNext(0.0f);
+  int terrainShadowBand = -1;
   bool skyVisibilityReady = false;
   const ComputeProgram pipelineBloom = createComputeProgram(codeBloomCompute, "Pipeline: bloom");
   const ComputeProgram pipelineExposure = createComputeProgram(codeExposureCompute, "Pipeline: exposure");
@@ -1851,7 +1856,8 @@ VULKAN_APP_MAIN {
     vec3 pos[4]; // Bezier control points of the camera
     vec3 target[4]; // and of the point it looks at
     vec2 fov; // degrees, at the start and at the end of the shot
-    float sunElevation; // the sun stays put during a shot (a moving sun marches the terrain shadows every frame)
+    float sunElevation; // at the start; the sun stays put during a shot (a moving sun marches the terrain shadows every
+                        // frame) unless it sets (sunSet)
     float sunAzimuth;
     vec2 season;
     vec2 clouds; // coverage
@@ -1865,6 +1871,7 @@ VULKAN_APP_MAIN {
     float stormStart = -1.0f, stormLength = 0.0f, stormRain = 0.0f, stormEnd = FLT_MAX;
     float lightningAt = -1.0f;
     float mist = 0.0003f; // the ground mist (1/m): the light shafts
+    float sunSet = 0.0f; // degrees the sun sinks over the shot (as fast all along)
   };
   std::vector<FlybyShot> flybyShots;
   {
@@ -1911,6 +1918,18 @@ VULKAN_APP_MAIN {
             .mist = 0.0f},
            line(above(a, 5.0f), above(b, 4.0f)),
            line(at(peak + toValley * 3000.0f, 0.55f * summit.y), at(peak + toValley * 3000.0f, 0.45f * summit.y)));
+    }
+    // the lone tree: on the hill behind the summit, the old tree against an ocean of mountain ridges while the sun sinks
+    // behind them; a slow push in from down the slope, drifting aside, the light shafts slanting through its crown
+    {
+      const float heading = glm::radians(-177.5f), pitch = glm::radians(4.7f);
+      const vec3 dir(sinf(heading) * cosf(pitch), sinf(pitch), cosf(heading) * cosf(pitch));
+      const vec3 fwd = glm::normalize(vec3(dir.x, 0.0f, dir.z)), right(-fwd.z, 0.0f, fwd.x);
+      const vec3 b(1761.0f, 1271.0f, 5242.0f), a = b - fwd * 9.0f - right * 4.0f - vec3(0.0f, 1.0f, 0.0f);
+      shot({.name = "Lone Tree", .duration = 18.0f, .fov = {46.0f, 44.0f}, .sunElevation = 3.5f, .sunAzimuth = -179.0f,
+            .season = {2.0f, 2.0f}, .clouds = {0.4f, 0.4f}, .haze = 6.0f, .wind = 0.4f, .ev = 0.2f, .clearance = 3.0f,
+            .mist = 0.0006f, .sunSet = 4.5f},
+           line(a, b), line(a + dir * 3000.0f, b + dir * 3000.0f));
     }
     // the storm: a slow flight over the wet meadows towards the low sun in a gap of the mountains; a front's deck rolls
     // over at once, it pours and the far mountains light up with lightning; then it passes, the sun on the wet valley
@@ -2790,7 +2809,7 @@ VULKAN_APP_MAIN {
       pos.y = std::max(pos.y, groundHeight(pos.x, pos.z) + shot.clearance);
       app.positioner_.lookAt(pos, bezier(shot.target), vec3(0.0f, 1.0f, 0.0f));
       fovDeg = glm::mix(shot.fov.x, shot.fov.y, u);
-      sunElevation = shot.sunElevation;
+      sunElevation = shot.sunElevation - shot.sunSet * x;
       sunAzimuth = shot.sunAzimuth;
       season = glm::mix(shot.season.x, shot.season.y, x);
       animateSeasons = false;
@@ -3483,14 +3502,27 @@ VULKAN_APP_MAIN {
     }
     markPass("Forest");
 
-    // 3a. Light on the landscape: the sky visibility once, the terrain shadows whenever the sun moves
-    if (!skyVisibilityReady || terrainShadowSun != lightDir) {
-      const vec2 sunH = glm::length(vec2(lightDir.x, lightDir.z)) > 1e-4f ? glm::normalize(vec2(lightDir.x, lightDir.z)) : vec2(1.0f, 0.0f);
-      const float tanElevation = lightDir.y / std::max(glm::length(vec2(lightDir.x, lightDir.z)), 1e-4f);
+    // 3a. Light on the landscape: the sky visibility once, the terrain shadows whenever the sun moves: a sun that drifts
+    // (less than half a degree from them) a band a frame, one that jumps all at once (band kTerrainShadowBands)
+    {
+      const float kDrift = cosf(glm::radians(0.5f));
+      if (terrainShadowBand < 0 && terrainShadowSun != lightDir) {
+        terrainShadowNext = lightDir;
+        terrainShadowBand = glm::dot(terrainShadowSun, lightDir) > kDrift ? 0 : (int)kTerrainShadowBands;
+      } else if (terrainShadowBand >= 0 && glm::dot(terrainShadowNext, lightDir) < kDrift) {
+        terrainShadowNext = lightDir;
+        terrainShadowBand = (int)kTerrainShadowBands;
+      }
+    }
+    if (!skyVisibilityReady || terrainShadowBand >= 0) {
+      const vec3 sun = terrainShadowNext;
+      const vec2 sunH = glm::length(vec2(sun.x, sun.z)) > 1e-4f ? glm::normalize(vec2(sun.x, sun.z)) : vec2(1.0f, 0.0f);
+      const float tanElevation = sun.y / std::max(glm::length(vec2(sun.x, sun.z)), 1e-4f);
       struct {
         vec4 sun;
         uint32_t texHeight, texHeightFar, samp, texOut, size;
         float extent;
+        uint32_t firstRow;
       } pc = {
           .sun = vec4(sunH, tanElevation, terrainMaxHeight),
           .texHeight = texHeight.index(),
@@ -3498,12 +3530,13 @@ VULKAN_APP_MAIN {
           .samp = terrainSampler.index(),
       };
       lvk::TextureHandle heights[] = {texHeight, texHeightFar};
-      auto dispatch = [&](lvk::TextureHandle out, uint32_t size, float extent) {
+      auto dispatch = [&](lvk::TextureHandle out, uint32_t size, float extent, uint32_t firstRow = 0, uint32_t rows = 0) {
         pc.texOut = out.index();
         pc.size = size;
         pc.extent = extent;
+        pc.firstRow = firstRow;
         buffer.cmdPushConstants(pc);
-        buffer.cmdDispatch(numGroups(size, size, 16), {.sampledImages = heights, .storageImages = {out}});
+        buffer.cmdDispatch(numGroups(size, rows ? rows : size, 16), {.sampledImages = heights, .storageImages = {out}});
       };
       if (!skyVisibilityReady) {
         buffer.cmdBindComputePipeline(pipelineSkyVisibility);
@@ -3511,11 +3544,20 @@ VULKAN_APP_MAIN {
         dispatch(texSkyVisibilityFar, kTerrainLightSizeFar, kFarHalf);
         skyVisibilityReady = true;
       }
-      if (terrainShadowSun != lightDir) {
+      if (terrainShadowBand >= 0) {
+        const bool all = terrainShadowBand == (int)kTerrainShadowBands;
+        const uint32_t first = all ? 0 : terrainShadowBand, count = all ? kTerrainShadowBands : 1;
+        auto rows = [&](lvk::TextureHandle out, uint32_t size, float extent) {
+          dispatch(out, size, extent, first * size / kTerrainShadowBands, count * size / kTerrainShadowBands);
+        };
         buffer.cmdBindComputePipeline(pipelineTerrainShadow);
-        dispatch(texTerrainShadow, kTerrainLightSize, kWorldHalf);
-        dispatch(texTerrainShadowFar, kTerrainLightSizeFar, kFarHalf);
-        terrainShadowSun = lightDir;
+        rows(texTerrainShadow, kTerrainLightSize, kWorldHalf);
+        rows(texTerrainShadowFar, kTerrainLightSizeFar, kFarHalf);
+        terrainShadowBand = all ? (int)kTerrainShadowBands : terrainShadowBand + 1;
+        if (terrainShadowBand == (int)kTerrainShadowBands) {
+          terrainShadowBand = -1;
+          terrainShadowSun = terrainShadowNext;
+        }
       }
     }
     markPass("Terrain light");

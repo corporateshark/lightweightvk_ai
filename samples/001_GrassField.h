@@ -3439,6 +3439,7 @@ layout(push_constant) uniform constants {
   uint texOut;
   uint size;
   float extent; // the map covers [-extent, extent]^2
+  uint firstRow; // the dispatch covers the rows from this one
 } pc;
 
 %CONSTS%
@@ -3450,7 +3451,7 @@ float coarseHeight(vec2 p, float footprint) {
 }
 
 void main() {
-  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy) + ivec2(0, pc.firstRow);
   if (xy.x >= int(pc.size) || xy.y >= int(pc.size))
     return;
   float texel = 2.0 * pc.extent / float(pc.size);
