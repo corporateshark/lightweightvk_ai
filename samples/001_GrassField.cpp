@@ -79,18 +79,99 @@
 
 #include "001_GrassField.h"
 
+#include <filesystem>
+
+// a whole binary file; empty if there is none
+static std::vector<uint8_t> readBinaryFile(const std::string& fileName) {
+  std::vector<uint8_t> data;
+  if (FILE* f = fopen(fileName.c_str(), "rb")) {
+    fseek(f, 0, SEEK_END);
+    const long size = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    data.resize(size > 0 ? size_t(size) : 0);
+    if (fread(data.data(), 1, data.size(), f) != data.size())
+      data.clear();
+    fclose(f);
+  }
+  return data;
+}
+
 VULKAN_APP_MAIN {
+  // the pipeline cache (next to the executable): the driver compiles the pipelines on the first run only; saved at exit
+  const std::string pipelineCacheFile = (std::filesystem::path(argv[0]).parent_path() / "001_GrassField.pipelines").string();
+  const std::vector<uint8_t> pipelineCache = readBinaryFile(pipelineCacheFile);
   const VulkanAppConfig cfg{
       .width = -90,
       .height = -90,
       .resizable = true,
       .initialCameraPos = vec3(0.0f, 2.2f, 11.0f),
       .initialCameraTarget = vec3(0.0f, 2.0f, 0.0f),
-      .contextConfig = {.enableFragmentShadingRate = true}, // the impostors in the shadow map (see drawImpostors())
+      .contextConfig =
+          {
+              .pipelineCacheData = pipelineCache.data(),
+              .pipelineCacheDataSize = pipelineCache.size(),
+              .enableFragmentShadingRate = true, // the impostors in the shadow map (see drawImpostors())
+          },
   };
   VULKAN_APP_DECLARE(app, cfg);
 
   lvk::IContext* ctx = app.ctx_.get();
+
+  // the loading screen (in place of VulkanApp's "Loading..."): what is being done and a progress bar. The bar advances by
+  // the expected time of each step (as measured on an RTX 3070 Ti); the first frame compiles the pipelines unless they
+  // are in the cache (and bakes the impostors)
+  const float loadFirstFrame = pipelineCache.empty() ? 5.0f : 0.4f;
+  struct {
+    float done = 0.0f;
+    float total = 11.6f; // (seconds: the steps below)
+    const char* stage = "";
+    double lastDraw = -1.0;
+  } loading;
+  loading.total += loadFirstFrame;
+  auto drawLoading = [&](bool force) {
+    const double now = glfwGetTime();
+    if (!force && now - loading.lastDraw < 1.0 / 30.0)
+      return;
+    loading.lastDraw = now;
+    glfwPollEvents(); // (the window keeps responding)
+    int width = 0, height = 0;
+    glfwGetFramebufferSize(app.window_, &width, &height);
+    if (!width || !height)
+      return;
+    const lvk::Framebuffer framebuffer = {.color = {{.texture = ctx->getCurrentSwapchainTexture()}}};
+    lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+    app.imgui_->beginFrame(framebuffer);
+    ImDrawList* draw = ImGui::GetForegroundDrawList();
+    const ImVec2 size = ImGui::GetIO().DisplaySize;
+    const float unit = std::min(size.x, size.y);
+    const float progress = std::min(loading.done / loading.total, 1.0f);
+    // "Loading...", the bar below it, the stage and the percentage below the bar
+    ImGui::PushFont(nullptr, unit / 16.0f);
+    const ImVec2 title = ImGui::CalcTextSize("Loading...");
+    draw->AddText(ImVec2(0.5f * (size.x - title.x), 0.5f * size.y - title.y - 0.03f * unit), IM_COL32_WHITE, "Loading...");
+    ImGui::PopFont();
+    const ImVec2 bar0(0.5f * size.x - 0.4f * unit, 0.5f * size.y), bar1(0.5f * size.x + 0.4f * unit, 0.5f * size.y + 0.012f * unit);
+    draw->AddRectFilled(bar0, bar1, IM_COL32(255, 255, 255, 40), 0.006f * unit);
+    draw->AddRectFilled(bar0, ImVec2(bar0.x + (bar1.x - bar0.x) * progress, bar1.y), IM_COL32(255, 255, 255, 220), 0.006f * unit);
+    char text[128];
+    snprintf(text, sizeof(text), "%s  %d%%", loading.stage, int(100.0f * progress));
+    ImGui::PushFont(nullptr, unit / 36.0f);
+    draw->AddText(ImVec2(bar0.x, bar1.y + 0.02f * unit), IM_COL32(255, 255, 255, 170), text);
+    ImGui::PopFont();
+    buffer.cmdBeginRendering({.color = {{.loadOp = lvk::LoadOp_Clear, .clearColor = {0.0f, 0.0f, 0.0f, 1.0f}}}}, framebuffer);
+    app.imgui_->endFrame(buffer);
+    buffer.cmdEndRendering();
+    ctx->submit(buffer, framebuffer.color[0].texture);
+  };
+  // a new stage of the loading; a step of it done, which takes about this long (seconds)
+  auto loadingStage = [&](const char* stage) {
+    loading.stage = stage;
+    drawLoading(true);
+  };
+  auto loadingStep = [&](float seconds) {
+    loading.done += seconds;
+    drawLoading(false);
+  };
 
   // command line: --camera-preset <n> --camera-offset <x> <y> <z> --season <0..4> --sun <elevation> <azimuth> --exposure <e>
   // --clouds <coverage 0..1> --no-clouds --rain <0..1> --weather <s> --lightning <s> --flyby [--flyby-time <seconds>]
@@ -243,11 +324,13 @@ VULKAN_APP_MAIN {
   };
   auto createShader = [&](const char* src, lvk::ShaderStage stage, const char* debugName) {
     const std::string code = buildShader(src);
+    loadingStep(0.06f);
     return ctx->createShaderModule({code.c_str(), stage, debugName});
   };
   // the same shader with preprocessor definitions in front of it
   auto createShaderVariant = [&](const char* defines, const char* src, lvk::ShaderStage stage, const char* debugName) {
     const std::string code = std::string(defines) + buildShader(src);
+    loadingStep(0.06f);
     return ctx->createShaderModule({code.c_str(), stage, debugName});
   };
   // debugName: "Pipeline: <name>", a string literal (the pipeline keeps it until it is created)
@@ -278,6 +361,7 @@ VULKAN_APP_MAIN {
     });
   };
 
+  loadingStage("Generating the terrain");
   // Terrain: generate the heightmaps and attributes on the GPU, then read the heights back for the CPU
   auto createTerrainTexture = [ctx](uint32_t size, lvk::Format format, const char* debugName) {
     return ctx->createTexture({
@@ -355,6 +439,7 @@ VULKAN_APP_MAIN {
         buffer.cmdDispatch(numGroups(kMacroSize, kMacroSize, 16), {.storageImages = images});
       }
       ctx->wait(ctx->submit(buffer));
+      loadingStep(0.04f);
     }
     const lvk::TextureHandle macro = texMacro[kErosionSteps & 1];
     const double tErosion = glfwGetTime();
@@ -395,6 +480,7 @@ VULKAN_APP_MAIN {
     ctx->download(texHeight, {.dimensions = {kHeightmapSize, kHeightmapSize, 1}}, heightfield.nearH.data());
     ctx->download(texHeightFar, {.dimensions = {kFarHeightmapSize, kFarHeightmapSize, 1}}, heightfield.farH.data());
 
+    loadingStep(0.2f);
     // 3. hydrology on the CPU: where the water gathers (both maps in parallel)
     constexpr uint32_t kWetnessSize = 1024;
     std::vector<uint8_t> wetNear, wetFar;
@@ -417,6 +503,7 @@ VULKAN_APP_MAIN {
       });
     }
 
+    loadingStep(0.15f);
     // 4. attributes and ecology, mipmaps and the static atmosphere LUTs
     lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
     for (uint32_t i = 0; i != 2; i++) {
@@ -464,6 +551,7 @@ VULKAN_APP_MAIN {
   auto groundHeight = [&heightfield](float x, float z) { return heightfield.height(x, z); };
   const float terrainMaxHeight = quadtree.minMax[kTerrainLevels - 1][0].y + 1.0f;
 
+  loadingStage("Growing the trees");
   // Generate trees
   std::vector<TreeSegment> treeSegments;
   std::vector<TreeLeaf> treeLeaves;
@@ -508,6 +596,7 @@ VULKAN_APP_MAIN {
 
     std::vector<TreeSegment> segmentsByLevel[kMaxStemLevels];
     for (uint32_t t = 0; t != positions.size(); t++) {
+      loadingStep(0.01f);
       float roll = dist01(treeRng);
       int id = 0;
       while (id < Species_Count - 1 && roll >= speciesWeights[id]) {
@@ -588,6 +677,7 @@ VULKAN_APP_MAIN {
         TreeBuilder(oldLeaves, (uint32_t)treeInfos.size(), treeRng, scratchSegments, scratchLeaves).build(vec3(0.0f));
       }
       protoExtinction[p] = computeCanopyAO(segmentsByLevel, segStart, treeLeaves, leafStart);
+      loadingStep(giant ? 1.2f : 0.03f); // (the giants take most of the time)
       treeInfos.push_back({
           .base = vec4(0.0f, 0.0f, 0.0f, float(protoSpecies[p])),
           .params = vec4((dist01(treeRng) - 0.5f) * 0.25f, sp.evergreen ? 1.0f : 0.0f, float(sp.lobes), sp.lobeDepth),
@@ -735,6 +825,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::BufferHandle> bufLeafClusters =
       createDeviceBuffer(leafClusters.size() * sizeof(LeafCluster), leafClusters.data(), "Buffer: leaf clusters");
 
+  loadingStage("Planting the forest");
   // Forest: tree instances, draw ranges, per-frame counters and indirect draws, prototypes and their impostor atlases
   std::vector<TreeInstance> initialInstances(kNumTreeInstances);
   initialInstances[kIdentityInstance] = {
@@ -967,6 +1058,7 @@ VULKAN_APP_MAIN {
       .debugName = "Texture: white 1x1",
   });
 
+  loadingStage("Compiling the shaders");
   // Shader modules
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainVert = createShader(codeTerrainVS, lvk::Stage_Vert, "Shader Module: terrain (vert)");
   lvk::Holder<lvk::ShaderModuleHandle> smTerrainFrag = createShader(codeTerrainFS, lvk::Stage_Frag, "Shader Module: terrain (frag)");
@@ -1063,6 +1155,7 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::BufferHandle> bufSkyLight = createDeviceBuffer(sizeof(initialSkyLight), initialSkyLight, "Buffer: sky light");
   bool exposureReset = true;
 
+  loadingStage("Generating the clouds");
   // Clouds: the noise volumes (generated once), the cloud shadow map around the camera, the clouds seen by the camera at
   // half resolution (new samples and the accumulated history, recreated on resize)
   constexpr uint32_t kCloudShapeSize = 128, kCloudDetailSize = 32, kCloudShadowSize = 512;
@@ -1122,6 +1215,7 @@ VULKAN_APP_MAIN {
   mat4 prevViewProjRel(1.0f);
   vec3 prevCameraPos(0.0f);
 
+  loadingStage("Compiling the shaders");
   lvk::Holder<lvk::RenderPipelineHandle> pipelineTerrain = ctx->createRenderPipeline({
       .topology = lvk::Topology_Triangle,
       .smVert = smTerrainVert,
@@ -2669,6 +2763,7 @@ VULKAN_APP_MAIN {
     }
   };
 
+  loadingStage(pipelineCache.empty() ? "Compiling the pipelines (the first run only)" : "Baking the impostors");
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
     LVK_PROFILER_FUNCTION();
     if (g_recordToggle) {
@@ -4294,6 +4389,21 @@ VULKAN_APP_MAIN {
   });
   // the window closed while recording: a shorter but playable video
   stopRecording();
+
+  // the pipelines compiled in this run into the cache (written aside first: a file cut short would be worse than none)
+  if (const size_t size = ctx->getPipelineCacheData(nullptr, 0); size && size != pipelineCache.size()) {
+    std::vector<uint8_t> data(size);
+    data.resize(ctx->getPipelineCacheData(data.data(), size));
+    const std::string tmpFile = pipelineCacheFile + ".tmp";
+    if (FILE* f = fopen(tmpFile.c_str(), "wb")) {
+      const bool isWritten = fwrite(data.data(), 1, data.size(), f) == data.size();
+      fclose(f);
+      std::error_code ec;
+      if (isWritten)
+        std::filesystem::rename(tmpFile, pipelineCacheFile, ec);
+      LLOGL("Pipeline cache: %zu bytes saved to %s\n", data.size(), isWritten && !ec ? pipelineCacheFile.c_str() : "nowhere");
+    }
+  }
 
   VULKAN_APP_EXIT();
 }
