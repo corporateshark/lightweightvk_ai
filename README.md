@@ -1,6 +1,5 @@
 A collection of samples for the [LightweightVK](https://github.com/corporateshark/lightweightvk) library, vibe-coded with [Claude](https://claude.ai/).
 
-
 https://github.com/user-attachments/assets/16fa48d6-aac3-484d-b060-54d5430e1863
 
 https://github.com/user-attachments/assets/ff36aaff-cdba-4485-ab07-0b44410c5b08
@@ -16,12 +15,12 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 
 ### Trees
 
-- Kuth et al., ["Real-Time GPU Tree Generation"](https://doi.org/10.2312/hpg.20251168), HPG 2025 – the tree generator, the stem tubes, the procedural bark, the Bezier leaves, the seasons, the wind animation and the leaf LOD
+- Kuth et al., ["Real-Time GPU Tree Generation"](https://doi.org/10.2312/hpg.20251168), HPG 2025 – the tree generator, the stem tubes, the procedural bark, the Bézier leaves, the seasons, the wind animation and the leaf LOD
 - Jason Weber and Joseph Penn, ["Creation and Rendering of Realistic Trees"](https://doi.org/10.1145/218380.218427), SIGGRAPH 1995 – the stem levels, the clones and the trunk lobes
 - Charles Loop and Jim Blinn, ["Resolution Independent Curve Rendering using Programmable Graphics Hardware"](https://doi.org/10.1145/1073204.1073303), ACM TOG (SIGGRAPH 2005) – the leaf outlines
 - [treegen-native](https://github.com/SamG-Coder/treegen-native) (SamG-Coder) – the branch collars and the healed scars of lost branches
 - NVIDIA, ["Into the Woods: Bringing Animated Forests to Real-Time Path Tracing"](https://github.com/NVIDIA-RTX/Whitepapers/tree/main/blogs_demos/forest_blog) – the block culling in the forest compute
-- Mattias Widmark, ["Terrain in Battlefield 3: A Modern, Complete and Scalable System"](https://www.ea.com/frostbite/news/terrain-in-battlefield-3-a-modern-complete-and-scalable-system), GDC 2012 – the bushes as a sparse, far-reaching decoration level
+- Mattias Widmark, ["Terrain in Battlefield 3: A Modern, Complete and Scalable System"](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/gdc12-terrain-in-battlefield3.pdf), GDC 2012 – the bushes as a sparse, far-reaching decoration level
 
 ### Grass
 
@@ -53,7 +52,7 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 
 - Andrew Schneider and Nathan Vos, ["The Real-time Volumetric Cloudscapes of Horizon: Zero Dawn"](https://www.guerrilla-games.com/read/the-real-time-volumetric-cloudscapes-of-horizon-zero-dawn), SIGGRAPH 2015 (Advances in Real-Time Rendering in Games) – the cloud density, the Perlin-Worley noise
 - Andrew Schneider, ["Nubis, Evolved: Real-Time Volumetric Clouds for Skies, Environments, and VFX"](https://www.guerrilla-games.com/read/nubis-evolved), SIGGRAPH 2022 (Advances in Real-Time Rendering in Games) – the storm clouds
-- Sébastien Hillaire, ["Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite"](https://www.ea.com/frostbite/news/physically-based-sky-atmosphere-and-cloud-rendering), SIGGRAPH 2016 (Physically Based Shading in Theory and Practice) – the cloud density and the energy-conserving integration
+- Sébastien Hillaire, ["Physically Based Sky, Atmosphere and Cloud Rendering in Frostbite"](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/s2016_pbs_frostbite_sky_clouds.pdf), SIGGRAPH 2016 (Physically Based Shading in Theory and Practice) – the cloud density and the energy-conserving integration
 - Fabian Bauer, ["Creating the Atmospheric World of Red Dead Redemption 2: A Complete and Integrated Solution"](https://advances.realtimerendering.com/s2019/index.htm), SIGGRAPH 2019 (Advances in Real-Time Rendering in Games) – the cirrus layer
 - Bouthors et al., ["Interactive multiple anisotropic scattering in clouds"](https://doi.org/10.1145/1342250.1342277), I3D 2008 – the light diffused through the rain's deck
 - Louis G. Henyey and Jesse L. Greenstein, ["Diffuse radiation in the Galaxy"](https://doi.org/10.1086/144246), The Astrophysical Journal 1941 – the clouds' phase function
@@ -79,7 +78,7 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 - Eric Heitz, ["Understanding the Masking-Shadowing Function in Microfacet-Based BRDFs"](https://jcgt.org/published/0003/02/03/), JCGT 2014 – the height-correlated Smith visibility
 - Christophe Schlick, ["An Inexpensive BRDF Model for Physically-based Rendering"](https://doi.org/10.1111/1467-8659.1330233), Computer Graphics Forum (Eurographics 1994) – the Fresnel term
 - Brian Karis, ["Physically Based Shading on Mobile"](https://www.unrealengine.com/en-US/blog/physically-based-shading-on-mobile), 2014 – the environment BRDF
-- Sébastien Lagarde and Charles de Rousiers, ["Moving Frostbite to Physically Based Rendering"](https://www.ea.com/frostbite/news/moving-frostbite-to-pb), SIGGRAPH 2014 (Physically Based Shading in Theory and Practice) – the specular occlusion
+- Sébastien Lagarde and Charles de Rousiers, ["Moving Frostbite to Physically Based Rendering"](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/course-notes-moving-frostbite-to-pbr-v32.pdf), SIGGRAPH 2014 (Physically Based Shading in Theory and Practice) – the specular occlusion
 - Jimenez et al., ["Practical Real-Time Strategies for Accurate Indirect Occlusion"](https://research.activision.com/publications/archives/practical-real-time-strategies-for-accurate-indirect-occlusion), SIGGRAPH 2016 (Physically Based Shading in Theory and Practice) – the multi-bounce ambient occlusion
 - Ravi Ramamoorthi and Pat Hanrahan, ["An Efficient Representation for Irradiance Environment Maps"](https://doi.org/10.1145/383259.383317), SIGGRAPH 2001 – the sky light as spherical harmonics
 - Tae-Yong Kim and Ulrich Neumann, ["Opacity Shadow Maps"](https://doi.org/10.2312/EGWR/EGWR01/177-182), Eurographics Workshop on Rendering 2001 – the crowns' self-shadowing
@@ -105,4 +104,8 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 ### Assets and libraries
 
 - [cgltf](https://github.com/jkuhlmann/cgltf) (Johannes Kuhlmann) – the glTF loader
+- [Dear ImGui](https://github.com/ocornut/imgui) (Omar Cornut) – the UI and the loading screen
+- [ImPlot](https://github.com/epezent/implot) (Evan Pezent) – the timing graphs
+- [Taskflow](https://github.com/taskflow/taskflow) (Tsung-Wei Huang, Dian-Lun Lin, Chun-Xun Lin and Yibo Lin, ["Taskflow: A Lightweight Parallel and Heterogeneous Task Graph Computing System"](https://doi.org/10.1109/TPDS.2021.3104255), IEEE TPDS 2022) – the parallel loading: the crowns' occlusion and the shader compilation
+- [Open Sans](https://fonts.google.com/specimen/Open+Sans) (Steve Matteson, SIL Open Font License) – the UI font
 - [Zuujis free game assets](https://github.com/zuujis-cc0/free-game-assets-aircraft) (CC0) – the Cessna 208 Caravan in the fly-by
