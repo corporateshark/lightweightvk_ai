@@ -340,11 +340,10 @@ float softShadow(uint tex, vec3 uvw, vec2 dzduv) {
     blockers += dot(below, vec4(1.0));
     depthSum += dot(below, d);
   }
-  // the whole search region lit, or in the shadow (under a crown): no penumbra to filter
+  // the whole search region lit: no penumbra to filter (all in the shadow it is filtered still: the sparse search misses
+  // small sunflecks, which would turn black in blocks of the map's texels)
   if (blockers == 0.0)
     return 1.0;
-  if (blockers == 32.0)
-    return 0.0;
   float above = max(uvw.z - depthSum / blockers, 0.0) * metersPerDepth;
   float radius = clamp(max(above * kSunAngularRadius * texelsPerMeter, footprint), 1.0, searchTexels);
   // the filter: 16 comparisons over a disk as wide as the penumbra
@@ -1237,7 +1236,9 @@ float grassDensity(vec2 p, vec4 attr) {
     density = mix(density, 1.0 - smoothstep(0.12, 0.34, slope + 0.12 * (attr.b - 0.5) - 0.25 * (attr.r * 2.0 - 1.0)), kept);
     forest = mix(forest, attr.g, kept);
   }
-  return density * (1.0 - 0.7 * forest) * clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
+  // under a closed canopy thinner grass: a sparse cover, denser patches of it in the lighter spots
+  float glades = 0.15 + 0.35 * smoothstep(0.3, 0.75, noised(p * 0.05 + vec2(11.3, 4.7)).x + 0.35 * noised(p * 0.3).x);
+  return density * mix(1.0, glades, forest) * clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
 }
 
 // the meadow's plants among the blades (see emitPlants() in the grass mesh shader): wildflowers and broad-leaved herbs,
@@ -1834,6 +1835,69 @@ layout(push_constant) uniform constants {
 %SHADOW_FUNC%
 %AERIAL_FUNC%
 
+// the litter of the forest floor up close: last year's leaves lying over each other (a leaf in each cell of a grid, a
+// pointed oval turned at random; the topmost covers the others) and the twigs fallen among them. x = the leaf's shade
+// [0..1], y = the shadow along its edge (it lies on the others), z = a twig
+vec3 forestLitter(vec2 p) {
+  vec2 c = p / 0.07;
+  ivec2 i = ivec2(floor(c));
+  vec2 f = fract(c);
+  float top = -1.0, tone = 0.5, edge = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      uvec2 h = pcg2d(uvec2(i + ivec2(x, y)));
+      vec4 r = vec4(h.x & 0xffffu, h.x >> 16u, h.y & 0xffffu, h.y >> 16u) * (1.0 / 65535.0);
+      vec2 o = vec2(x, y) + r.xy - f; // from here to the leaf's base, in cells
+      float a = r.z * 6.2831853;
+      vec2 d = vec2(cos(a), sin(a));
+      float len = 0.8 + 0.4 * r.w;
+      float t = dot(o, d) / len;
+      float inside = 0.3 * len * (1.0 - t * t) - abs(dot(o, vec2(-d.y, d.x)));
+      if (abs(t) < 1.0 && inside > 0.0 && r.w > top) {
+        top = r.w;
+        tone = fract(r.z * 7.31 + r.w * 3.17);
+        edge = 1.0 - smoothstep(0.0, 0.08, inside);
+      }
+    }
+  }
+  // twigs: in some of the cells of a coarser grid, a straight stick through it
+  vec2 c2 = p / 0.5;
+  ivec2 i2 = ivec2(floor(c2));
+  float twig = 0.0;
+  for (int y = -1; y <= 1; y++) {
+    for (int x = -1; x <= 1; x++) {
+      uvec2 h = pcg2d(uvec2(i2 + ivec2(x, y)) + 7919u);
+      vec4 r = vec4(h.x & 0xffffu, h.x >> 16u, h.y & 0xffffu, h.y >> 16u) * (1.0 / 65535.0);
+      if (r.w > 0.4)
+        continue;
+      vec2 o = c2 - (vec2(i2 + ivec2(x, y)) + r.xy);
+      float a = r.z * 6.2831853;
+      vec2 d = vec2(cos(a), sin(a));
+      float along = clamp(dot(o, d), -0.6, 0.6);
+      float dist = length(o - d * along) * 0.5; // (m)
+      twig = max(twig, 1.0 - smoothstep(0.003, 0.006 + 0.004 * r.w, dist));
+    }
+  }
+  return vec3(top < 0.0 ? 0.5 : tone, top < 0.0 ? 0.0 : edge, twig);
+}
+
+// the forest floor's relief below the heightmap: the litter heaped up and hollowed out, clods and roots; a few octaves of
+// value noise, each gone once its cells are a few pixels. x = height (m), yz = its gradient
+vec3 litterRelief(vec2 p, float footprint) {
+  vec3 r = vec3(0.0);
+  float freq = 1.7, amp = 0.04;
+  for (int i = 0; i != 4; i++) {
+    float fade = 1.0 - smoothstep(0.12, 0.45, footprint * freq);
+    if (fade <= 0.0)
+      break;
+    vec3 n = noised(p * freq + vec2(5.3, 17.1) * float(i + 1));
+    r += amp * fade * vec3(n.x, n.yz * freq);
+    freq *= 2.6;
+    amp *= 0.5;
+  }
+  return r;
+}
+
 // triplanar gradient of a few value noise octaves: rugged rock detail far below the heightmap resolution
 vec3 rockBump(vec3 p, vec3 N, float footprint) {
   vec3 w = pow(abs(N), vec3(4.0));
@@ -2220,9 +2284,35 @@ void main() {
   edge *= mix(smoothstep(0.15, 0.6, footprint), 1.0, kept);
   float shrubs = edge > 0.0 ? edge * smoothstep(0.35, 0.75, patchNoise(xz + vec2(41.0, 9.0), 0.08, 3, footprint)) : 0.0;
   meadow = mix(meadow, vec3(0.13, 0.17, 0.05), 0.8 * shrubs);
-  // under the trees: litter and shade
+  // under the trees, the forest floor: last year's leaves (browns, greyer where they rot), bare soil in patches, moss in
+  // the damp hollows; up close the leaves of the litter and the twigs (see forestLitter()). In the distance, under the
+  // canopy's shade, it reads dark and warm
   float crowns = noised(xz * 0.22).x * (1.0 - smoothstep(1.0, 4.0, footprint));
-  vec3 forestFloor = mix(vec3(0.07, 0.10, 0.04), vec3(0.11, 0.12, 0.06), 0.5 + 0.3 * n0 + 0.3 * crowns);
+  float nLitter = noised(xz * 0.9 + vec2(3.1, 8.7)).x * fineFade;
+  vec3 forestFloor = mix(vec3(0.13, 0.10, 0.07), vec3(0.23, 0.17, 0.11), clamp(0.5 + 0.35 * n0 + 0.3 * crowns + 0.3 * nLitter, 0.0, 1.0));
+  forestFloor = mix(forestFloor, vec3(0.19, 0.17, 0.15), 0.35 * smoothstep(0.0, 0.6, nMid + 0.3 * wet));
+  float soilPatch = smoothstep(0.25, 0.6, noised(xz * 0.13 + vec2(7.3, 1.9)).x + 2.0 * slope);
+  forestFloor = mix(forestFloor, vec3(0.12, 0.09, 0.06), 0.6 * soilPatch);
+  float mossPatch = smoothstep(0.2, 0.75, wet + 0.35 * noised(xz * 0.09 + vec2(2.7, 5.3)).x - 0.6 * curvature + 0.15 * crowns);
+  forestFloor = mix(forestFloor, mix(vec3(0.11, 0.15, 0.05), vec3(0.17, 0.21, 0.07), 0.5 + 0.5 * n1), 0.75 * mossPatch);
+  // its relief: lit unevenly, darker in the hollows (where the heightmap is too coarse for it, see the bump below)
+  vec3 relief = forest > 0.0 ? litterRelief(xz, footprint) : vec3(0.0);
+  forestFloor *= 0.72 + 0.56 * clamp(0.5 + relief.x * 12.0, 0.0, 1.0);
+  vec2 litterTilt = vec2(0.0);
+  float litterFade = 1.0 - smoothstep(0.006, 0.02, footprint);
+  if (litterFade > 0.0 && forest > 0.0) {
+    vec3 litter = forestLitter(xz);
+    float t = litter.x * litter.x; // (mostly the dark brown ones, a few ochre, some grey and rotting)
+    vec3 leafColor = mix(mix(vec3(0.09, 0.07, 0.045), vec3(0.24, 0.17, 0.09), smoothstep(0.0, 0.6, t)), vec3(0.34, 0.24, 0.11),
+                         smoothstep(0.6, 1.0, t));
+    leafColor = mix(leafColor, vec3(0.20, 0.18, 0.15), 0.4 * step(0.8, fract(litter.x * 9.7)) + 0.15 * nLitter);
+    // each leaf tilted on the others: they catch the light each its own way
+    litterTilt = (vec2(fract(litter.x * 13.7), fract(litter.x * 7.3)) - 0.5) * 0.5 * litterFade * (1.0 - mossPatch);
+    vec3 close = mix(forestFloor, leafColor * (1.0 - 0.12 * litter.y) * (0.72 + 0.56 * clamp(0.5 + relief.x * 12.0, 0.0, 1.0)),
+                     (1.0 - 0.8 * mossPatch) * (1.0 - 0.7 * soilPatch));
+    close = mix(close, vec3(0.16, 0.12, 0.08), litter.z * (1.0 - 0.5 * mossPatch));
+    forestFloor = mix(forestFloor, close, litterFade);
+  }
   vec3 alpine = mix(vec3(0.24, 0.25, 0.15), vec3(0.34, 0.31, 0.25), 0.5 + 0.5 * n0);
   float strata = noised(vec2(h * 0.05 + 3.0 * n0, xz.x * 0.002)).x * (1.0 - smoothstep(0.5, 2.0, footprint));
   // (weathered: darkened by lichen, soil and the water running down, not the pale stone of a fresh break)
@@ -2282,6 +2372,7 @@ void main() {
   N = normalize(N - rockAmount * detail.yzw - turf * fine.yzw +
                 (rockBumpAmount > 0.0 ? rockBumpAmount * rockBump(surf, N, footprint) : vec3(0.0)) +
                 (bumpAmount > 0.0 ? bumpAmount * meadowBump(xz, N, footprint) : vec3(0.0)) -
+                (1.0 - rockAmount) * forest * vec3(relief.y + litterTilt.x, 0.0, relief.z + litterTilt.y) -
                 (1.0 - rockAmount) * meadowShare * vec3(tussockGrad.x, 0.0, tussockGrad.y));
 
   // snow: seasonal cover everywhere plus the snow line on the mountains; it slides off steep rock
@@ -6493,7 +6584,38 @@ vec4 barkSocket(vec2 t, float slant, float stretch, bool eye) {
   return vec4(core, wound, rim, 0.41 * rim - 0.22 * wound - 0.1 * core);
 }
 
+// furrowed bark (oak, maple, apple): the furrows follow the zero lines of a noise stretched along the stem, so they
+// wander, join and split as on an old oak; the ridges between them are flat-topped (V-shaped furrows) and broken across
+// by cracks in places. spacing: furrows per bark cell around, stretch: how much longer than wide the ridges' meshes are,
+// cross: how deep the cracks across them go, sharp: the width of the furrows' slopes (in the noise's units)
+vec3 barkFurrows(vec2 p, float period, float spacing, float stretch, float cross, float sharp) {
+  // the furrows wander around the stem: the domain warped around it, the Jacobian for the derivatives
+  vec3 wv = pnoiseBark(p + vec2(0.0, 31.7), period, vec2(0.3, 0.05) * spacing);
+  float a = 0.25 / spacing;
+  vec3 n = pnoiseBark(vec2(p.x + a * wv.x, p.y), period, vec2(spacing, spacing / stretch));
+  vec2 g = vec2(n.y * (1.0 + a * wv.y), n.y * a * wv.z + n.z);
+  vec3 ridge = smoothstepD(0.0, sharp, vec3(abs(n.x), sign(n.x) * g));
+  // the cracks across the ridges: the zero lines of a noise stretched around, where a slower noise lets them
+  vec3 c = pnoiseBark(p + vec2(0.0, 3.7), period, vec2(0.45 * spacing, 1.4 * spacing));
+  vec3 crack = smoothstepD(0.0, 0.1, vec3(abs(c.x), sign(c.x) * c.yz));
+  vec3 where = smoothstepD(-0.4, 0.2, pnoiseBark(p + vec2(0.0, 9.1), period, vec2(0.35, 0.15)));
+  float k = cross * where.x;
+  float across = 1.0 - k * (1.0 - crack.x);
+  vec2 dAcross = -cross * where.yz * (1.0 - crack.x) + k * crack.yz;
+  return vec3(ridge.x * across, ridge.yz * across + ridge.x * dAcross);
+}
+
 vec3 barkHeight(vec2 p, float period, uint species) {
+  if (species != 2u && species != 3u) {
+    // oak: deep furrows between long, blocky ridges; maple: shallow, narrow, long strips; apple: short scaly blocks
+    vec3 f = species == 0u ? barkFurrows(p, period, 0.9, 7.0, 0.8, 0.3)
+             : species == 1u ? barkFurrows(p, period, 1.3, 9.0, 0.5, 0.22)
+                             : barkFurrows(p, period, 0.9, 1.8, 0.9, 0.3);
+    vec3 rough = pfbmD(p * vec2(4.0, 2.0), period * 4.0) * vec3(1.0, 4.0, 2.0);
+    // the ridges' tops rougher than the furrows' walls
+    float relief = 0.75 + 0.5 * rough.x;
+    return saturateD(vec3(f.x * relief + 0.08 * rough.x, f.yz * relief + 0.5 * f.x * rough.yz + 0.08 * rough.yz));
+  }
   if (species == 2u) {
     // birch: smooth white papery bark with dark lenticels, horizontal dashes a few centimeters long, and black patches
     // where the papery layer cracked and peeled (rough, a decimeter or two across, ragged)
@@ -6534,7 +6656,7 @@ void main() {
 
   uint species = v_Species;
   float cellSize = species == 0u ? 0.06 : species == 2u ? 0.09 : species == 3u ? 0.035 : 0.05;
-  float bumpDepth = species == 0u ? 0.010 : species == 2u ? 0.002 : 0.006;
+  float bumpDepth = species == 0u ? 0.022 : species == 2u ? 0.002 : species == 1u ? 0.005 : 0.008;
   float period = max(3.0, round(6.2831853 * v_StemRadius / cellSize));
   vec2 p = vec2(v_BarkUV.x * period, v_BarkUV.y / cellSize);
 
@@ -6588,11 +6710,22 @@ void main() {
 
   vec3 plate, crevice;
   if (species == 0u)      { plate = vec3(0.42, 0.36, 0.29); crevice = vec3(0.13, 0.10, 0.08); }
-  else if (species == 1u) { plate = vec3(0.37, 0.34, 0.30); crevice = vec3(0.17, 0.15, 0.12); } // grey-brown
+  else if (species == 1u) { plate = vec3(0.43, 0.41, 0.38); crevice = vec3(0.24, 0.22, 0.19); } // grey
   else if (species == 2u) { plate = vec3(0.79, 0.77, 0.72); crevice = vec3(0.10, 0.09, 0.09); } // ~0.55 linear
   else if (species == 3u) { plate = vec3(0.38, 0.24, 0.16); crevice = vec3(0.14, 0.08, 0.06); }
   else                    { plate = vec3(0.40, 0.33, 0.27); crevice = vec3(0.17, 0.13, 0.10); }
+  // each tree a little lighter or darker, warmer or greyer
+  vec2 treeRnd = hash22(floor(v_Frame.xy * 1000.0) + 0.5); // (the tree's own rotation: v_Sphere is relative to the camera)
+  plate *= mix(vec3(0.85), vec3(1.12, 1.08, 1.02), treeRnd.x);
+  crevice *= mix(0.8, 1.15, treeRnd.y);
   vec3 albedo = mix(crevice, plate, h);
+  if (species != 2u && species != 3u) {
+    // the ridges' tops weathered grey, the furrows' depths darker still; crusts of pale grey-green lichen on the ridges
+    albedo = mix(albedo, vec3(0.46, 0.45, 0.42) * (0.9 + 0.2 * treeRnd.y), 0.45 * smoothstep(0.75, 1.0, h));
+    albedo *= mix(0.7, 1.0, smoothstep(0.0, 0.3, h));
+    float lichen = smoothstep(0.15, 0.5, pnoise(p * vec2(0.18, 0.12), max(1.0, round(period * 0.18))) + 0.25 * pnoise(p * 0.9, max(1.0, round(period * 0.9))));
+    albedo = mix(albedo, mix(vec3(0.55, 0.58, 0.50), vec3(0.58, 0.60, 0.36), treeRnd.x), 0.7 * lichen * smoothstep(0.4, 0.8, h));
+  }
   if (species == 2u)
     albedo = mix(albedo, vec3(0.07, 0.06, 0.06), 0.9 * max(max(socket.x, socket.y), 0.8 * socket.z));
   else
@@ -6604,9 +6737,15 @@ void main() {
     albedo = mix(albedo, mix(vec3(0.10, 0.09, 0.08), vec3(0.32, 0.30, 0.27), h), base);
     albedo = mix(albedo, vec3(0.28, 0.18, 0.13), 1.0 - smoothstep(0.004, 0.012, v_StemRadius));
   } else if (species != 3u) {
-    // moss on the lower trunk, in the crevices
-    float moss = (1.0 - smoothstep(0.0, 1.4, v_HeightAboveBase)) * smoothstep(-0.1, 0.4, pnoise(p * 0.25, max(1.0, round(period * 0.25)))) * (1.0 - h * 0.6);
-    albedo = mix(albedo, vec3(0.16, 0.24, 0.06), clamp(moss, 0.0, 1.0) * 0.8);
+    // moss on the lower trunk, in the crevices, higher up on the shady (north, +z) side
+    float north = smoothstep(-0.4, 0.7, normalize(v_Normal).z);
+    float mossLine = mix(0.6, 3.0, north) * (0.7 + 0.6 * treeRnd.y);
+    float moss = (1.0 - smoothstep(0.0, mossLine, v_HeightAboveBase)) *
+                 smoothstep(-0.2, 0.35, pnoise(p * 0.25, max(1.0, round(period * 0.25))) + 0.3 * north) * (1.0 - h * 0.5);
+    albedo = mix(albedo, mix(vec3(0.14, 0.21, 0.05), vec3(0.24, 0.29, 0.09), treeRnd.x), clamp(moss, 0.0, 1.0) * 0.85);
+    // the foot of the trunk: darker, splashed with soil
+    float foot = 1.0 - smoothstep(0.0, 0.45 + 0.3 * pnoise(p * 0.3, max(1.0, round(period * 0.3))), v_HeightAboveBase);
+    albedo = mix(albedo, albedo * vec3(0.55, 0.48, 0.40), foot);
   }
 
   // snow settles on upward-facing parts
@@ -6632,7 +6771,10 @@ void main() {
     crown = v_Crown.w != 0u
                 ? mix(crownSunlight(v_Crown, v_Sphere, v_Frame.xyz, v_WorldPos - pc.perFrame.cameraPos.xyz, crownPath), 1.0, wNear)
                             : mix(crownSunStatistics(crownAO), 1.0, w);
-  vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords, crownPath + 0.5) * crown * canopySunlight(laiAbove, w);
+  // a normal offset: the side of the round trunk that the sun grazes does not shadow itself in steps of the map's texels
+  vec3 Ng = normalize(v_Normal);
+  vec4 shadowCoords = v_ShadowCoords + pc.perFrame.light * vec4(Ng * (0.02 + 0.06 * (1.0 - clamp(dot(Ng, L), 0.0, 1.0))), 0.0);
+  vec3 E = sunIrradiance(v_WorldPos) * shadow(shadowCoords, crownPath + 0.5) * crown * canopySunlight(laiAbove, w);
   float ao = sampleSSAO() * crownAO * skyVisibility(v_WorldPos) * exp(-0.8 * laiAbove);
   vec3 a = wetAlbedo(linearAlbedo(albedo), pc.perFrame.wetness * (1.0 - snowCover), 0.8); // wet bark turns dark
   float roughness = wetRoughness(mix(0.8, 0.5, snowCover), pc.perFrame.wetness * (1.0 - snowCover));
@@ -6919,6 +7061,14 @@ bool leafVertices(uint i, uint instIndex, vec2 weights, uint leafIndex) {
   float cv = fract(leaf.rnd * 13.17);
   if (leaf.kind == 0u) {
     color = seasonalLeafColor(species, S, cv);
+    // no two leaves alike, no two trees alike: each leaf lighter or darker, some bluer; the shade leaves deep in a crown
+    // (low AO) darker and bluer-green than the sun leaves on its surface; each tree its own shade of green
+    // (hashed from the tree's position: the instance slots are refilled each frame in another order)
+    float tv = fract(sin(dot(floor(inst.posScale.xz * 4.0), vec2(12.9898, 78.233))) * 43758.5453);
+    float lv = fract(leaf.rnd * 37.91 + 0.11);
+    float shade = 1.0 - clamp(leaf.ao, 0.0, 1.0);
+    color *= mix(0.8, 1.12, lv) * mix(0.86, 1.08, tv) * (1.0 - 0.3 * shade);
+    color = mix(color, color * vec3(0.85, 0.96, 1.8), clamp(0.6 * shade + 0.35 * fract(leaf.rnd * 5.31 + tv), 0.0, 1.0));
   } else if (leaf.kind == 1u) {
     color = mix(vec3(0.95, 0.93, 0.92), vec3(0.95, 0.62, 0.74), cv * cv);
   } else {

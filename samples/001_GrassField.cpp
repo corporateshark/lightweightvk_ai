@@ -559,8 +559,15 @@ VULKAN_APP_MAIN {
       Species sp = species[protoSpecies[p]];
       sp.scale *= 2.4f;
       sp.scaleV *= 2.0f;
-      sp.leafScale *= 1.9f;
-      if (p >= kNumForestProtos - kNumGiants)
+      const bool giant = p >= kNumForestProtos - kNumGiants;
+      // larger leaves than the field trees' (to fill the taller crowns), but not much: more of them instead (an oak's are
+      // ~19 cm, a maple's ~23 cm here; real ones are 10-15 cm). The giants keep theirs (see makeGiant())
+      Species oldLeaves = sp;
+      oldLeaves.leafScale *= 1.9f;
+      sp.leafScale *= giant ? 1.9f : 1.45f;
+      if (!giant)
+        sp.leavesPerStem = int(float(sp.leavesPerStem) * 1.6f + 0.5f);
+      if (giant)
         sp = makeGiant(sp, p - (kNumForestProtos - kNumGiants));
 
       size_t segStart[kMaxStemLevels];
@@ -568,8 +575,16 @@ VULKAN_APP_MAIN {
         segStart[l] = segmentsByLevel[l].size();
       const size_t leafStart = treeLeaves.size();
 
-      TreeBuilder builder(sp, (uint32_t)treeInfos.size(), treeRng, segmentsByLevel, treeLeaves);
+      // the leaves draw from the same numbers as the branches: these trees grow from a copy of them, and a throwaway tree
+      // with the old leaves draws them as before, so the giants after them keep their shapes
+      std::mt19937 protoRng = treeRng;
+      TreeBuilder builder(sp, (uint32_t)treeInfos.size(), giant ? treeRng : protoRng, segmentsByLevel, treeLeaves);
       const float height = builder.build(vec3(0.0f));
+      if (!giant) {
+        std::vector<TreeSegment> scratchSegments[kMaxStemLevels];
+        std::vector<TreeLeaf> scratchLeaves;
+        TreeBuilder(oldLeaves, (uint32_t)treeInfos.size(), treeRng, scratchSegments, scratchLeaves).build(vec3(0.0f));
+      }
       protoExtinction[p] = computeCanopyAO(segmentsByLevel, segStart, treeLeaves, leafStart);
       treeInfos.push_back({
           .base = vec4(0.0f, 0.0f, 0.0f, float(protoSpecies[p])),
