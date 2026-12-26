@@ -705,7 +705,7 @@ VULKAN_APP_MAIN {
   // the grass's mesh workgroups (vertices, triangles and invocations for as many blades of 1 segment as fit): as large as they
   // get in the depth passes, smaller in the main pass, whose vertices carry attributes
   const char* kGrassMeshDepth =
-      "#define GRASS_MESH_VERTICES 255\n#define GRASS_MESH_PRIMITIVES 250\n#define GRASS_MESH_THREADS 96\n#define GRASS_DEPTH_ONLY\n";
+      "#define GRASS_MESH_VERTICES 192\n#define GRASS_MESH_PRIMITIVES 186\n#define GRASS_MESH_THREADS 64\n#define GRASS_DEPTH_ONLY\n";
   const char* kGrassMeshMain = "#define GRASS_MESH_VERTICES 128\n#define GRASS_MESH_PRIMITIVES 120\n#define GRASS_MESH_THREADS 64\n";
   // every shader module, compiled on the worker threads while the terrain and the trees are generated (unlisted ones compile on use)
   auto prefetchShader = [&](const char* defines, const char* src, lvk::ShaderStage stage) {

@@ -4472,8 +4472,11 @@ layout(push_constant) uniform constants {
 const char* codeGrassFunc = R"(
 const uint kTilesPerTask = 32u;
 // the mesh shader is bound by the number of workgroups it runs: a workgroup takes as many blades of its tile as fit into its
-// GRASS_MESH_VERTICES vertices (255: 85, 51 or 36 blades of 1, 2 or 3 segments). The main pass, whose vertices carry
+// GRASS_MESH_VERTICES vertices (192: 64, 38 or 27 blades of 1, 2 or 3 segments). The main pass, whose vertices carry
 // attributes, is faster with smaller workgroups (see kGrassMeshMain)
+#if GRASS_MESH_VERTICES > 3 * GRASS_MESH_THREADS
+#error one thread per blade: the blades of 1 segment (3 vertices) past GRASS_MESH_THREADS would be dropped
+#endif
 const uint kMaxMeshVertices = GRASS_MESH_VERTICES;
 const uint kMaxMeshPrimitives = GRASS_MESH_PRIMITIVES;
 
