@@ -4763,12 +4763,19 @@ out gl_MeshPerVertexEXT {
   invariant vec4 gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
 } gl_MeshVerticesEXT[];
 
+#if defined(GRASS_DEPTH_ONLY)
+// the depth passes read only v_Height and v_Gust (the ferns' cut-outs, see codeGrassDepthFS); without the other outputs more
+// mesh workgroups fit on chip
+layout (location=0) out float v_Height[];
+layout (location=1) out float v_Gust[];
+#else
 layout (location=0) out vec3 v_Color[];
 layout (location=1) out float v_Height[];
 layout (location=2) out vec3 v_Normal[];
 layout (location=3) out float v_BendAmount[];
 layout (location=4) out vec3 v_WorldPos[];
 layout (location=5) out float v_Gust[];
+#endif
 
 %PER_FRAME%
 %WIND_FUNC%
@@ -4838,18 +4845,20 @@ void bladeRow(BladeBend b, float t, out vec3 center, out vec3 tangent) {
 }
 
 void plantVertex(uint o, vec3 rel, vec3 N, vec3 color, float height, vec3 cam, mat4 viewProj) {
-  v_Color[o] = color;
   v_Height[o] = height;
-  v_BendAmount[o] = 0.0;
   v_Gust[o] = 0.0;
+#if !defined(GRASS_DEPTH_ONLY)
+  v_Color[o] = color;
+  v_BendAmount[o] = 0.0;
   v_Normal[o] = N;
   v_WorldPos[o] = cam + rel;
+#endif
   gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
 }
 
 void plantTriangle(uint k, uvec3 tri) {
   gl_PrimitiveTriangleIndicesEXT[k] = tri;
-#ifdef COARSE_RATES
+#if defined(COARSE_RATES) && !defined(GRASS_DEPTH_ONLY)
   gl_MeshPrimitivesEXT[k].gl_PrimitiveShadingRateEXT = 0;
 #endif
 }
@@ -5264,7 +5273,9 @@ void emitRocks(GrassTile tile, uint group) {
     vec3 color = k.stone * mix(0.9, 1.1, rockNoise(d * 3.0 + vec3(k.seed & 255u, 7u)));
     color = mix(color, foot, 0.7 * (1.0 - smoothstep(0.0, 0.15 * k.r, p.y - ground)));
     plantVertex(v, p - cam, rockTurn(k, n), color, 2.0, cam, viewProj); // (2: solid, see the fragment shader)
+#if !defined(GRASS_DEPTH_ONLY)
     v_BendAmount[v] = k.mossy;
+#endif
   }
   for (uint t = gl_LocalInvocationIndex; t < numRocks * numTris; t += GRASS_MESH_THREADS) {
     uint cell = (t % numTris) >> 1u;
@@ -5562,12 +5573,14 @@ void main() {
       bladeN = bladeN.y < 0.0 ? -bladeN : bladeN; // two-sided: the upper side, so that it blends towards the ground's normal
 
       uint o = baseVertex + r * across + j;
-      v_Color[o] = color;
       v_Height[o] = t; // the height in the canopy
-      v_BendAmount[o] = windLen * alignment / stiffness; // (the fragment shader takes the cube of the height)
       v_Gust[o] = gust;
+#if !defined(GRASS_DEPTH_ONLY)
+      v_Color[o] = color;
+      v_BendAmount[o] = windLen * alignment / stiffness; // (the fragment shader takes the cube of the height)
       v_Normal[o] = normalize(mix(bladeN, vec3(0.0, 1.0, 0.0), toGround));
       v_WorldPos[o] = cam + rel;
+#endif
       gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
     }
   }
@@ -5585,7 +5598,7 @@ void main() {
                  : ((k & 1u) == 0u ? uvec3(l, l + 1u, l + 3u) : uvec3(l + 1u, l + 4u, l + 3u));
     }
     gl_PrimitiveTriangleIndicesEXT[baseTri + k] = tri;
-#ifdef COARSE_RATES
+#if defined(COARSE_RATES) && !defined(GRASS_DEPTH_ONLY) // (the depth passes shade at one rate)
     gl_MeshPrimitivesEXT[baseTri + k].gl_PrimitiveShadingRateEXT = d > kCoarseGrassDist ? 5 : 0; // 2x2 or 1x1 (see the main pass)
 #endif
   }
@@ -5748,8 +5761,8 @@ void main() {}
 
 // Depth only for the grass: the gaps between a fern's pinnae cut out (see fernGap()); the blades, plants and rocks whole
 const char* codeGrassDepthFS = R"(
-layout (location=1) in float v_Height;
-layout (location=5) in float v_Gust;
+layout (location=0) in float v_Height; // (see GRASS_DEPTH_ONLY)
+layout (location=1) in float v_Gust;
 %FERN_FUNC%
 void main() {
   if (v_Gust > 1.25 && fernGap(clamp(v_Height * 2.0 - 1.0, 0.0, 1.0), clamp(v_Gust - 2.5, -1.0, 1.0)) > 0.5)
