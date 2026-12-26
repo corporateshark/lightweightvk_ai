@@ -83,6 +83,243 @@
 #include <future>
 #include <unordered_map>
 
+#if defined(GRASS_NVPERF)
+#include <lvk/vulkan/VulkanClasses.h>
+#include <lvk/vulkan/VulkanUtils.h>
+#include <nvperf_host_impl.h>
+#include <NvPerfReportGeneratorVulkan.h>
+#undef near
+#undef far
+
+// --nvperf <dir>: a report of the hardware counters (Nsight Perf SDK) for each GPU pass of kGpuStages, written as HTML and
+// CSV into <dir>; it is collected over many replays of one frame (the time stands still), then the demo quits
+struct NvPerfCapture {
+  nv::perf::profiler::ReportGeneratorVulkan generator;
+  nv::perf::ClockInfo clocks = {};
+  lvk::VulkanContext* vk = nullptr;
+  uint32_t triggerFrame = 300; // --nvperf-frame
+  uint32_t frame = 0;
+  bool triggered = false;
+  bool collecting = false;
+  // a range is named when it is opened, the pass is named by its mark at its end: the names come from the previous frame
+  std::vector<const char*> names, prevNames;
+  uint32_t numRanges = 0;
+  uint32_t numMismatches = 0;
+  bool isOpen = false;
+
+  bool init(lvk::IContext* ctx, const char* dir) {
+    vk = static_cast<lvk::VulkanContext*>(ctx);
+    if (!generator.InitializeReportGenerator(vk->getVkInstance(), vk->getVkPhysicalDevice(), vk->getVkDevice(), vkGetInstanceProcAddr,
+                                             vkGetDeviceProcAddr))
+      return false;
+    generator.SetFrameLevelRangeName("Frame");
+    generator.SetNumNestingLevels(2);
+    generator.SetMaxNumRanges(64);
+    generator.outputOptions.directoryName = dir;
+    generator.outputOptions.appendDateTimeToDirName = nv::perf::AppendDateTime::no;
+    return true;
+  }
+  void setClocks(bool lock) {
+    if (lock) {
+      clocks = nv::perf::VulkanGetDeviceClockState(vk->getVkInstance(), vk->getVkPhysicalDevice(), vk->getVkDevice(), vkGetInstanceProcAddr,
+                                                   vkGetDeviceProcAddr);
+      nv::perf::VulkanSetDeviceClockState(vk->getVkInstance(),
+                                          vk->getVkPhysicalDevice(),
+                                          vk->getVkDevice(),
+                                          NVPW_DEVICE_CLOCK_SETTING_LOCK_TO_RATED_TDP,
+                                          vkGetInstanceProcAddr,
+                                          vkGetDeviceProcAddr);
+    } else {
+      nv::perf::VulkanSetDeviceClockState(
+          vk->getVkInstance(), vk->getVkPhysicalDevice(), vk->getVkDevice(), clocks, vkGetInstanceProcAddr, vkGetDeviceProcAddr);
+    }
+  }
+  void frameStart() {
+    collecting = generator.IsCollectingReport();
+    generator.OnFrameStart(vk->deviceQueues_.graphicsQueue, vk->deviceQueues_.graphicsQueueFamilyIndex, vkGetInstanceProcAddr,
+                           vkGetDeviceProcAddr);
+    std::swap(names, prevNames);
+    names.clear();
+    numRanges = 0;
+  }
+  void open(VkCommandBuffer cmd) {
+    if (collecting && numRanges < prevNames.size()) {
+      generator.rangeCommands.PushRange(cmd, prevNames[numRanges]);
+      isOpen = true;
+    }
+  }
+  void beginCommands(lvk::ICommandBuffer& buffer) {
+    open(lvk::getVkCommandBuffer(buffer));
+  }
+  // ends the pass named 'name' and opens the next one
+  void mark(lvk::ICommandBuffer& buffer, const char* name) {
+    names.push_back(name);
+    const VkCommandBuffer cmd = lvk::getVkCommandBuffer(buffer);
+    if (isOpen) {
+      generator.rangeCommands.PopRange(cmd);
+      isOpen = false;
+      if (strcmp(prevNames[numRanges], name))
+        numMismatches++;
+    }
+    numRanges++;
+    open(cmd);
+  }
+  void endCommands(lvk::ICommandBuffer& buffer) {
+    if (isOpen) {
+      generator.rangeCommands.PopRange(lvk::getVkCommandBuffer(buffer));
+      isOpen = false;
+      numMismatches++;
+    }
+  }
+  // true when the report is done
+  bool frameEnd() {
+    generator.OnFrameEnd();
+    if (!triggered && ++frame >= triggerFrame) {
+      setClocks(true);
+      generator.StartCollectionOnNextFrame();
+      triggered = true;
+      LLOGL("Nsight Perf: collecting the counters at frame %u\n", frame);
+    }
+    if (!collecting || generator.IsCollectingReport())
+      return false;
+    setClocks(false);
+    const std::string& dir = generator.outputOptions.directoryName;
+    if (std::filesystem::exists(std::filesystem::path(dir) / "nvperf_metrics.csv"))
+      LLOGL("Nsight Perf: the report is in %s (%u mislabeled passes)\n", dir.c_str(), numMismatches);
+    else
+      LLOGW("Nsight Perf: no report (see the NVPERF errors above)\n");
+    return true;
+  }
+};
+#endif // GRASS_NVPERF
+
+#if defined(GRASS_AFTERMATH)
+#include <lvk/vulkan/VulkanUtils.h>
+#include <GFSDK_Aftermath.h>
+#include <GFSDK_Aftermath_GpuCrashDump.h>
+#include <GFSDK_Aftermath_GpuCrashDumpDecoding.h>
+#include <map>
+#include <mutex>
+
+// --aftermath <dir>: Nsight Aftermath GPU crash dumps. On a GPU fault <dir> gets the dump (crash.nv-gpudmp, it opens in Nsight
+// Graphics) and the dump decoded as JSON (crash.json: the faulting shaders and warps, mapped to the GLSL lines by the SPIR-V
+// debug information); the process waits for them before it terminates
+struct AftermathCrashDumps {
+  std::string dir;
+  std::mutex mutex;
+  std::map<uint64_t, std::vector<uint8_t>> shaders; // SPIR-V by GFSDK_Aftermath_ShaderBinaryHash
+  std::vector<std::pair<GFSDK_Aftermath_ShaderDebugInfoIdentifier, std::vector<uint8_t>>> debugInfos;
+  VkDeviceDiagnosticsConfigCreateInfoNV diagnostics = {
+      .sType = VK_STRUCTURE_TYPE_DEVICE_DIAGNOSTICS_CONFIG_CREATE_INFO_NV,
+      .flags = VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_DEBUG_INFO_BIT_NV | VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_RESOURCE_TRACKING_BIT_NV |
+               VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_AUTOMATIC_CHECKPOINTS_BIT_NV |
+               VK_DEVICE_DIAGNOSTICS_CONFIG_ENABLE_SHADER_ERROR_REPORTING_BIT_NV,
+  };
+
+  static AftermathCrashDumps& get() {
+    static AftermathCrashDumps dumps;
+    return dumps;
+  }
+  bool enable(const char* outDir) {
+    dir = outDir;
+    std::filesystem::create_directories(dir);
+    if (!GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_EnableGpuCrashDumps(GFSDK_Aftermath_Version_API,
+                                                                      GFSDK_Aftermath_GpuCrashDumpWatchedApiFlags_Vulkan,
+                                                                      GFSDK_Aftermath_GpuCrashDumpFeatureFlags_DeferDebugInfoCallbacks,
+                                                                      onCrashDump,
+                                                                      onShaderDebugInfo,
+                                                                      onDescription,
+                                                                      nullptr,
+                                                                      this)))
+      return false;
+    // a crash on the CPU after the device is lost (LVK goes on with it) waits for the dump
+    SetUnhandledExceptionFilter([](EXCEPTION_POINTERS*) -> LONG {
+      get().waitForDump();
+      return EXCEPTION_CONTINUE_SEARCH;
+    });
+    return true;
+  }
+  void addShader(const void* spirv, size_t size) {
+    const GFSDK_Aftermath_SpirvCode code = {spirv, (uint32_t)size};
+    GFSDK_Aftermath_ShaderBinaryHash hash = {};
+    if (GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_GetShaderHashSpirv(GFSDK_Aftermath_Version_API, &code, &hash))) {
+      std::lock_guard<std::mutex> lock(mutex);
+      shaders[hash.hash].assign((const uint8_t*)spirv, (const uint8_t*)spirv + size);
+    }
+  }
+  // until the dump is written (or failed); the driver may take a moment to start it
+  void waitForDump() {
+    GFSDK_Aftermath_CrashDump_Status status = GFSDK_Aftermath_CrashDump_Status_Unknown;
+    for (int i = 0; i != 300; i++) { // up to 30 s
+      if (!GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_GetCrashDumpStatus(&status)) || status == GFSDK_Aftermath_CrashDump_Status_Finished ||
+          status == GFSDK_Aftermath_CrashDump_Status_CollectingDataFailed)
+        break;
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  }
+  void write(const std::string& name, const void* data, size_t size) const {
+    if (FILE* f = fopen((std::filesystem::path(dir) / name).string().c_str(), "wb")) {
+      fwrite(data, 1, size, f);
+      fclose(f);
+    }
+  }
+
+  static void GFSDK_AFTERMATH_CALL onCrashDump(const void* dump, const uint32_t size, void* user) {
+    AftermathCrashDumps& self = *static_cast<AftermathCrashDumps*>(user);
+    std::lock_guard<std::mutex> lock(self.mutex);
+    self.write("crash.nv-gpudmp", dump, size);
+    GFSDK_Aftermath_GpuCrashDump_Decoder decoder = {};
+    if (!GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_GpuCrashDump_CreateDecoder(GFSDK_Aftermath_Version_API, dump, size, &decoder)))
+      return;
+    uint32_t jsonSize = 0;
+    if (GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_GpuCrashDump_GenerateJSON(decoder,
+                                                                           GFSDK_Aftermath_GpuCrashDumpDecoderFlags_ALL_INFO,
+                                                                           GFSDK_Aftermath_GpuCrashDumpFormatterFlags_UTF8_OUTPUT,
+                                                                           lookupDebugInfo,
+                                                                           lookupShader,
+                                                                           nullptr,
+                                                                           &self,
+                                                                           &jsonSize))) {
+      std::string json(jsonSize, '\0');
+      if (GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_GpuCrashDump_GetJSON(decoder, jsonSize, json.data())))
+        self.write("crash.json", json.data(), strlen(json.c_str()));
+    }
+    GFSDK_Aftermath_GpuCrashDump_DestroyDecoder(decoder);
+    LLOGW("Nsight Aftermath: a GPU crash dump is in %s\n", self.dir.c_str());
+  }
+  static void GFSDK_AFTERMATH_CALL onShaderDebugInfo(const void* info, const uint32_t size, void* user) {
+    AftermathCrashDumps& self = *static_cast<AftermathCrashDumps*>(user);
+    GFSDK_Aftermath_ShaderDebugInfoIdentifier id = {};
+    if (!GFSDK_Aftermath_SUCCEED(GFSDK_Aftermath_GetShaderDebugInfoIdentifier(GFSDK_Aftermath_Version_API, info, size, &id)))
+      return;
+    std::lock_guard<std::mutex> lock(self.mutex);
+    self.debugInfos.emplace_back(id, std::vector<uint8_t>((const uint8_t*)info, (const uint8_t*)info + size));
+    char name[64];
+    snprintf(name, sizeof(name), "shader-%016llx%016llx.nvdbg", (unsigned long long)id.id[0], (unsigned long long)id.id[1]);
+    self.write(name, info, size);
+  }
+  static void GFSDK_AFTERMATH_CALL onDescription(PFN_GFSDK_Aftermath_AddGpuCrashDumpDescription addValue, void*) {
+    addValue(GFSDK_Aftermath_GpuCrashDumpDescriptionKey_ApplicationName, "001_GrassField");
+  }
+  // the decoder's lookups (called inside onCrashDump(), which holds the mutex)
+  static void GFSDK_AFTERMATH_CALL lookupShader(const GFSDK_Aftermath_ShaderBinaryHash* hash,
+                                                PFN_GFSDK_Aftermath_SetData setData,
+                                                void* user) {
+    const AftermathCrashDumps& self = *static_cast<const AftermathCrashDumps*>(user);
+    const auto it = self.shaders.find(hash->hash);
+    if (it != self.shaders.end())
+      setData(it->second.data(), (uint32_t)it->second.size());
+  }
+  static void GFSDK_AFTERMATH_CALL lookupDebugInfo(const GFSDK_Aftermath_ShaderDebugInfoIdentifier* id,
+                                                   PFN_GFSDK_Aftermath_SetData setData,
+                                                   void* user) {
+    const AftermathCrashDumps& self = *static_cast<const AftermathCrashDumps*>(user);
+    for (const auto& [key, info] : self.debugInfos)
+      if (key.id[0] == id->id[0] && key.id[1] == id->id[1])
+        setData(info.data(), (uint32_t)info.size());
+  }
+};
+#endif // GRASS_AFTERMATH
 
 // a whole binary file; empty if there is none
 static std::vector<uint8_t> readBinaryFile(const std::string& fileName) {
@@ -103,7 +340,36 @@ VULKAN_APP_MAIN {
   // the pipeline cache (next to the executable): the driver compiles the pipelines on the first run only; saved at exit
   const std::string pipelineCacheFile = (std::filesystem::path(argv[0]).parent_path() / "001_GrassField.pipelines").string();
   const std::vector<uint8_t> pipelineCache = readBinaryFile(pipelineCacheFile);
-  const VulkanAppConfig cfg{
+#if defined(GRASS_NVPERF)
+  const char* nvperfDir = nullptr;
+  uint32_t nvperfFrame = 300;
+  for (int i = 1; i < argc; i++)
+    if (!strcmp(argv[i], "--nvperf") && i + 1 < argc)
+      nvperfDir = argv[++i];
+    else if (!strcmp(argv[i], "--nvperf-frame") && i + 1 < argc)
+      nvperfFrame = (uint32_t)atoi(argv[++i]);
+  // the extensions are added before the context exists (the physical device is not known: those for any NVIDIA GPU)
+  std::vector<const char*> nvperfInstanceExtensions, nvperfDeviceExtensions;
+  if (nvperfDir && nv::perf::InitializeNvPerf() &&
+      nv::perf::VulkanAppendInstanceRequiredExtensions(nvperfInstanceExtensions, VK_API_VERSION_1_4)) {
+    NVPW_VK_Profiler_GetRequiredDeviceExtensions_Params params = {NVPW_VK_Profiler_GetRequiredDeviceExtensions_Params_STRUCT_SIZE};
+    params.apiVersion = VK_API_VERSION_1_4;
+    if (NVPW_VK_Profiler_GetRequiredDeviceExtensions(&params) == NVPA_STATUS_SUCCESS)
+      nvperfDeviceExtensions.assign(params.ppDeviceExtensionNames, params.ppDeviceExtensionNames + params.numDeviceExtensionNames);
+    else
+      nvperfDir = nullptr;
+  } else if (nvperfDir) {
+    LLOGW("Nsight Perf: cannot be initialized\n");
+    nvperfDir = nullptr;
+  }
+#endif // GRASS_NVPERF
+#if defined(GRASS_AFTERMATH)
+  bool aftermath = false;
+  for (int i = 1; i < argc; i++)
+    if (!strcmp(argv[i], "--aftermath") && i + 1 < argc)
+      aftermath = AftermathCrashDumps::get().enable(argv[++i]);
+#endif // GRASS_AFTERMATH
+  VulkanAppConfig cfg{
       .width = -90,
       .height = -90,
       .resizable = true,
@@ -116,6 +382,28 @@ VULKAN_APP_MAIN {
               .enableFragmentShadingRate = true, // the impostors in the shadow map (see drawImpostors())
           },
   };
+#if defined(GRASS_NVPERF)
+  for (size_t i = 0; i != nvperfInstanceExtensions.size() && i != lvk::kMaxCustomExtensions; i++) {
+    LLOGL("Nsight Perf: instance extension %s\n", nvperfInstanceExtensions[i]);
+    cfg.contextConfig.extensionsInstance[i] = nvperfInstanceExtensions[i];
+  }
+  for (size_t i = 0; i != nvperfDeviceExtensions.size() && i != lvk::kMaxCustomExtensions; i++) {
+    LLOGL("Nsight Perf: device extension %s\n", nvperfDeviceExtensions[i]);
+    cfg.contextConfig.extensionsDevice[i] = nvperfDeviceExtensions[i];
+  }
+#endif // GRASS_NVPERF
+#if defined(GRASS_AFTERMATH)
+  if (aftermath) {
+    const char* extensions[] = {VK_NV_DEVICE_DIAGNOSTICS_CONFIG_EXTENSION_NAME, VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME};
+    uint32_t n = 0;
+    while (cfg.contextConfig.extensionsDevice[n])
+      n++;
+    for (const char* e : extensions)
+      cfg.contextConfig.extensionsDevice[n++] = e;
+    cfg.contextConfig.extensionsDeviceFeatures = &AftermathCrashDumps::get().diagnostics; // (any device create info can be chained)
+    LLOGL("Nsight Aftermath: GPU crash dumps are on\n");
+  }
+#endif // GRASS_AFTERMATH
   VULKAN_APP_DECLARE(app, cfg);
 
   lvk::IContext* ctx = app.ctx_.get();
@@ -358,12 +646,25 @@ VULKAN_APP_MAIN {
       job.done.wait();
       if (!job.spirv.empty()) {
         numPrefetched++;
+#if defined(GRASS_AFTERMATH)
+        if (aftermath)
+          AftermathCrashDumps::get().addShader(job.spirv.data(), job.spirv.size());
+#endif // GRASS_AFTERMATH
         lvk::Holder<lvk::ShaderModuleHandle> module = ctx->createShaderModule({job.spirv.data(), job.spirv.size(), stage, debugName});
         ctx->freeSPIRV(job.spirv);
         job.spirv = {};
         return module;
       }
     }
+#if defined(GRASS_AFTERMATH)
+    if (aftermath) { // the SPIR-V of every module for the crash dump decoder
+      const ldr::Span<const uint8_t> spirv = ctx->compileShaderToSPIRV(glslDesc(code, stage, ""));
+      AftermathCrashDumps::get().addShader(spirv.data(), spirv.size());
+      lvk::Holder<lvk::ShaderModuleHandle> module = ctx->createShaderModule({spirv.data(), spirv.size(), stage, debugName});
+      ctx->freeSPIRV(spirv);
+      return module;
+    }
+#endif // GRASS_AFTERMATH
     return ctx->createShaderModule(glslDesc(code, stage, debugName));
   };
   auto createShader = [&](const char* src, lvk::ShaderStage stage, const char* debugName) {
@@ -1982,6 +2283,17 @@ VULKAN_APP_MAIN {
 
   GpuProfiler profiler;
   profiler.pool = ctx->createQueryPool(GpuProfiler::kSlots * GpuProfiler::kMaxMarks, "Query pool: GPU passes");
+#if defined(GRASS_NVPERF)
+  std::unique_ptr<NvPerfCapture> nvperf;
+  if (nvperfDir) {
+    nvperf = std::make_unique<NvPerfCapture>();
+    nvperf->triggerFrame = nvperfFrame;
+    if (!nvperf->init(ctx, nvperfDir)) {
+      LLOGW("Nsight Perf: the report generator cannot be initialized\n");
+      nvperf.reset();
+    }
+  }
+#endif // GRASS_NVPERF
   // the CPU time of a frame: its update (the camera, the terrain node selection, everything before the commands), recording the
   // commands and submitting them; the rest of the time from one frame to the next is waiting (for the GPU, a command buffer, a
   // swapchain image, the display)
@@ -2897,6 +3209,13 @@ VULKAN_APP_MAIN {
   LLOGL("Loading: %.2f s until the first frame; %u of %u shader modules compiled ahead\n", glfwGetTime(), numPrefetched, numModules);
   app.run([&](ldr::Span<const RenderView> views, float deltaSeconds) {
     LVK_PROFILER_FUNCTION();
+#if defined(GRASS_NVPERF)
+    if (nvperf) {
+      nvperf->frameStart();
+      if (nvperf->collecting)
+        deltaSeconds = 0.0f; // every replay renders the same frame
+    }
+#endif // GRASS_NVPERF
     if (g_recordToggle) {
       g_recordToggle = false;
       if (recording)
@@ -3452,9 +3771,17 @@ VULKAN_APP_MAIN {
     const bool profiling = profileGpu;
     if (profiling)
       profiler.beginFrame(ctx, buffer);
+#if defined(GRASS_NVPERF)
+    if (nvperf)
+      nvperf->beginCommands(buffer);
+#endif // GRASS_NVPERF
     auto markPass = [&](const char* name) {
       if (profiling)
         profiler.mark(buffer, name);
+#if defined(GRASS_NVPERF)
+      if (nvperf)
+        nvperf->mark(buffer, name);
+#endif // GRASS_NVPERF
     };
 
     buffer.cmdUpdateBuffer(bufPerFrame, perFrame);
@@ -4499,7 +4826,15 @@ VULKAN_APP_MAIN {
     }
 
     const Clock::time_point cpuSubmitStart = Clock::now();
+#if defined(GRASS_NVPERF)
+    if (nvperf)
+      nvperf->endCommands(buffer);
+#endif // GRASS_NVPERF
     ctx->submit(buffer, swapchainTexture);
+#if defined(GRASS_NVPERF)
+    if (nvperf && nvperf->frameEnd())
+      glfwSetWindowShouldClose(app.window_, GLFW_TRUE);
+#endif // GRASS_NVPERF
     const double cpuSubmitMs = msSince(cpuSubmitStart);
     const double cpuCommandsMs = std::chrono::duration<double, std::milli>(cpuSubmitStart - cpuCommandsStart).count() - cpuWaitMs;
     cpuTime.update.add(cpuUpdateMs);

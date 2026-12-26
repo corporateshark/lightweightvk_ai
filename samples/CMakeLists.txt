@@ -38,3 +38,23 @@ endmacro()
 ADD_DEMO("GAME_TerrainRunner")
 ADD_DEMO("GAME_DungeonCrawler")
 ADD_DEMO("001_GrassField")
+
+# Nsight Perf SDK (optional): -DNVPERF_SDK_ROOT=<the unpacked SDK> adds hardware counter reports to 001_GrassField (--nvperf)
+set(NVPERF_SDK_ROOT "" CACHE PATH "The Nsight Perf SDK for 001_GrassField --nvperf (empty: off)")
+if(NVPERF_SDK_ROOT)
+  target_include_directories(001_GrassField PRIVATE "${NVPERF_SDK_ROOT}/NvPerf/include" "${NVPERF_SDK_ROOT}/NvPerf/include/windows-desktop-x64"
+                                                    "${NVPERF_SDK_ROOT}/redist/NvPerfUtility/include")
+  target_compile_definitions(001_GrassField PRIVATE GRASS_NVPERF=1)
+  add_custom_command(TARGET 001_GrassField POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                     "${NVPERF_SDK_ROOT}/NvPerf/bin/x64/nvperf_grfx_host.dll" "$<TARGET_FILE_DIR:001_GrassField>")
+endif()
+
+# Nsight Aftermath SDK (optional): -DAFTERMATH_SDK_ROOT=<the SDK> adds GPU crash dumps to 001_GrassField (--aftermath)
+set(AFTERMATH_SDK_ROOT "" CACHE PATH "The Nsight Aftermath SDK for 001_GrassField --aftermath (empty: off)")
+if(AFTERMATH_SDK_ROOT)
+  target_include_directories(001_GrassField PRIVATE "${AFTERMATH_SDK_ROOT}/include")
+  target_link_libraries(001_GrassField PRIVATE "${AFTERMATH_SDK_ROOT}/lib/x64/GFSDK_Aftermath_Lib.x64.lib")
+  target_compile_definitions(001_GrassField PRIVATE GRASS_AFTERMATH=1)
+  add_custom_command(TARGET 001_GrassField POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
+                     "${AFTERMATH_SDK_ROOT}/lib/x64/GFSDK_Aftermath_Lib.x64.dll" "$<TARGET_FILE_DIR:001_GrassField>")
+endif()
