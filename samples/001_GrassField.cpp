@@ -1183,8 +1183,8 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::BufferHandle> bufTreeSegments =
       createDeviceBuffer(treeSegments.size() * sizeof(TreeSegment), treeSegments.data(), "Buffer: tree segments");
 
-  lvk::Holder<lvk::BufferHandle> bufSegmentAnims =
-      createDeviceBuffer(treeSegments.size() * sizeof(SegmentAnim) * kAnimSlots, nullptr, "Buffer: tree segment animation");
+  lvk::Holder<lvk::BufferHandle> bufSegmentChains =
+      createDeviceBuffer(treeSegments.size() * sizeof(SegmentChain) * kAnimSlots, nullptr, "Buffer: tree segment chains");
   // the trees' poses: a variant after another, then the rest pose (zero)
   lvk::Holder<lvk::BufferHandle> bufSegmentPoses =
       createDeviceBuffer(treeSegments.size() * sizeof(SegmentPose) * (kAnimVariants + 1), nullptr, "Buffer: tree segment poses");
@@ -3907,40 +3907,34 @@ VULKAN_APP_MAIN {
     }
     markPass("Grass motion");
 
-    // 2. Compute pass: hierarchical tree animation (pass 0: per-segment bends, pass 1: accumulate the ancestors), for all
-    // animation slots, and the poses of the variants; the pose after them stays zero (the rest pose)
+    // 2. Compute pass: hierarchical tree animation (each segment bent with its ancestors), for all animation slots, and the
+    // poses of the variants; the pose after them stays zero (the rest pose)
     if (!animRestCleared) {
       buffer.cmdFillBuffer(bufSegmentPoses, sizeof(SegmentPose) * totalSegments * kAnimVariants, sizeof(SegmentPose) * totalSegments, 0);
       animRestCleared = true;
     }
     {
       buffer.cmdBindComputePipeline(pipelineTreeAnim);
-      // pass 0 over all the segments; pass 1 over the levels 0-1, 2 and 3 in turn (see codeTreeAnimCompute)
-      const uint32_t ranges[][3] = {{0, 0, totalSegments},
-                                    {1, 0, animLevelFirst[2]},
-                                    {1, animLevelFirst[2], animLevelFirst[3]},
-                                    {1, animLevelFirst[3], totalSegments}};
+      // the levels 0-1, 2 and 3 in turn: the children of a dispatch start from its segments' chains (see codeTreeAnimCompute)
+      const uint32_t ranges[][2] = {{0, animLevelFirst[2]}, {animLevelFirst[2], animLevelFirst[3]}, {animLevelFirst[3], totalSegments}};
       for (const uint32_t* range : ranges) {
-        const uint32_t pass = range[0];
-        const uint32_t count = range[2] - range[1];
+        const uint32_t count = range[1] - range[0];
         const struct {
           uint64_t perFrame;
           uint64_t segs;
-          uint64_t anims;
+          uint64_t chains;
           uint64_t poses;
           uint32_t numSegments;
-          uint32_t pass;
           float treeWind;
           uint32_t first, count;
         } pc = {
             .perFrame = ctx->gpuAddress(bufPerFrame),
             .segs = ctx->gpuAddress(bufTreeSegments),
-            .anims = ctx->gpuAddress(bufSegmentAnims),
+            .chains = ctx->gpuAddress(bufSegmentChains),
             .poses = ctx->gpuAddress(bufSegmentPoses),
             .numSegments = totalSegments,
-            .pass = pass,
             .treeWind = treeWind * (1.0f + 1.5f * gusts),
-            .first = range[1],
+            .first = range[0],
             .count = count,
         };
         if (count == 0)
@@ -3949,7 +3943,7 @@ VULKAN_APP_MAIN {
         // (the previous frame's trees have read it)
         buffer.cmdDispatch({(count + 63) / 64, 1, 1},
                            {.sampledImages = {lvk::TextureHandle(windTexture)},
-                            .buffers = {lvk::BufferHandle(bufSegmentAnims), lvk::BufferHandle(bufSegmentPoses)},
+                            .buffers = {lvk::BufferHandle(bufSegmentChains), lvk::BufferHandle(bufSegmentPoses)},
                             .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer |
                                                 lvk::PipelineStageBits_Task | lvk::PipelineStageBits_Mesh});
       }

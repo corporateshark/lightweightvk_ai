@@ -6295,6 +6295,8 @@ void main() {
 }
 )";
 
+// Tree animation: a thread per segment walks up its hierarchy, bending each ancestor (see segmentBend(); computed on the
+// way, not stored: cheaper than another pass over the segments and its memory traffic), for all the animation slots at once
 const char* codeTreeAnimCompute = R"(
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
@@ -6304,16 +6306,21 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 %NOISE_FUNC%
 %CONSTS%
 
-layout(std430, buffer_reference) buffer SegmentAnimsRW { SegmentAnim anims[]; };
+// the transformation of a segment's ancestors (rotations around their rest positions), for its children
+struct SegmentChain {
+  vec4 rot;
+  vec4 trans;
+};
+
+layout(std430, buffer_reference) buffer SegmentChainsRW { SegmentChain chains[]; };
 layout(std430, buffer_reference) writeonly buffer SegmentPosesW { SegmentPose poses[]; };
 
 layout(push_constant) uniform constants {
   PerFrame perFrame;
   Segments segs;
-  SegmentAnimsRW anims;
+  SegmentChainsRW chains;
   SegmentPosesW poses;
   uint numSegments;
-  uint pass;
   float treeWind;
   uint first; // the range of segments of this dispatch (a thread per segment, all of its variants)
   uint count;
@@ -6357,12 +6364,9 @@ void main() {
     return;
   uint i = pc.first + gl_GlobalInvocationID.x;
   TreeSegment s = pc.segs.segments[i];
-
-  if (pc.pass == 0u) {
-    for (uint v = 0u; v != kAnimSlots; v++)
-      pc.anims.anims[v * pc.numSegments + i].bend = segmentBend(s, v);
-    return;
-  }
+  vec4 bend[kAnimSlots];
+  for (uint v = 0u; v != kAnimSlots; v++)
+    bend[v] = segmentBend(s, v);
 
   // walk up the hierarchy: M = R_root * ... * R_parent, where R_k rotates around the rest position of p0; all the
   // variants at once (one walk over the segments)
@@ -6379,13 +6383,14 @@ void main() {
     // of an earlier dispatch: its transformation holds all of its ancestors'
     bool isDone = k < pc.first;
     for (uint v = 0u; v != kAnimSlots; v++) {
-      SegmentAnim pa = pc.anims.anims[v * pc.numSegments + k];
-      vec4 r = quatAxisAngle(pa.bend.xyz, pa.bend.w * attach);
+      vec4 b = segmentBend(ps, v);
+      vec4 r = quatAxisAngle(b.xyz, b.w * attach);
       q[v] = quatMul(r, q[v]);
       t[v] = quatRotate(r, t[v] - ps.p0) + ps.p0;
       if (isDone) {
-        q[v] = quatMul(pa.rot, q[v]);
-        t[v] = quatRotate(pa.rot, t[v]) + pa.trans.xyz;
+        SegmentChain c = pc.chains.chains[v * pc.numSegments + k];
+        q[v] = quatMul(c.rot, q[v]);
+        t[v] = quatRotate(c.rot, t[v]) + c.trans.xyz;
       }
     }
     if (isDone)
@@ -6393,13 +6398,10 @@ void main() {
     attach = ps.attachT;
     k = ps.parent;
   }
-  for (uint v = 0u; v != kAnimSlots; v++) {
-    pc.anims.anims[v * pc.numSegments + i].rot = q[v];
-    pc.anims.anims[v * pc.numSegments + i].trans = vec4(t[v], 0.0);
-  }
+  for (uint v = 0u; v != kAnimSlots; v++)
+    pc.chains.chains[v * pc.numSegments + i] = SegmentChain(q[v], vec4(t[v], 0.0));
   for (uint v = 0u; v != kAnimVariants; v++) {
-    vec4 bx = pc.anims.anims[2u * v * pc.numSegments + i].bend;
-    vec4 bz = pc.anims.anims[(2u * v + 1u) * pc.numSegments + i].bend;
+    vec4 bx = bend[2u * v], bz = bend[2u * v + 1u];
     vec3 x = bx.xyz * bx.w, z = bz.xyz * bz.w;
     vec4 qx = q[2u * v], qz = q[2u * v + 1u];
     pc.poses.poses[v * pc.numSegments + i] =
@@ -9247,10 +9249,9 @@ struct TreeSegment {
 };
 static_assert(sizeof(TreeSegment) == 128);
 
-struct SegmentAnim {
+struct SegmentChain {
   vec4 rot;
   vec4 trans;
-  vec4 bend;
 };
 
 struct SegmentPose {
