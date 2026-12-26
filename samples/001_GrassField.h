@@ -4501,8 +4501,7 @@ struct GrassTile {
   uint firstGroup; // first mesh workgroup of this tile
   uint bladeGroups; // its blades' workgroups, then its plants' (see emitPlants())
   uint numPlants;   // plant candidates processed in this tile (the low 16 bits), its rocks' LODs (the high 16 bits, 3 bits
-                    // a rock, see rockLod(): their workgroups after the plants'; another member of the payload breaks it on
-                    // some drivers)
+                    // a rock, see rockLod(): their workgroups after the plants')
   uvec4 plants[2];  // the plants' shares at the corners (see plantShares(); half floats), interpolated for each plant and
                     // blade (past the plants, the blades' tips take the flowers' colors)
   vec4 dryness;    // the meadow's patches (see meadowDryness()) and the gust fronts (gustFronts()) at the tile's corners

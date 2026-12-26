@@ -340,6 +340,14 @@ VULKAN_APP_MAIN {
   };
   std::unordered_map<std::string, std::unique_ptr<ShaderJob>> shaderJobs;
   uint32_t numModules = 0, numPrefetched = 0;
+  // GLSL to compile. The modules that share a task payload are not optimized: SPIRV-Tools' dead member elimination ignores
+  // TaskPayloadWorkgroupEXT and trims the payload's structs to the members each stage reads (the grass's mesh shaders read the
+  // tiles at the wrong offsets, then the GPU hangs): https://github.com/KhronosGroup/SPIRV-Tools/issues/7112
+  auto glslDesc = [](const std::string& code, lvk::ShaderStage stage, const char* debugName) {
+    lvk::ShaderModuleDesc desc(code.c_str(), stage, debugName);
+    desc.optimizeSPIRV = !strstr(code.c_str(), "taskPayloadSharedEXT");
+    return desc;
+  };
   // from the prefetched SPIR-V (waits for it), else compiled here
   auto createModule = [&](const std::string& code, lvk::ShaderStage stage, const char* debugName) {
     loadingStep(loadModule);
@@ -356,7 +364,7 @@ VULKAN_APP_MAIN {
         return module;
       }
     }
-    return ctx->createShaderModule({code.c_str(), stage, debugName});
+    return ctx->createShaderModule(glslDesc(code, stage, debugName));
   };
   auto createShader = [&](const char* src, lvk::ShaderStage stage, const char* debugName) {
     return createModule(buildShader(src), stage, debugName);
@@ -407,7 +415,8 @@ VULKAN_APP_MAIN {
     job->code = std::move(code);
     job->stage = stage;
     shaderJobs[std::move(key)].reset(job);
-    job->done = loaderExecutor().async([job, ctx]() { job->spirv = ctx->compileShaderToSPIRV({job->code.c_str(), job->stage, ""}); });
+    job->done = loaderExecutor().async(
+        [job, ctx, glslDesc]() { job->spirv = ctx->compileShaderToSPIRV(glslDesc(job->code, job->stage, "")); });
   };
   {
     const lvk::ShaderStage comp = lvk::Stage_Comp, vert = lvk::Stage_Vert, frag = lvk::Stage_Frag;
