@@ -36,7 +36,7 @@ constexpr uint32_t kWindTexSize = 256;
 constexpr uint32_t kGrassField = 256;
 constexpr float kGrassFieldCell = 0.25f;
 constexpr uint32_t kMSAASamples = 4;
-constexpr lvk::Format kHDRFormat = lvk::Format_RGBA_F16; // the main pass: exposed scene radiance, compressed for the resolve
+constexpr lvk::Format kHDRFormat = lvk::Format_B10G11R11_UF; // the main pass: exposed scene radiance, compressed for the resolve (no alpha)
 constexpr uint32_t kBloomLevels = 6; // half resolution and below
 constexpr float kNearPlane = 0.1f;
 
