@@ -36,8 +36,8 @@
 // Grass (GPU-driven, mesh shaders; Ghost of Tsushima-style distance thinning):
 //  - a grid of 4x4 m tiles around the camera; a task shader thread culls a tile against the frustum and picks its blade LOD
 //  - mesh shaders generate blades from per-tile hashes, so no blade data is stored and blades are stable under motion
-//  - density follows the ground area covered by a pixel (about one blade per pixel, more when seen from above);
-//    thinned out blades grow wider to keep coverage, and distant blades lean away from a camera looking down
+//  - density follows the ground area covered by a pixel (about one blade per pixel, more when seen from above, fewer
+//    beyond 30 m); thinned out blades grow wider to keep coverage, and distant blades lean away from a camera looking down
 //  - density and height follow the terrain: slope, altitude, forest mask, snow line and seasonal snow
 //
 // Lighting (physically based, linear HDR; the units of the atmosphere model: the sun's illuminance is 1):
@@ -2000,6 +2000,7 @@ VULKAN_APP_MAIN {
   float grassDensity = 400.0f;      // blades per square meter
   float grassNearDensity = 1200.0f; // up close (see grassKeep())
   float grassBladesPerPixel = 1.0f;
+  float grassFarBlades = 0.7f; // the fraction of the blades per pixel from 100 m on (see grassKeep())
   float grassRange = 600.0f;
   float grassShadowRange = 40.0f;
   float grassLodDist = 12.0f;
@@ -3132,6 +3133,7 @@ VULKAN_APP_MAIN {
           ImGui::SliderFloat("Grass Density", &grassDensity, 50.0f, 1000.0f, "%.0f / m2");
           ImGui::SliderFloat("Near Grass Density", &grassNearDensity, 50.0f, 2000.0f, "%.0f / m2");
           ImGui::SliderFloat("Blades Per Pixel", &grassBladesPerPixel, 0.1f, 4.0f, "%.2f");
+          ImGui::SliderFloat("Far Blades (100 m)", &grassFarBlades, 0.25f, 1.0f, "%.2f");
           ImGui::SliderFloat("Grass Range", &grassRange, 20.0f, 1000.0f, "%.0f m");
           ImGui::SliderFloat("Grass Shadow Range", &grassShadowRange, 0.0f, 100.0f, "%.0f m");
           ImGui::SliderFloat("Blade LOD Distance", &grassLodDist, 2.0f, 50.0f, "%.0f m");
@@ -3844,6 +3846,7 @@ VULKAN_APP_MAIN {
           .texField = grassFieldCur.index(),
           .baseDensity = grassDensity,
           .bladeRange = bladeRange,
+          .farBlades = grassFarBlades,
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);

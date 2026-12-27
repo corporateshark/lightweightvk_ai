@@ -4462,6 +4462,7 @@ layout(push_constant) uniform constants {
   uint texField;
   float baseDensity;     // blades per square meter beyond the near grass
   float bladeRange;      // no blades and plants beyond (the rocks go on to range: their shadows reach further)
+  float farBlades;       // the fraction of bladesPerPixel from 100 m on (see grassKeep())
 } pc;
 )";
 
@@ -4546,7 +4547,7 @@ vec2 grassCover(vec2 p, float h) {
 // The density follows the ground area covered by a pixel, (d * pixelAngle)^2 / cosView: about the same number of blades
 // per pixel at any distance, and many more when the ground is seen from above. At grazing angles every blade covers more
 // pixels with its height, so the footprint stretch is limited. The dense grass up close thins out to the base density from
-// 4 to 12 m (only there are the blades seen one by one)
+// 4 to 12 m (only there are the blades seen one by one); from 30 to 100 m the blades per pixel go down to farBlades of it
 float grassNearCap(float d) {
   return mix(1.0, pc.baseDensity / pc.density, smoothstep(4.0, 12.0, d));
 }
@@ -4554,7 +4555,8 @@ float grassNearCap(float d) {
 float grassKeep(float d, float cosView) {
   float pixel = d * pc.pixelAngle;
   float footprint = pixel * pixel / max(cosView, 0.15);
-  return min(pc.bladesPerPixel / (pc.density * footprint + 1e-9), grassNearCap(d));
+  float bpp = pc.bladesPerPixel * mix(1.0, pc.farBlades, smoothstep(30.0, 100.0, d));
+  return min(bpp / (pc.density * footprint + 1e-9), grassNearCap(d));
 }
 
 vec4 tilePlants(GrassTile tile, vec2 inTile) {
@@ -8558,6 +8560,7 @@ struct GrassPushConstants {
   uint32_t texField;
   float baseDensity;
   float bladeRange;
+  float farBlades;
 };
 
 struct PerFrame {
