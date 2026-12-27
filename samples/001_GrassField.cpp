@@ -2002,7 +2002,7 @@ VULKAN_APP_MAIN {
   float grassBladesPerPixel = 1.0f;
   float grassFarBlades = 0.7f; // the fraction of the blades per pixel from 100 m on (see grassKeep())
   float grassRange = 600.0f;
-  float grassShadowRange = 40.0f;
+  float grassShadowRange = 60.0f; // no grass in the shadow map beyond it (fading out from half of it)
   float grassLodDist = 12.0f;
   float grassMaxWidening = 4.0f;
   float grassTileSize = 4.0f;

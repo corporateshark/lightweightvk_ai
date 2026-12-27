@@ -5407,6 +5407,9 @@ void main() {
   float kept = pc.density * pc.tileSize * pc.tileSize * keep * cover.x;
   float fade = clamp((kept - float(idx)) / max(0.25 * kept, 1.0), 0.0, 1.0);
   h *= cover.y * fade * (1.0 - smoothstep(0.75 * pc.range, pc.range, d));
+  // the shadow casters fade out towards their range: no edge of grass shadows sweeps over the meadow as the camera moves
+  if (pc.camera != uvec2(0u))
+    h *= 1.0 - smoothstep(0.5 * pc.bladeRange, pc.bladeRange, d);
   // the shapes fade out from 6 to 12 m: further away they would only cover more of the ground
   float shaped = shape == 0u ? 0.0 : 1.0 - smoothstep(6.0, 12.0, d);
   w *= 1.0 + (shape == 1u ? 0.3 * shaped : 0.0);
