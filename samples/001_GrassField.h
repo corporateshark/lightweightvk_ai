@@ -933,7 +933,7 @@ void main() {
             + vec2(noiseX, noiseZ) * pc.windStrength
             + windDir * gust * pc.gustStrength;
 
-  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(wind, 0.0, 1.0));
+  imageStore(kTextures2DInOut[pc.texOut], pos, vec4(wind, windDir)); // zw: the prevailing wind (see windHeading())
 }
 )";
 
@@ -1161,10 +1161,15 @@ float patchNoise(vec2 p, float freq, int octaves, float footprint) {
   return s / norm * 1.6;
 }
 
+// the prevailing wind direction (the same everywhere: the local wind's, times the time, would shear the patterns it
+// carries into ever finer swirls)
+vec2 windHeading() {
+  return textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, vec2(0.5), 0.0).zw;
+}
+
 // the gust fronts: a factor on the wind texture's strength (they vary over 60 m and more: the grass takes them per tile)
 float gustFronts(vec2 p) {
-  vec2 w = textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, p / 128.0, 0.0).xy;
-  vec2 dir = dot(w, w) > 1e-6 ? normalize(w) : vec2(1.0, 0.0);
+  vec2 dir = windHeading();
   float t = pc.perFrame.time;
   float fronts = valueNoise((p - dir * (7.0 * t)) * 0.006 + vec2(3.0, 1.0)) +
                  0.5 * valueNoise((p - dir * (9.0 * t)) * 0.017 + vec2(1.0, 8.0));
@@ -2054,7 +2059,7 @@ vec2 rainRipples(vec2 p, float t, float rain, float footprint) {
 vec2 windRipples(vec2 p, float t, float fetch, float footprint, out float windy) {
   vec2 w = textureBindless2DLod(pc.perFrame.windTex, pc.perFrame.windSamp, p / 128.0, 0.0).xy;
   vec2 dir = length(w) > 1e-3 ? normalize(w) : vec2(1.0, 0.0);
-  float paws = smoothstep(0.35, 0.75, valueNoise((p - dir * (2.5 * t)) * 0.3 + vec2(5.0, 2.0)));
+  float paws = smoothstep(0.35, 0.75, valueNoise((p - windHeading() * (2.5 * t)) * 0.3 + vec2(5.0, 2.0)));
   windy = fetch * (0.15 + 0.85 * windGust(p)) * (0.4 + 0.6 * paws);
   if (windy <= 0.0 || footprint > 0.1)
     return vec2(0.0);
@@ -2414,7 +2419,8 @@ void main() {
   // bends them over in waves, showing their paler sides (and a sheen)
   float grass = vegetation * meadowShare;
   float grazing = 1.0 - clamp(dot(N, V), 0.0, 1.0);
-  float gust = grass > 0.0 ? grass * windGust(xz) * (1.0 - steep) : 0.0; // (not on the steep turf, see the grass)
+  // (not on the steep turf, see the grass; nor up close, where the blades carry their own sheen over the still ground)
+  float gust = grass > 0.0 ? grass * windGust(xz) * (1.0 - steep) * smoothstep(0.015, 0.05, footprint) : 0.0;
   a *= mix(1.0, mix(0.8, 1.12, smoothstep(0.3, 0.95, grazing)) * (1.0 + 0.3 * gust), grass);
   // the wet ground (less of the rain gets through the canopy): soil soaks it up, the blades and the rock get a film. It
   // dries in patches: the slopes, the knolls and the dry ground first, the wet hollows last
