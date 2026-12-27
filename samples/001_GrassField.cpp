@@ -1253,6 +1253,32 @@ VULKAN_APP_MAIN {
     ctx->wait(ctx->submit(buffer));
   }
 
+  // the meadow's canopy from above (see codeCanopyTextureCompute): as the rock detail
+  constexpr uint32_t kCanopyTextureSize = 1024;
+  lvk::Holder<lvk::TextureHandle> canopyTexture = ctx->createTexture({
+      .format = lvk::Format_RGBA_UN8,
+      .dimensions = {kCanopyTextureSize, kCanopyTextureSize},
+      .usage = lvk::TextureUsageBits_Sampled,
+      .numMipLevels = lvk::calcNumMipLevels(kCanopyTextureSize, kCanopyTextureSize),
+      .debugName = "Texture: canopy",
+  });
+  {
+    const ComputeProgram program = createComputeProgram(codeCanopyTextureCompute, "Pipeline: canopy");
+    lvk::Holder<lvk::TextureHandle> level =
+        createStorageTexture({kCanopyTextureSize, kCanopyTextureSize}, lvk::Format_RGBA_UN8, "Texture: canopy level 0");
+    lvk::ICommandBuffer& buffer = ctx->acquireCommandBuffer();
+    buffer.cmdBindComputePipeline(program.pipeline);
+    const struct {
+      uint32_t texOut, size;
+    } pc = {level.index(), kCanopyTextureSize};
+    buffer.cmdPushConstants(pc);
+    lvk::TextureHandle images[] = {level};
+    buffer.cmdDispatch(numGroups(kCanopyTextureSize, kCanopyTextureSize, 16), {.storageImages = images});
+    buffer.cmdCopyImage(level, canopyTexture, {kCanopyTextureSize, kCanopyTextureSize, 1});
+    buffer.cmdGenerateMipmap(canopyTexture);
+    ctx->wait(ctx->submit(buffer));
+  }
+
   lvk::Holder<lvk::BufferHandle> bufLeafClusters =
       createDeviceBuffer(leafClusters.size() * sizeof(LeafCluster), leafClusters.data(), "Buffer: leaf clusters");
 
@@ -3705,6 +3731,7 @@ VULKAN_APP_MAIN {
         .texShafts = mistDensity > 0.0f ? shaftsTex.index() : 0u,
         .texDetail = detailTexture.index(),
         .sampDetail = detailSampler.index(),
+        .texCanopy = canopyTexture.index(),
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels

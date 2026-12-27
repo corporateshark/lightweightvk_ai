@@ -271,6 +271,8 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texShafts;           // the light shafts in the mist (see codeShaftsCompute), or 0: none
   uint texDetail;           // the rock detail texture (see codeDetailTextureCompute)
   uint sampDetail;
+  uint texCanopy;           // the meadow's canopy from above (see codeCanopyTextureCompute)
+  uint padding;
 };
 )";
 
@@ -1701,8 +1703,90 @@ void main() {
 )";
 
 // The rock detail texture: a periodic tile of rock surface (blocks split by cracks, smaller fractures, a rough grain, pits),
-// generated once and mipmapped; the steep faces sample it hex-tiled (see hexTiled()) at a few scales: the detail far
+// generated once and mipmapped; the steep faces sample it hex-tiled (see detailTiled()) at a few scales: the detail far
 // below the heightmap's meters. r = albedo variation, g = height, ba = the height gradient (per tile, / 64)
+// the meadow's canopy seen from above, generated once and mipmapped; the terrain samples it hex-tiled (see canopyTiled())
+// up close, where the blades leave gaps or have thinned out: tufts of blades of the grass's sizes over a kCanopyTile tile.
+// The top blade at each texel: r = its height there (0 = the ground between the tufts, 1 = kHeight), g = its own tone,
+// ba = its upper face's normal (xz)
+const char* codeCanopyTextureCompute = R"(
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout (set = 0, binding = 2, rgba8) uniform writeonly image2D kTextures2DOut[];
+
+layout(push_constant) uniform constants {
+  uint texOut;
+  uint size;
+} pc;
+
+%HASH_FUNC%
+
+const float kTile = 1.5;    // m (kCanopyTile)
+const int kCells = 24;      // per tile side: cells of 6.25 cm, most with a tuft
+const float kHeight = 0.6;  // m: r = 1
+const int kReach = 4;       // cells: the farthest a tuft's blades reach from above
+const uint kBlades = 9u;    // per tuft at most
+
+vec4 rand4(ivec2 cell, uint k) {
+  ivec2 c = ivec2(uint(cell.x) % uint(kCells), uint(cell.y) % uint(kCells)); // (periodic)
+  uvec2 a = pcg2d(uvec2(c) * uvec2(2u, 1u) + uvec2(k * 7919u, k * 104729u + 17u));
+  uvec2 b = pcg2d(a ^ uvec2(0x9e3779b9u, 0x85ebca6bu));
+  return vec4(a >> 8u, b >> 8u) * (1.0 / 16777216.0);
+}
+
+// tufts: blades fanning out from a clump, mostly upright (from above: short strokes around a dark heart)
+void main() {
+  ivec2 xy = ivec2(gl_GlobalInvocationID.xy);
+  if (xy.x >= int(pc.size) || xy.y >= int(pc.size))
+    return;
+  float cell = kTile / float(kCells);
+  vec2 p = (vec2(xy) + 0.5) / float(pc.size) * kTile;
+  ivec2 base = ivec2(floor(p / cell));
+  float top = 0.0, tone = 0.5;
+  vec2 facing = vec2(0.0); // the top blade's normal (xz)
+  for (int j = -kReach; j <= kReach; j++)
+    for (int i = -kReach; i <= kReach; i++) {
+      ivec2 c = base + ivec2(i, j);
+      vec4 tuft = rand4(c, 0u);
+      if (tuft.w > 0.8)
+        continue; // (a gap)
+      vec2 center = (vec2(c) + 0.2 + 0.6 * tuft.xy) * cell;
+      float size = mix(0.6, 1.0, tuft.z);   // the tuft's height
+      uint n = 4u + uint(tuft.w * 6.0);      // its blades
+      float spin = 6.2831853 * fract(tuft.x * 7.31);
+      for (uint k = 0u; k != kBlades; k++) {
+        if (k >= n)
+          break;
+        vec4 r0 = rand4(c, k + 1u), r1 = rand4(c, k + 11u);
+        float a = spin + 6.2831853 * (float(k) + 0.6 * r0.x) / float(n);
+        vec2 dir = vec2(cos(a), sin(a));
+        vec2 root = center + dir * 0.012 * r0.y;
+        float H = kHeight * size * mix(0.5, 1.0, r0.z);
+        float lean = radians(mix(8.0, 40.0, r0.w * r0.w)); // off the vertical, outwards
+        float len = H * sin(lean) * 1.3; // seen from above (the tip bends over further)
+        float w = mix(0.008, 0.018, r1.y);
+        vec2 d = p - root;
+        float along = dot(d, dir);
+        if (along < -0.5 * w || along > len + 0.5 * w)
+          continue;
+        float t = pow(clamp(along / max(len, 1e-4), 0.0, 1.0), 0.67);
+        float across = abs(dot(d, vec2(-dir.y, dir.x)));
+        float halfWidth = 0.5 * w * (1.0 - 0.8 * t * t);
+        float inside = 1.0 - smoothstep(halfWidth - 0.0008, halfWidth + 0.0008, across);
+        float z = H * mix(t, t * (1.0 - 0.35 * t), sin(lean)); // its height there (a leaning blade bends over)
+        if (inside > 0.0 && z / kHeight >= top) {
+          top = mix(top, z / kHeight, inside);
+          tone = mix(tone, r1.z, inside);
+          // its upper face: facing back from its lean, the more upwards the further it bends over
+          float bend = lean + (1.5707963 - lean) * 0.6 * t;
+          facing = mix(facing, -dir * cos(bend), inside);
+        }
+      }
+    }
+  imageStore(kTextures2DOut[pc.texOut], xy, vec4(top, tone, 0.5 + 0.5 * facing));
+}
+)";
+
 const char* codeDetailTextureCompute = R"(
 layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
 
@@ -1939,11 +2023,11 @@ vec3 rockBump(vec3 p, vec3 N, float footprint) {
 }
 
 // Hex-tiling (Mikkelsen 2022, "Practical Real-Time Hex-Tiling"; bgfx's example 49): the plane is split into triangles,
-// each vertex of the grid gets the detail texture at a random offset and rotation, the three around a point blend by
-// their sharpened barycentrics: no period shows (a plain tile repeats in a grid, in stripes at a distance). The gradients
-// are explicit (the offsets break the screen-space derivatives). Returns the albedo variation around 0 (the blend keeps
-// its variance: an average would wash it out) and the height gradient in uv
-vec3 hexTiled(vec2 uv, vec2 dx, vec2 dy) {
+// each vertex of the grid gets the texture at a random offset and rotation, the three around a point blend by their
+// sharpened barycentrics: no period shows (a plain tile repeats in a grid, in stripes at a distance). The gradients are
+// explicit (the offsets break the screen-space derivatives). Returns the texture's variation around its mean (the blend
+// keeps its variance: an average would wash it out); zw are a vector in uv, rotated back
+vec4 hexTiled(uint tex, vec2 uv, vec2 dx, vec2 dy, vec4 mean) {
   vec2 skewed = mat2(1.0, 0.0, -0.57735027, 1.15470054) * (uv * 3.4641016);
   vec2 base = floor(skewed);
   vec3 f = vec3(fract(skewed), 0.0);
@@ -1953,17 +2037,33 @@ vec3 hexTiled(vec2 uv, vec2 dx, vec2 dy) {
   vec3 w = pow(vec3(-f.z * s2, s - f.y * s2, s - f.x * s2), vec3(7.0));
   w /= w.x + w.y + w.z;
   const vec2 corners[3] = vec2[3](vec2(1.0, 1.0), vec2(1.0, 0.0), vec2(0.0, 1.0));
-  vec3 r = vec3(0.0);
+  vec4 r = vec4(0.0);
   for (int i = 0; i != 3; i++) {
     ivec2 v = ivec2(base + mix(1.0 - corners[i], corners[i], s));
     float a = 6.2831853 * hashCell(v + ivec2(7919, 104729));
     mat2 rot = mat2(cos(a), sin(a), -sin(a), cos(a));
     vec2 offset = vec2(hashCell(v), hashCell(v + ivec2(31337, 0)));
-    vec4 t = textureGrad(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texDetail], kSamplers[pc.perFrame.sampDetail])),
-                         rot * uv + offset, rot * dx, rot * dy);
-    r += w[i] * vec3(2.0 * t.r - 1.0, transpose(rot) * (2.0 * t.ba - 1.0));
+    vec4 t = textureGrad(nonuniformEXT(sampler2D(kTextures2D[tex], kSamplers[pc.perFrame.sampDetail])), rot * uv + offset,
+                         rot * dx, rot * dy) - mean;
+    r += w[i] * vec4(t.xy, transpose(rot) * t.zw);
   }
   return r * inversesqrt(dot(w, w));
+}
+
+// the rock detail texture hex-tiled: x = the albedo variation around 0, yz = the height gradient in uv
+vec3 detailTiled(vec2 uv, vec2 dx, vec2 dy) {
+  vec4 r = 2.0 * hexTiled(pc.perFrame.texDetail, uv, dx, dy, vec4(0.5));
+  return vec3(r.x, r.zw);
+}
+
+// the meadow's canopy texture (see codeCanopyTextureCompute) hex-tiled over kCanopyTile tiles, around its mean (its last
+// level): x = the height, y = the tone, zw = the blades' facing (xz)
+const float kCanopyTile = 1.5; // m
+vec4 canopyTiled(vec2 xz, vec2 dx, vec2 dy) {
+  vec4 mean = textureLod(nonuniformEXT(sampler2D(kTextures2D[pc.perFrame.texCanopy], kSamplers[pc.perFrame.sampDetail])),
+                         vec2(0.5), 16.0);
+  vec4 r = hexTiled(pc.perFrame.texCanopy, xz / kCanopyTile, dx / kCanopyTile, dy / kCanopyTile, mean);
+  return vec4(r.xy, 2.0 * r.zw);
 }
 
 // the detail of the steep faces: the detail texture, triplanar (projected along the axes: one over xz would stretch down
@@ -1981,15 +2081,15 @@ vec4 faceDetail(vec3 p, vec3 dpdx, vec3 dpdy, vec3 N, out vec4 fine) {
     vec3 q = p / tiles[i] + vec3(0.37, 0.11, 0.73) * float(i), qx = dpdx / tiles[i], qy = dpdy / tiles[i];
     vec4 d = vec4(0.0);
     if (w.x > 0.0) {
-      vec3 t = hexTiled(q.zy, qx.zy, qy.zy);
+      vec3 t = detailTiled(q.zy, qx.zy, qy.zy);
       d += w.x * vec4(3.0 * t.x, 0.0, k * t.z, k * t.y);
     }
     if (w.y > 0.0) {
-      vec3 t = hexTiled(q.xz, qx.xz, qy.xz);
+      vec3 t = detailTiled(q.xz, qx.xz, qy.xz);
       d += w.y * vec4(3.0 * t.x, k * t.y, 0.0, k * t.z);
     }
     if (w.z > 0.0) {
-      vec3 t = hexTiled(q.xy, qx.xy, qy.xy);
+      vec3 t = detailTiled(q.xy, qx.xy, qy.xy);
       d += w.z * vec4(3.0 * t.x, k * t.y, k * t.z, 0.0);
     }
     sum += vec4(weights[i], 1.0, 1.0, 1.0) * d;
@@ -2281,6 +2381,13 @@ void main() {
   vec3 tufted = mix(meadow, vec3(0.20, 0.17, 0.10), 0.4 * max(0.5 - tussock, 0.0)) * mix(0.8, 1.06, tussock);
   tufted *= 1.0 - 0.7 * pits;
   meadow = mix(tufted, meadow, kept);
+  // up close, from above, the canopy itself (see codeCanopyTextureCompute): its tips yellower, the depths between the
+  // tufts a darker, deeper green, each blade lit its own way (see the bump below). Where its blades are under a few
+  // pixels it would only sparkle: its mean, as before
+  float canopyFade = (1.0 - smoothstep(0.012, 0.035, footprint)) * (1.0 - kept);
+  vec4 canopy = canopyFade > 0.0 ? canopyFade * canopyTiled(xz, dFdx(xz), dFdy(xz)) : vec4(0.0);
+  meadow *= clamp(vec3(1.0) + canopy.x * vec3(0.8, 0.65, 0.4), 0.45, 1.6) * (1.0 + canopy.y * vec3(-0.08, 0.06, -0.08));
+  tussockGrad -= 0.6 * canopy.zw;
   // where the blades thin out (see grassDensity()), the ground between them shows: thatch and soil, not the canopy's green
   // (up close, among the blades, smooth green smudges); less so in the distance, where the slopes read as grassland
   float bare = (1.0 - grassDensity(xz, attr)) * (1.0 - 0.5 * smoothstep(0.3, 1.5, footprint)) * (1.0 - kept);
@@ -8632,8 +8739,10 @@ struct PerFrame {
   uint32_t texShafts;
   uint32_t texDetail;
   uint32_t sampDetail;
+  uint32_t texCanopy;
+  uint32_t padding;
 };
-static_assert(sizeof(PerFrame) == 6 * 64 + 6 * 16 + 42 * 4 + 32);
+static_assert(sizeof(PerFrame) == 6 * 64 + 6 * 16 + 44 * 4 + 32);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
