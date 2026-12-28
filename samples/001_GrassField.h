@@ -5867,14 +5867,23 @@ void main() {
   vec3 bounce = (E0 * L.y * (1.0 - sunGap) + skyIrradiance(vec3(0.0, 1.0, 0.0)) * (1.0 - skyGap)) * 0.5 * (a + aT);
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + bounce * a;
 
-  // the waxy cuticle reflects the sun and the sky; the sun's highlights fade once the blades get thinner than a pixel. The
-  // sky seen in reflection is behind the blades around: the canopy's gap fraction along the reflected direction
+  // the waxy cuticle reflects the sun and the sky: thin streaks along the blades; against a low sun the flatter ones catch
+  // it at a grazing angle, a sheen over the meadow. The sky seen in reflection is behind the blades around: the canopy's
+  // gap fraction along the reflected direction
   vec3 R = reflect(-V, N);
   float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyVisibility(v_WorldPos, 4.0);
-  // (the sun's highlights on swaying blades thinner than a few pixels twinkle: rougher, gone by 15 m)
-  float roughness = wetRoughness(solid || fern ? 0.85 : mix(0.5, 0.75, smoothstep(4.0, 25.0, dist)), pc.perFrame.wetness);
-  float sheen = (1.0 - smoothstep(5.0, 15.0, dist)) * (fern ? 0.3 : 1.0); // (a fern's fronds: matte, not waxy)
-  vec3 color = crevice * (E * (a * max(NdotL, 0.0) + leafTransmission(aT, NdotL, L, V)) + sky) / PI +
+  float roughness = wetRoughness(solid || fern ? 0.85 : mix(0.3, 0.7, smoothstep(4.0, 40.0, dist)), pc.perFrame.wetness);
+  // specular antialiasing (Tokuyoshi and Kaplanyan 2019): the normals a pixel spans widen the lobe; the swaying blades
+  // thinner than a few pixels get a dim sheen, not sparkles
+  vec3 dNdx = dFdx(N), dNdy = dFdy(N);
+  float alpha2 = roughness * roughness * roughness * roughness;
+  roughness = sqrt(sqrt(clamp(alpha2 + min(0.5 * (dot(dNdx, dNdx) + dot(dNdy, dNdy)), 0.18), 0.0, 1.0)));
+  float sheen = mix(1.0, 0.5, smoothstep(5.0, 15.0, dist)) * (fern ? 0.3 : 1.0); // (a fern's fronds: matte, not waxy)
+  // the blades against the sun: thin, more forward-scattering than leaves (see leafTransmission()), the light through
+  // them a yellow-green
+  float glowLobe = pow(max(dot(-L, V), 0.0), 8.0) * 4.5;
+  vec3 glow = 1.6 * aT * max(-NdotL, 0.0) * (0.5 + 0.5 * glowLobe);
+  vec3 color = crevice * (E * (a * max(NdotL, 0.0) + glow) + sky) / PI +
                E * specularGGX(N, V, L, roughness, 0.04) * sheen + skySpecular(N, V, roughness, 0.04, 1.0) * specGap;
   out_FragColor = vec4(outputRadiance(color, v_WorldPos), 1.0);
 }
