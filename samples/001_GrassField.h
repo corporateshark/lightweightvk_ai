@@ -5503,10 +5503,11 @@ void main() {
   vec3 cam = pc.perFrame.cameraPos.xyz;
   float ground = terrainHeight(xz, 1.0);
   vec2 cover = grassCover(xz, ground);
-  vec2 lumpGrad; // (the tussocks, see tussocks(): taller and denser on them, thinner in the gaps)
+  // (the tussocks, see tussocks(): taller and denser on them, short and thin in the gaps; the clumps of a meadow)
+  vec2 lumpGrad;
   float lump = tussocks(xz, 0.0, lumpGrad);
   float hillKept = keptHill(xz);
-  cover *= mix(vec2(mix(0.75, 1.0, smoothstep(0.0, 0.5, lump)), mix(0.7, 1.15, lump)), vec2(1.0), hillKept);
+  cover *= mix(vec2(mix(0.55, 1.0, smoothstep(0.0, 0.6, lump)), mix(0.45, 1.2, lump)), vec2(1.0), hillKept);
   cover.x *= 1.0 - (1.0 - hillKept) * smoothstep(0.2, 0.6, turfPits(xz, 0.0)); // (the holes in the turf)
   float d = distance(vec3(xz.x, ground, xz.y), cam);
   float cosView = abs(cam.y - ground) / max(d, 1e-3);
@@ -5676,6 +5677,8 @@ void main() {
 
     vec3 color = mix(baseColor, tipColor, t);
     color = mix(color, vec3(0.42, 0.36, 0.18) * (0.35 + 0.65 * t), dry);
+    // the gaps between the tussocks in their shade, deepest at the blades' bases
+    color *= mix(mix(0.6 + 0.2 * t, 1.06, smoothstep(0.0, 0.7, lump)), 1.0, hillKept);
     color = mix(color, vec3(0.80, 0.84, 0.90), pc.perFrame.snow * smoothstep(0.2, 1.0, t) * 0.75);
     // the blade's own surface (its random orientation, not the camera-facing quad): the normal of the bent blade,
     // rounded across its width (Wohllaib 2021); far away it tends to the average of the blades, the ground's normal
@@ -5839,12 +5842,14 @@ void main() {
   vec3 aT = solid ? vec3(0.0) : a * kBladeTransmission;
 
   // the canopy: the blades above shade the ones below (Beer-Lambert in a turbid medium of randomly oriented blades,
-  // G = 0.5; a meadow's leaf area index ~2): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit);
-  // bent blades crowd closer to the ground. The shadow map holds the blades' shadows at a coarser scale: half of it here
+  // G = 0.5; a meadow's leaf area index ~2, clumped into tufts: ~1.2 effective, the light falls through the gaps between
+  // them): the sunlight along the sun, the sky light over the hemisphere (~0.8 per unit); bent blades crowd closer to the
+  // ground. The shadow map holds the blades' shadows at a coarser scale: half of it here
   // (the multisampled interpolants extrapolate outside the blade: clamped)
   // (the bend along the blade, as in the mesh shader: per pixel, so that it does not depend on the blade's segments)
   float t = clamp(v_Height, 0.0, 1.0);
-  float above = solid ? 0.0 : 2.0 * (1.0 - t) * (1.0 + clamp(v_BendAmount * t * t * t * 0.8, 0.0, 0.5)) * (1.0 - 0.4 * comb);
+  float above = solid ? 0.0 : 1.2 * (1.0 - t) * (1.0 + clamp(v_BendAmount * t * t * t * 0.8, 0.0, 0.5)) *
+                                 (1.0 - 0.4 * comb);
   // the hotspot: with the sun behind the camera, the gaps a blade is seen through are the gaps the sun shines through
   // (correlated gaps, Kuusk 1985: over the angular width of a blade across the canopy's depth)
   float hotspot = 1.0 - exp(-acos(clamp(dot(L, V), -1.0, 1.0)) / 0.1);
@@ -5852,14 +5857,14 @@ void main() {
   float skyGap = exp(-0.9 * above);
   // depth in the sward: dark crevices between the blades' bases (the ground and the litter the light hardly reaches),
   // bright tips standing clear of their neighbours (about as much light overall)
-  float crevice = solid ? 1.0 : mix(0.55, 1.0, smoothstep(0.0, 0.25, v_Height)) * (1.0 + 0.3 * smoothstep(0.6, 1.0, v_Height));
+  float crevice = solid ? 1.0 : mix(0.8, 1.0, smoothstep(0.0, 0.25, v_Height)) * (1.0 + 0.3 * smoothstep(0.6, 1.0, v_Height));
   vec4 shadowCoords = pc.perFrame.light * vec4(v_WorldPos - pc.perFrame.cameraPos.xyz, 1.0);
   vec3 E0 = sunIrradiance(v_WorldPos) * shadow(shadowCoords) * canopySunlight(v_WorldPos, 4.0, shadowMapWeight(shadowCoords));
   vec3 E = E0 * sunGap;
   float ao = sampleSSAO() * skyGap * skyVisibility(v_WorldPos, 4.0);
-  // the sunlight the blades around reflect and transmit (one bounce, arriving from all sides): what the canopy
-  // intercepted above this height, spread over its leaf area
-  vec3 bounce = E0 * L.y * (1.0 - sunGap) * 0.5 * (a + aT);
+  // the sunlight and the sky light the blades around reflect and transmit (one bounce, arriving from all sides): what the
+  // canopy intercepted above this height, spread over its leaf area
+  vec3 bounce = (E0 * L.y * (1.0 - sunGap) + skyIrradiance(vec3(0.0, 1.0, 0.0)) * (1.0 - skyGap)) * 0.5 * (a + aT);
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + bounce * a;
 
   // the waxy cuticle reflects the sun and the sky; the sun's highlights fade once the blades get thinner than a pixel. The
