@@ -975,11 +975,20 @@ VULKAN_APP_MAIN {
       species[i] = makeSpecies(SpeciesId(i));
     const float speciesWeights[Species_Count] = {0.25f, 0.2f, 0.2f, 0.2f, 0.15f};
 
-    // place trees with minimum spacing, keeping a clearing in front of the initial camera
+    // place trees with minimum spacing, keeping a clearing in front of the initial camera; none on the footpaths
+    auto attribAt = [&attribNear](float x, float z) {
+      const float texel = 2.0f * kWorldHalf / kHeightmapSize;
+      const size_t ix = std::clamp(int((x + kWorldHalf) / texel), 0, (int)kHeightmapSize - 1);
+      const size_t iz = std::clamp(int((z + kWorldHalf) / texel), 0, (int)kHeightmapSize - 1);
+      const uint8_t* a = &attribNear[(iz * kHeightmapSize + ix) * 4];
+      return vec4(a[0], a[1], a[2], a[3]) / 255.0f;
+    };
     std::vector<vec3> positions;
     for (int attempt = 0; positions.size() < kNumTrees && attempt < 100000; attempt++) {
       const vec3 candidate(distTree(treeRng), 0.0f, distTree(treeRng));
       if (glm::length(vec2(candidate.x, candidate.z - 3.0f)) < 6.5f)
+        continue;
+      if (onFootpathCPU(vec2(candidate.x, candidate.z), attribAt(candidate.x, candidate.z)))
         continue;
       bool tooClose = false;
       for (const vec3& p : positions) {

@@ -1247,7 +1247,7 @@ float tussocks(vec2 p, float footprint, out vec2 grad) {
 
 // the fields of the farmland, walled in by dry-stone walls (see codeWallTask): one field per cell of a jittered
 // grid, the walls along the edges between the fields (the Voronoi diagram of the cells' sites), a few of them gone;
-// only where the land is farmed (the open, gentle, low ground), the walls end where it does (kFieldCell: see consts)
+// only where the land is farmed (the flat, open valley floors), the walls end where it does (kFieldCell: see consts)
 
 vec2 fieldSite(ivec2 c) {
   uvec2 h = pcg2d(uvec2(c) * uvec2(1597334677u, 3812015801u) + uvec2(0x5bd1e995u, 0x1b873593u));
@@ -1261,12 +1261,10 @@ bool fieldWallKept(ivec2 a, ivec2 b) {
   return float(h.x >> 8u) * (1.0 / 16777216.0) > 0.12;
 }
 
-// [0..1] how much p is farmland: not in the forest, not up the steep slopes or the mountains
+// [0..1] how much p is farmland: the valley floors (flat, open ground), not the hills' slopes, the forest or the mountains
 float fieldFarm(vec2 p) {
-  vec4 a = terrainAttrib(p, 0.0);
-  float tanSlope = a.a * 4.0;
-  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
-  return (1.0 - smoothstep(0.05, 0.25, a.g)) * (1.0 - smoothstep(0.12, 0.22, slope)) *
+  vec4 a = terrainAttrib(p, 32.0); // (the lie of the land, not its bumps)
+  return (1.0 - smoothstep(0.05, 0.25, a.g)) * (1.0 - smoothstep(0.1, 0.18, a.a * 4.0)) * // (tan: up to 6-10 degrees)
          (1.0 - smoothstep(600.0, 800.0, terrainHeight(p, 16.0)));
 }
 
@@ -4799,7 +4797,7 @@ vec2 grassCover(vec2 p, float h, bool paths, uint walls, ivec2 wallBase) {
   float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x) * mix(0.8, 1.25, wet);
   heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
   heightScale *= 1.0 - 0.4 * steep * (1.0 - keptHill(p));
-  heightScale *= 1.0 - 0.7 * path.y; // trampled along the paths
+  heightScale *= (1.0 - 0.7 * path.y) * (1.0 - 0.75 * path.x); // trampled along the paths, the few blades on them short
   if (walls != 0u) // none in the walls (see fieldWallsNear())
     cover *= max(smoothstep(0.55, 0.85, fieldWallLines(p, walls, wallBase)), wallGap(path));
   return vec2(cover, heightScale);
@@ -8913,6 +8911,8 @@ void main() {
   pSolitary *= rooted;
   if (r1.x >= pTree + pYoung + pSolitary + pBush)
     return;
+  if (footpath(p, attr, 0.0).y > 0.0) // none on the footpaths or their verges (see footpath())
+    return;
   bool young = r1.x >= pTree && r1.x < pTree + pYoung;
   bool solitary = r1.x >= pTree + pYoung && r1.x < pTree + pYoung + pSolitary;
   bool bush = r1.x >= pTree + pYoung + pSolitary;
@@ -9323,6 +9323,36 @@ static float valueNoise(float px, float py) {
   const float uy = fy * fy * fy * (fy * (fy * 6.0f - 15.0f) + 10.0f);
   const float a = hashCell(ix, iy), b = hashCell(ix + 1, iy), c = hashCell(ix, iy + 1), d = hashCell(ix + 1, iy + 1);
   return 2.0f * (a + (b - a) * ux + (c - a) * uy + (a - b - c + d) * ux * uy) - 1.0f;
+}
+
+// CPU mirror of noised() in codeHashFunc: the value noise and its derivatives
+static vec3 noisedCPU(float px, float py) {
+  const float flx = floorf(px), fly = floorf(py);
+  const int32_t ix = (int32_t)flx, iy = (int32_t)fly;
+  const vec2 f(px - flx, py - fly);
+  const vec2 u = f * f * f * (f * (f * 6.0f - 15.0f) + 10.0f);
+  const vec2 du = 30.0f * f * f * (f * (f - 2.0f) + 1.0f);
+  const float a = hashCell(ix, iy), b = hashCell(ix + 1, iy), c = hashCell(ix, iy + 1), d = hashCell(ix + 1, iy + 1);
+  const float k1 = b - a, k2 = c - a, k4 = a - b - c + d;
+  return vec3(2.0f * (a + k1 * u.x + k2 * u.y + k4 * u.x * u.y) - 1.0f, 2.0f * du * vec2(k1 + k4 * u.y, k2 + k4 * u.x));
+}
+
+// CPU mirror of footpath() in codeTerrainFunc: true on a footpath or its verges (attr: the terrain attributes at p)
+static bool onFootpathCPU(vec2 p, vec4 attr) {
+  const float tanSlope = attr.a * 4.0f;
+  const float slope = 1.0f - 1.0f / sqrtf(1.0f + tanSlope * tanSlope);
+  const vec2 q = p * 0.0012f + vec2(31.0f, 7.0f);
+  const float open = (1.0f - glm::smoothstep(0.08f, 0.25f, attr.g)) * (1.0f - glm::smoothstep(0.12f, 0.25f, slope)) *
+                     glm::smoothstep(-0.45f, -0.15f, noisedCPU(q.x, q.y).x);
+  if (open <= 0.0f)
+    return false;
+  const float f = 0.006f;
+  const vec2 pa = p * f + vec2(3.7f, 9.1f), pb = p * (3.1f * f) + vec2(1.3f, 4.4f);
+  const vec3 a = noisedCPU(pa.x, pa.y), b = noisedCPU(pb.x, pb.y);
+  const float v = a.x + 0.2f * b.x;
+  const vec2 g = (vec2(a.y, a.z) + 0.2f * 3.1f * vec2(b.y, b.z)) * f;
+  const float d = fabsf(v) / std::max(glm::length(g), 1e-5f);
+  return d < 0.6f + 0.25f * b.x + 1.5f; // (its half-width and verges)
 }
 
 // CPU mirror of terrainDetail() in codeTerrainFunc
