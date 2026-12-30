@@ -64,6 +64,8 @@ constexpr uint32_t kAerialLutSize = 48; // depth slices
 constexpr float kAerialMaxKm = 64.0f; // aerial perspective slices are spread quadratically up to this distance
 constexpr uint32_t kShadowMapSize = 4096;
 constexpr uint32_t kShadowMapFarSize = 4096; // the far cascade: the trees out to 1.5 km
+constexpr uint32_t kShadowMapWallSize = 4096; // the dry-stone walls past the near cascade (see texShadowWalls)
+constexpr float kShadowWallHalf = 800.0f; // its box's half-size (m): 0.39 m texels, a wall ~3 of them across
 constexpr uint32_t kNumTrees = 52;
 constexpr uint32_t kMaxStemLevels = 4;
 constexpr uint32_t kNoParent = 0xFFFFFFFFu;
@@ -126,6 +128,7 @@ constexpr uint32_t kForestDraws = kNearSlots * kTreeDrawLevels;
 constexpr uint32_t kFieldDraws = kForestDraws; // tree draw ranges: forest, field trees, impostor bakes
 constexpr uint32_t kBakeDraws = kFieldDraws + kTreeDrawLevels;
 constexpr float kForestCell = 6.0f; // one candidate tree per cell
+constexpr float kFieldCell = 110.0f; // one field per cell, walled in by dry-stone walls (see codeWallCommon)
 constexpr uint32_t kForestBlock = 16; // cells per side of a block: a workgroup of the forest scattering (its local size)
 constexpr uint32_t kForestBoundsLevel = 2; // the terrain quadtree level of the blocks' height ranges (128 m nodes)
 constexpr float kMaxTreeScale = 2.0f; // no tree is scaled more (see codeForestCompute)
@@ -218,6 +221,8 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   vec4 shadowFarScale;  // shadow map coordinates -> far cascade: xyz * scale + offset; w = depth per meter
   vec4 shadowFarOffset;
   vec4 shadowFarFade;   // xy: the far cascade's fade box relative to its map (it follows the camera, the map is cached)
+  vec4 shadowWallScale; // shadow map coordinates -> the walls' cascade (texShadowWalls): xyz * scale + offset
+  vec4 shadowWallOffset;
   mat4 casterView;      // the near shadow map: the camera's clip matrix, the casters' shadows fall into its view; else 0
   float time;
   uint windTex;
@@ -272,7 +277,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texDetail;           // the rock detail texture (see codeDetailTextureCompute)
   uint sampDetail;
   uint texCanopy;           // the meadow's canopy from above (see codeCanopyTextureCompute)
-  uint padding;
+  uint texShadowWalls;      // the dry-stone walls past the near shadow map: their shadows are too small for the far one
 };
 )";
 
@@ -402,6 +407,14 @@ float shadow(vec4 s, float farBias, vec2 dzduv, float wNear) {
   float near = wNear > 0.0 ? softShadow(pc.perFrame.texShadow, vec3(s.x, 1.0 - s.y, s.z + pc.perFrame.lightDir.w), dzduv) : 1.0;
   if (wNear >= 1.0)
     return near;
+  // the dry-stone walls (see texShadowWalls): only they are in it, their shadows darken the far cascade's
+  vec3 w = s.xyz * pc.perFrame.shadowWallScale.xyz + pc.perFrame.shadowWallOffset.xyz;
+  float wWalls = shadowCascadeWeight(w, 0.85);
+  float walls = 1.0;
+  if (wWalls > 0.0) {
+    float bias = pc.perFrame.lightDir.w - (0.15 + max(farBias, 0.0)) * pc.perFrame.shadowFarScale.w; // (m: its texels are finer)
+    walls = mix(1.0, textureBindless2DShadow(pc.perFrame.texShadowWalls, pc.perFrame.sampShadow, vec3(w.x, 1.0 - w.y, w.z + bias)), wWalls);
+  }
   vec3 f = shadowFarCoords(s.xyz);
   float wFar = shadowFarWeight(f);
   float far = 1.0;
@@ -410,7 +423,7 @@ float shadow(vec4 s, float farBias, vec2 dzduv, float wNear) {
     float bias = pc.perFrame.lightDir.w - (0.4 + farBias) * pc.perFrame.shadowFarScale.w;
     far = mix(1.0, PCF3(pc.perFrame.texShadowFar, vec3(f.x, 1.0 - f.y, f.z + bias)), wFar);
   }
-  return mix(far, near, wNear);
+  return mix(far * walls, near, wNear);
 }
 
 float shadow(vec4 s, float farBias, vec2 dzduv) {
@@ -1230,6 +1243,95 @@ float tussocks(vec2 p, float footprint, out vec2 grad) {
   float fb = 0.35 * (1.0 - smoothstep(0.12, 0.45, footprint * 0.4));
   grad = kTussockRelief * (fa * 0.15 * a.yz + fb * 0.4 * b.yz);
   return smoothstep(-0.55, 0.3, fa * a.x + fb * b.x); // (broad tops, narrow gaps)
+}
+
+// the fields of the farmland, walled in by dry-stone walls (see codeWallTask): one field per cell of a jittered
+// grid, the walls along the edges between the fields (the Voronoi diagram of the cells' sites), a few of them gone;
+// only where the land is farmed (the open, gentle, low ground), the walls end where it does (kFieldCell: see consts)
+
+vec2 fieldSite(ivec2 c) {
+  uvec2 h = pcg2d(uvec2(c) * uvec2(1597334677u, 3812015801u) + uvec2(0x5bd1e995u, 0x1b873593u));
+  return (vec2(c) + 0.5 + 0.7 * (vec2(h >> 8u) * (1.0 / 16777216.0) - 0.5)) * kFieldCell;
+}
+
+bool fieldWallKept(ivec2 a, ivec2 b) {
+  bool swap = b.y < a.y || (b.y == a.y && b.x < a.x);
+  ivec2 lo = swap ? b : a, hi = swap ? a : b;
+  uvec2 h = pcg2d(uvec2(lo) * uvec2(2654435761u, 805459861u) + uvec2(hi) * uvec2(3266489917u, 668265263u));
+  return float(h.x >> 8u) * (1.0 / 16777216.0) > 0.12;
+}
+
+// [0..1] how much p is farmland: not in the forest, not up the steep slopes or the mountains
+float fieldFarm(vec2 p) {
+  vec4 a = terrainAttrib(p, 0.0);
+  float tanSlope = a.a * 4.0;
+  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  return (1.0 - smoothstep(0.05, 0.25, a.g)) * (1.0 - smoothstep(0.12, 0.22, slope)) *
+         (1.0 - smoothstep(600.0, 800.0, terrainHeight(p, 16.0)));
+}
+
+// the two walls nearest to p, packed (see fieldWallLines()): the field's cell relative to base (2 bits a coordinate),
+// the offsets of the two cells across them (4 bits each), bit 12 the second one, bit 13 any; 0 if none near p
+uint fieldWallsNear(vec2 p, ivec2 base, float within) {
+  if (fieldFarm(p) < 0.25)
+    return 0u;
+  ivec2 c0 = ivec2(floor(p / kFieldCell));
+  float best = 1e30;
+  ivec2 ca = c0;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      ivec2 c = c0 + ivec2(x, y);
+      vec2 d = p - fieldSite(c);
+      if (dot(d, d) < best) {
+        best = dot(d, d);
+        ca = c;
+      }
+    }
+  vec2 A = fieldSite(ca);
+  float d1 = 1e9, d2 = 1e9;
+  ivec2 o1 = ivec2(0), o2 = ivec2(0);
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      ivec2 o = ivec2(x, y);
+      if (o == ivec2(0) || !fieldWallKept(ca, ca + o))
+        continue;
+      vec2 B = fieldSite(ca + o);
+      float d = -dot(p - 0.5 * (A + B), normalize(B - A));
+      if (d < d1) {
+        d2 = d1;
+        o2 = o1;
+        d1 = d;
+        o1 = o;
+      } else if (d < d2) {
+        d2 = d;
+        o2 = o;
+      }
+    }
+  if (d1 > within)
+    return 0u;
+  ivec2 rel = clamp(ca - base, ivec2(-1), ivec2(1)) + 1;
+  return uint(rel.x) | (uint(rel.y) << 2u) | (uint(o1.x + 1) << 4u) | (uint(o1.y + 1) << 6u) | (uint(o2.x + 1) << 8u) |
+         (uint(o2.y + 1) << 10u) | (d2 < within ? 1u << 12u : 0u) | (1u << 13u);
+}
+
+// [0..1] a wall's gap where a footpath crosses it (path: see footpath()), about 3 m wide
+float wallGap(vec2 path) {
+  return smoothstep(0.15, 0.25, path.y);
+}
+
+// the distance from p to the nearest of those walls (the lines of their edges), or 1e9
+float fieldWallLines(vec2 p, uint walls, ivec2 base) {
+  if ((walls >> 13u) == 0u)
+    return 1e9;
+  ivec2 ca = base + ivec2(int(walls & 3u) - 1, int((walls >> 2u) & 3u) - 1);
+  vec2 A = fieldSite(ca);
+  vec2 B = fieldSite(ca + ivec2(int((walls >> 4u) & 3u) - 1, int((walls >> 6u) & 3u) - 1));
+  float d = abs(dot(p - 0.5 * (A + B), normalize(B - A)));
+  if (((walls >> 12u) & 1u) != 0u) {
+    B = fieldSite(ca + ivec2(int((walls >> 8u) & 3u) - 1, int((walls >> 10u) & 3u) - 1));
+    d = min(d, abs(dot(p - 0.5 * (A + B), normalize(B - A))));
+  }
+  return d;
 }
 
 // footpaths over the open meadows and pastures: the lines where a smooth noise crosses zero (they wander, fork
@@ -4674,7 +4776,7 @@ struct GrassPayload {
 };
 
 // x = how much grass grows here [0..1], y = blade height multiplier
-vec2 grassCover(vec2 p, float h, bool paths) {
+vec2 grassCover(vec2 p, float h, bool paths, uint walls, ivec2 wallBase) {
   vec4 a = textureBindless2DLod(pc.perFrame.texAttrib, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0);
   float curvature = a.r * 2.0 - 1.0;
   float breakup = a.b - 0.5;
@@ -4698,6 +4800,8 @@ vec2 grassCover(vec2 p, float h, bool paths) {
   heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
   heightScale *= 1.0 - 0.4 * steep * (1.0 - keptHill(p));
   heightScale *= 1.0 - 0.7 * path.y; // trampled along the paths
+  if (walls != 0u) // none in the walls (see fieldWallsNear())
+    cover *= max(smoothstep(0.55, 0.85, fieldWallLines(p, walls, wallBase)), wallGap(path));
   return vec2(cover, heightScale);
 }
 
@@ -4829,7 +4933,7 @@ void main() {
         corner[k] = h;
       hmin = min(hmin, h);
       hmax = max(hmax, h);
-      coverMax = max(coverMax, grassCover(p, h, false).x);
+      coverMax = max(coverMax, grassCover(p, h, false, 0u, ivec2(0)).x);
     }
     hmin -= rocksOnly ? 0.5 * T : 0.0;
     hmax += rocksOnly ? 0.5 * T : 0.0;
@@ -4883,17 +4987,20 @@ void main() {
       vec4 attr = terrainAttrib(c, 0.0);
       float rocks = kRockDensity * T * T * rockShare(c, attr);
       uint numRocks = min(uint(rocks + float(h.x >> 8u) * (1.0 / 16777216.0)), 3u);
-      // a footpath (or its verges) near the tile: its blades look it up (see grassCover())
+      // a footpath (or its verges) near the tile: its blades look it up (see grassCover()); the field walls through it
       bool paths = footpath(c, attr, 4.5).x > 0.0;
+      ivec2 wallBase = ivec2(floor(c / kFieldCell));
+      uint walls = fieldWallsNear(c, wallBase, 3.5);
       uint lods = 0u;
       bool small = false;
       for (uint k = 0u; k < numRocks; k++) {
         uint lod = rockLod(tile.tile, k);
-        // (none on the footpaths)
-        if (lod != 0u && paths) {
+        // (none on the footpaths, none in the walls)
+        if (lod != 0u && (paths || walls != 0u)) {
           uvec2 state = rockSeed(tile.tile, k);
           vec2 xz = (vec2(tile.tile) + rand2(state)) * pc.tileSize;
-          lod = footpath(xz, terrainAttrib(xz, 0.0), 0.0).y < 0.5 ? lod : 0u;
+          bool clear = !paths || footpath(xz, terrainAttrib(xz, 0.0), 0.0).y < 0.5;
+          lod = clear && fieldWallLines(xz, walls, wallBase) > 1.8 ? lod : 0u;
         }
         lods |= lod << (3u * k);
         small = small || lod == 1u;
@@ -4901,6 +5008,7 @@ void main() {
       }
       groups += small ? 1u : 0u;
       tile.numPlants = numPlants | (lods << 16u) | (paths ? 1u << 31u : 0u);
+      tile.segments |= walls << 16u; // (in the high bits of its segments, see grassCover())
     }
   }
 
@@ -5468,6 +5576,8 @@ void main() {
     if (payload.tiles[k].firstGroup <= g)
       t = k;
   GrassTile tile = payload.tiles[t];
+  uint wallBits = tile.segments >> 16u; // the field walls through it (see fieldWallsNear())
+  tile.segments &= 0xffffu;
   if (g - tile.firstGroup >= tile.bladeGroups) {
     uint group = g - tile.firstGroup - tile.bladeGroups;
     uint plantGroups = ((tile.numPlants & 0xffffu) + plantsPerGroup() - 1u) / plantsPerGroup();
@@ -5556,7 +5666,8 @@ void main() {
   // density and size from the terrain and the distance
   vec3 cam = pc.perFrame.cameraPos.xyz;
   float ground = terrainHeight(xz, 1.0);
-  vec2 cover = grassCover(xz, ground, (tile.numPlants >> 31u) != 0u);
+  vec2 cover = grassCover(xz, ground, (tile.numPlants >> 31u) != 0u, wallBits,
+                          ivec2(floor((vec2(tile.tile) + 0.5) * pc.tileSize / kFieldCell)));
   // (the tussocks, see tussocks(): taller and denser on them, short and thin in the gaps; the clumps of a meadow)
   vec2 lumpGrad;
   float lump = tussocks(xz, 0.0, lumpGrad);
@@ -5808,6 +5919,251 @@ float rockNoise(vec3 p) {
 }
 )";
 
+// Shared GLSL: dry-stone walls around the fields of the farmland (see fieldSite()): shared by their task and mesh shaders
+// (injected as %WALL_COMMON%). Each wall is a ridge of stone along an edge between two fields, wobbling a little,
+// uneven along its top, following the ground; cut along its length into sections, as many as its distance needs, in
+// chunks of kWallChunk (a mesh workgroup each). The grass's fragment shaders shade it (v_Height 3: a wall, see
+// wallStones())
+const char* codeWallCommon = R"(
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  ivec2 cellOrigin; // the field cells around the camera
+  uint gridSize;
+  float range;      // no walls beyond
+  float pixelAngle; // main camera: angle covered by a pixel (radians)
+} pc;
+
+const uint kWallChunk = 16u;   // sections per mesh workgroup
+const uint kWallProfile = 7u;  // vertices across a wall
+const uint kWallsPerTask = 32u; // field cells per task workgroup, each with up to 4 walls
+
+struct WallSegment {
+  vec4 ends;       // xy, zw: its two ends
+  uint firstGroup;
+  uint sections;
+  uint chunks;
+  uint seed;
+};
+
+struct WallPayload {
+  uint numSegments;
+  WallSegment segs[kWallsPerTask * 4u];
+};
+)";
+
+const char* codeWallTask = R"(
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+%BINDLESS%
+%PER_FRAME%
+%WALL_COMMON%
+%CONSTS%
+%HASH_FUNC%
+%TERRAIN_FUNC%
+
+taskPayloadSharedEXT WallPayload payload;
+
+shared uint sNumSegments;
+shared uint sGroups;
+
+bool boxVisible(mat4 vp, vec3 bmin, vec3 bmax) {
+  uint outside = 63u;
+  for (int i = 0; i != 8; i++) {
+    vec3 c = vec3((i & 1) != 0 ? bmax.x : bmin.x, (i & 2) != 0 ? bmax.y : bmin.y, (i & 4) != 0 ? bmax.z : bmin.z);
+    vec4 p = vp * vec4(c, 1.0);
+    uint o = 0u;
+    if (p.x < -p.w) o |= 1u;
+    if (p.x > p.w) o |= 2u;
+    if (p.y < -p.w) o |= 4u;
+    if (p.y > p.w) o |= 8u;
+    if (p.z < 0.0) o |= 16u;
+    if (p.z > p.w) o |= 32u;
+    outside &= o;
+  }
+  return outside == 0u;
+}
+
+void main() {
+  if (gl_LocalInvocationIndex == 0u) {
+    sNumSegments = 0u;
+    sGroups = 0u;
+  }
+  barrier();
+  uint i = gl_GlobalInvocationID.x;
+  if (i < pc.gridSize * pc.gridSize) {
+    ivec2 cell = pc.cellOrigin + ivec2(i % pc.gridSize, i / pc.gridSize);
+    vec2 A = fieldSite(cell);
+    vec3 cam = pc.perFrame.cameraPos.xyz;
+    mat4 vp = pc.perFrame.proj * pc.perFrame.view;
+    // the edges to the cells after this one: each edge is one cell's
+    const ivec2 kOwn[4] = ivec2[4](ivec2(1, 0), ivec2(-1, 1), ivec2(0, 1), ivec2(1, 1));
+    for (int e = 0; e != 4; e++) {
+      ivec2 cb = cell + kOwn[e];
+      if (!fieldWallKept(cell, cb))
+        continue;
+      vec2 B = fieldSite(cb);
+      // the bisector of the two sites, cut by every other site's (the points closer to them than to A)
+      vec2 m = 0.5 * (A + B);
+      vec2 dir = normalize(vec2(A.y - B.y, B.x - A.x));
+      float t0 = -kFieldCell, t1 = kFieldCell;
+      for (int y = -2; y <= 2; y++)
+        for (int x = -2; x <= 2; x++) {
+          ivec2 cc = cell + ivec2(x, y);
+          if (cc == cell || cc == cb)
+            continue;
+          vec2 ac = fieldSite(cc) - A;
+          float k = dot(dir, ac);
+          float c0 = dot(m - (A + 0.5 * ac), ac);
+          if (abs(k) < 1e-5) {
+            t1 = c0 > 0.0 ? -1e9 : t1;
+            continue;
+          }
+          if (k > 0.0)
+            t1 = min(t1, -c0 / k);
+          else
+            t0 = max(t0, -c0 / k);
+        }
+      if (t1 - t0 < 1.0)
+        continue;
+      vec2 P0 = m + dir * t0, P1 = m + dir * t1;
+      vec2 mid = 0.5 * (P0 + P1);
+      float farm = max(max(fieldFarm(P0), fieldFarm(P1)), fieldFarm(mid));
+      farm = max(farm, max(fieldFarm(0.5 * (P0 + mid)), fieldFarm(0.5 * (P1 + mid))));
+      if (farm < 0.3)
+        continue;
+      float len = t1 - t0;
+      float h0 = terrainHeight(P0, 8.0), h1 = terrainHeight(P1, 8.0), hm = terrainHeight(mid, 8.0);
+      float pad = 2.0 + 0.08 * len;
+      vec3 bmin = vec3(min(P0, P1).x - 1.0, min(min(h0, h1), hm) - pad, min(P0, P1).y - 1.0) - cam;
+      vec3 bmax = vec3(max(P0, P1).x + 1.0, max(max(h0, h1), hm) + pad + 1.5, max(P0, P1).y + 1.0) - cam;
+      float dMin = length(max(max(bmin, -bmax), vec3(0.0)));
+      if (dMin > pc.range || !boxVisible(vp, bmin, bmax))
+        continue;
+      // a section every few pixels of its nearest point
+      float spacing = clamp(dMin * pc.pixelAngle * 8.0, 0.4, 30.0);
+      uint sections = max(uint(ceil(len / spacing)), 1u);
+      uint chunks = (sections + kWallChunk - 1u) / kWallChunk;
+      uint slot = atomicAdd(sNumSegments, 1u);
+      uint g = atomicAdd(sGroups, chunks);
+      uvec2 h = pcg2d(uvec2(cell) * uvec2(747796405u, 2891336453u) + uvec2(e));
+      payload.segs[slot] = WallSegment(vec4(P0, P1), g, sections, chunks, h.x);
+    }
+  }
+  barrier();
+  if (gl_LocalInvocationIndex == 0u)
+    payload.numSegments = sNumSegments;
+  EmitMeshTasksEXT(sGroups, 1, 1);
+}
+)";
+
+const char* codeWallMesh = R"(
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+layout(triangles, max_vertices = 119, max_primitives = 192) out;
+out gl_MeshPerVertexEXT {
+  invariant vec4 gl_Position; // the depth prepass and the main pass get the same depth (an equal depth test)
+} gl_MeshVerticesEXT[];
+
+// the same outputs as the grass (its fragment shaders shade the walls)
+#if defined(GRASS_DEPTH_ONLY)
+layout (location=0) out float v_Height[];
+layout (location=1) out float v_Gust[];
+#else
+layout (location=0) out vec3 v_Color[];
+layout (location=1) out float v_Height[];
+layout (location=2) out vec3 v_Normal[];
+layout (location=3) out float v_BendAmount[];
+layout (location=4) out vec3 v_WorldPos[];
+layout (location=5) out float v_Gust[];
+#endif
+
+%BINDLESS%
+%PER_FRAME%
+%WALL_COMMON%
+%CONSTS%
+%HASH_FUNC%
+%TERRAIN_FUNC%
+
+taskPayloadSharedEXT WallPayload payload;
+
+// each section's line across the wall, shared by its profile's vertices
+shared vec4 sSection[kWallChunk + 1u]; // xy = its middle, z = the ground under it, w = its height
+shared vec2 sTop[kWallChunk + 1u];     // x = the coping stone on its crest, y = the gap (see wallGap())
+
+void main() {
+  uint g = gl_WorkGroupID.x;
+  uint s = 0u;
+  for (uint k = 0u; k < payload.numSegments; k++)
+    if (g >= payload.segs[k].firstGroup && g < payload.segs[k].firstGroup + payload.segs[k].chunks)
+      s = k;
+  WallSegment w = payload.segs[s];
+  uint first = (g - w.firstGroup) * kWallChunk;
+  uint n = min(kWallChunk, w.sections - first);
+  uint numVerts = (n + 1u) * kWallProfile;
+  uint numTris = n * (kWallProfile - 1u) * 2u;
+  SetMeshOutputsEXT(numVerts, numTris);
+
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
+  vec2 P0 = w.ends.xy, P1 = w.ends.zw;
+  float len = distance(P0, P1);
+  vec2 along = (P1 - P0) / len;
+  vec2 side = vec2(-along.y, along.x);
+  float spacing = len / float(w.sections);
+  vec2 seed = vec2(float(w.seed & 1023u), float((w.seed >> 10u) & 1023u)) * 0.37;
+  float tone = float((w.seed >> 20u) & 255u) / 255.0;
+  vec3 stone = mix(vec3(0.22, 0.215, 0.20), vec3(0.31, 0.30, 0.27), tone);
+  if (gl_LocalInvocationIndex <= n) {
+    float a = float(first + gl_LocalInvocationIndex) * spacing;
+    vec2 c = P0 + along * a;
+    c += side * (0.25 * noised(c * 0.05 + seed).x); // (never quite straight)
+    // its height: lower where it has tumbled, gone where the farmland ends; the stones of its top uneven
+    float tumbled = smoothstep(-0.7, -0.35, noised(vec2(a * 0.025, 3.0) + seed).x);
+    float H = (1.05 + 0.15 * noised(vec2(a * 0.12, 7.0) + seed).x) * mix(0.35, 1.0, tumbled) *
+              smoothstep(0.25, 0.5, fieldFarm(c));
+    // a gap where a footpath crosses it (see footpath()): sunk into the ground, its ends either side
+    float gap = wallGap(footpath(c, terrainAttrib(c, 0.0), 0.0));
+    H *= 1.0 - gap;
+    float coping = 0.07 * float(pcg2d(uvec2(uint(a / 0.32), w.seed)).x >> 8u) * (1.0 / 16777216.0) *
+                   (1.0 - smoothstep(0.3, 1.0, spacing)) * (1.0 - gap);
+    sSection[gl_LocalInvocationIndex] = vec4(c, terrainHeight(c, spacing), H);
+    sTop[gl_LocalInvocationIndex] = vec2(coping, gap);
+  }
+  barrier();
+  for (uint v = gl_LocalInvocationIndex; v < numVerts; v += 64u) {
+    uint k = v % kWallProfile;
+    vec4 section = sSection[v / kWallProfile];
+    vec2 c = section.xy;
+    float ground = section.z, H = section.w;
+    float coping = sTop[v / kWallProfile].x, gap = sTop[v / kWallProfile].y;
+    // the profile: the foot (sunk), the batter of its faces, the top, the coping stones along its crest
+    const float kX[7] = float[7](-0.42, -0.37, -0.25, 0.0, 0.25, 0.37, 0.42);
+    const float kY[7] = float[7](-0.2, 0.45, 0.92, 1.0, 0.92, 0.45, -0.2);
+    const float kNx[7] = float[7](-1.0, -1.0, -0.6, 0.0, 0.6, 1.0, 1.0); // its normals: across, up
+    const float kNy[7] = float[7](0.15, 0.15, 0.8, 1.0, 0.8, 0.15, 0.15);
+    float x = kX[k] * mix(0.8, 1.0, H);
+    float y = k == 0u || k == 6u ? -0.2 - 0.002 * length(vec3(c.x, ground, c.y) - cam) : kY[k] * H + (k == 3u ? coping : 0.0) - 0.4 * gap;
+    vec3 pos = vec3(c.x + side.x * x, ground + y, c.y + side.y * x);
+    vec3 N = normalize(vec3(side.x * kNx[k], kNy[k], side.y * kNx[k]));
+    gl_MeshVerticesEXT[v].gl_Position = viewProj * vec4(pos - cam, 1.0);
+    v_Height[v] = 3.0; // (a wall: solid, see the grass's fragment shader)
+    v_Gust[v] = 0.0;
+#if !defined(GRASS_DEPTH_ONLY)
+    v_Color[v] = stone * (k == 0u || k == 6u ? 0.6 : 1.0);
+    v_Normal[v] = N;
+    v_BendAmount[v] = 0.35; // (mossy)
+    v_WorldPos[v] = pos;
+#endif
+  }
+  for (uint t = gl_LocalInvocationIndex; t < numTris; t += 64u) {
+    uint quad = t >> 1u;
+    uint i = quad / (kWallProfile - 1u), j = quad % (kWallProfile - 1u);
+    uint a = i * kWallProfile + j;
+    uint b = a + kWallProfile;
+    gl_PrimitiveTriangleIndicesEXT[t] = (t & 1u) == 0u ? uvec3(a, b, a + 1u) : uvec3(a + 1u, b, b + 1u);
+  }
+}
+)";
+
 // Shared GLSL: a fern's pinnae (injected as %FERN_FUNC%; the grass's fragment shaders)
 const char* codeFernFunc = R"(
 // a fern's frond (see emitPlants()): cut into pinnae alternating along the rachis, slanting towards its tip, each narrowing
@@ -5871,6 +6227,32 @@ vec3 rockSurface(vec3 color, float mossy, float dist, inout vec3 N) {
   return a;
 }
 
+// a dry-stone wall's stones (see codeWallMesh): flat stones laid in courses, the cells of a 3D Voronoi diagram
+// stretched along the horizontal. x = the distance to the joint between two (in cells), y = the stone's own random
+vec2 wallStones(vec3 p) {
+  vec3 q = p * vec3(1.0 / 0.45, 1.0 / 0.13, 1.0 / 0.45);
+  vec3 i = floor(q);
+  vec3 f = q - i;
+  float d1 = 1e9, d2 = 1e9, id = 0.0;
+  for (int z = -1; z <= 1; z++)
+    for (int y = -1; y <= 1; y++)
+      for (int x = -1; x <= 1; x++) {
+        vec3 o = vec3(x, y, z);
+        float h = rockHash(i + o);
+        // (the stones of a course level with each other, as they are laid)
+        vec3 d = o + vec3(0.15 + 0.7 * h, 0.42 + 0.16 * rockHash(i + o + 17.0), 0.15 + 0.7 * rockHash(i + o + 31.0)) - f;
+        float dd = dot(d, d);
+        if (dd < d1) {
+          d2 = d1;
+          d1 = dd;
+          id = h;
+        } else if (dd < d2) {
+          d2 = dd;
+        }
+      }
+  return vec2(sqrt(d2) - sqrt(d1), id);
+}
+
 void main() {
   vec3 N = normalize(v_Normal + vec3(0.0, 1e-4, 0.0));
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
@@ -5882,6 +6264,24 @@ void main() {
   bool solid = v_Height > 1.5; // a rock (see emitRocks()): opaque, no blades around it
   N = solid ? N : normalize(N - 2.0 * (1.0 - smoothstep(30.0, 40.0, dist)) * min(dot(N, V), 0.0) * V);
   vec3 albedo = solid ? rockSurface(v_Color, v_BendAmount, dist, N) : v_Color;
+  // a wall (see codeWallMesh): its stones, each of its own shade, the dark joints between them; the joints sunk
+  // (bumped as rockSurface() does), fading out where the stones get smaller than a few pixels
+  if (v_Height > 2.5) {
+    vec3 p = mod(v_WorldPos, 256.0);
+    float fade = (1.0 - smoothstep(0.08, 0.2, fwidth(p.y))) * (1.0 - smoothstep(60.0, 150.0, dist));
+    if (fade > 0.0) {
+      vec2 st = wallStones(p);
+      float joint = 1.0 - smoothstep(0.06, 0.2, st.x);
+      albedo = mix(albedo, albedo * mix(0.65, 1.2, st.y * st.y) * (1.0 - 0.9 * joint * joint), fade);
+      float relief = -0.025 * joint * joint * fade;
+      vec3 dpdx = dFdx(p), dpdy = dFdy(p);
+      vec3 r1 = cross(dpdy, N), r2 = cross(N, dpdx);
+      float det = dot(dpdx, r1);
+      N = normalize(abs(det) * N - sign(det) * (dFdx(relief) * r1 + dFdy(relief) * r2));
+    } else {
+      albedo *= 0.85; // (the joints' shade on average)
+    }
+  }
   // a fern's frond (see emitPlants()): the gaps between its pinnae are cut out in the depth prepass (see fernGap(); the
   // equal depth test leaves them to what is behind); its rachis darker
   bool fern = v_Gust > 1.25;
@@ -8758,6 +9158,8 @@ struct PerFrame {
   vec4 shadowFarScale;
   vec4 shadowFarOffset;
   vec4 shadowFarFade;
+  vec4 shadowWallScale;
+  vec4 shadowWallOffset;
   mat4 casterView;
   float time;
   uint32_t windTex;
@@ -8808,9 +9210,9 @@ struct PerFrame {
   uint32_t texDetail;
   uint32_t sampDetail;
   uint32_t texCanopy;
-  uint32_t padding;
+  uint32_t texShadowWalls;
 };
-static_assert(sizeof(PerFrame) == 6 * 64 + 6 * 16 + 44 * 4 + 32);
+static_assert(sizeof(PerFrame) == 6 * 64 + 8 * 16 + 44 * 4 + 32);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -8845,6 +9247,7 @@ static std::string makeShaderConstants(bool coarseRates) {
       s.insert(s.size() - 2, ".0");
   };
   addFloat("kWorldHalf", kWorldHalf);
+  addFloat("kFieldCell", kFieldCell);
   addFloat("kFarHalf", kFarHalf);
   addUint("kHeightmapSize", kHeightmapSize);
   addUint("kFarHeightmapSize", kFarHeightmapSize);

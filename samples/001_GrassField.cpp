@@ -592,6 +592,7 @@ VULKAN_APP_MAIN {
         {"%GRASS_FUNC%", codeGrassFunc},
         {"%FERN_FUNC%", codeFernFunc},
         {"%ROCK_FUNC%", codeRockFunc},
+        {"%WALL_COMMON%", codeWallCommon},
         {"%GRASS_PC%", codeGrassPC},
         {"%OCCLUSION_FUNC%", codeOcclusionFunc},
         {"%STEM_PC%", codeStemPC},
@@ -1448,6 +1449,13 @@ VULKAN_APP_MAIN {
       .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
       .debugName = "Texture: shadow map (far cascade)",
   });
+  lvk::Holder<lvk::TextureHandle> shadowMapWalls = ctx->createTexture({
+      .type = lvk::TextureType_2D,
+      .format = lvk::Format_Z_F32,
+      .dimensions = {kShadowMapWallSize, kShadowMapWallSize},
+      .usage = lvk::TextureUsageBits_Attachment | lvk::TextureUsageBits_Sampled,
+      .debugName = "Texture: shadow map (dry-stone walls)",
+  });
   // the far cascade's impostors, cached: they stand still, so they are drawn again only when the sun, the forest or its
   // impostors change, or when the far box has to move (see the shadow pass); every frame starts from a copy of them
   lvk::Holder<lvk::TextureHandle> shadowMapFarCache = ctx->createTexture({
@@ -1465,6 +1473,13 @@ VULKAN_APP_MAIN {
     float halfSize = 0.0f;
     std::array<float, 7> settings = {}; // what else the impostors drawn depend on
   } farShadowCache;
+  // the dry-stone walls' cascade, cached too: they stand still (see the shadow pass)
+  struct {
+    bool valid = false;
+    bool walls = false; // drawn (see drawWalls)
+    glm::dvec3 center = {}; // of the box, in light space
+    vec3 lightDir = {};
+  } wallShadowCache;
 
   lvk::Holder<lvk::SamplerHandle> shadowSampler = ctx->createSampler({
       .wrapU = lvk::SamplerWrap_Clamp,
@@ -1485,6 +1500,12 @@ VULKAN_APP_MAIN {
       .storage = lvk::StorageType_HostVisible,
       .size = sizeof(PerFrame),
       .debugName = "Buffer: per frame (far shadow cascade)",
+  });
+  lvk::Holder<lvk::BufferHandle> bufPerFrameShadowWalls = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_HostVisible,
+      .size = sizeof(PerFrame),
+      .debugName = "Buffer: per frame (walls' shadow cascade)",
   });
 
   // grass statistics: blades drawn per pass, kGrassCounterSlots frames in flight, read back when a slot is reused
@@ -1534,6 +1555,11 @@ VULKAN_APP_MAIN {
   lvk::Holder<lvk::ShaderModuleHandle> smDepthOnlyFrag = createShader(codeDepthOnlyFS, lvk::Stage_Frag, "Shader Module: depth only (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassDepthFrag =
       createShader(codeGrassDepthFS, lvk::Stage_Frag, "Shader Module: grass depth (frag)");
+  // the dry-stone walls (see codeWallCommon)
+  lvk::Holder<lvk::ShaderModuleHandle> smWallTask = createShader(codeWallTask, lvk::Stage_Task, "Shader Module: wall (task)");
+  lvk::Holder<lvk::ShaderModuleHandle> smWallMesh = createShader(codeWallMesh, lvk::Stage_Mesh, "Shader Module: wall (mesh)");
+  lvk::Holder<lvk::ShaderModuleHandle> smWallMeshDepth =
+      createShaderVariant("#define GRASS_DEPTH_ONLY\n", codeWallMesh, lvk::Stage_Mesh, "Shader Module: wall depth (mesh)");
 
   // Tree shader modules
   lvk::Holder<lvk::ShaderModuleHandle> smStemTask = createShader(codeStemTask, lvk::Stage_Task, "Shader Module: stem (task)");
@@ -1700,6 +1726,35 @@ VULKAN_APP_MAIN {
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
       .debugName = "Pipeline: grass",
+  });
+
+  // the dry-stone walls: shaded as the grass's rocks are
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineWall = ctx->createRenderPipeline({
+      .smTask = smWallTask,
+      .smMesh = smWallMesh,
+      .smFrag = smGrassFrag,
+      .color = {{.format = kHDRFormat}},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: wall",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthWall = ctx->createRenderPipeline({
+      .smTask = smWallTask,
+      .smMesh = smWallMeshDepth,
+      .smFrag = smGrassDepthFrag,
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: depth prepass wall",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowWall = ctx->createRenderPipeline({
+      .smTask = smWallTask,
+      .smMesh = smWallMeshDepth,
+      .smFrag = smGrassDepthFrag,
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .debugName = "Pipeline: shadow wall",
   });
 
   lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowTerrain = ctx->createRenderPipeline({
@@ -3666,6 +3721,22 @@ VULKAN_APP_MAIN {
         glm::dmat4(scaleBias * lightProjFar * lightViewRelFar) * glm::inverse(glm::dmat4(scaleBias * lightProj * lightViewRel));
     const vec4 shadowFarScale(float(nearToFar[0][0]), float(nearToFar[1][1]), float(nearToFar[2][2]), 1.0f / (2.0f * kShadowDepth));
     const vec4 shadowFarOffset(float(nearToFar[3][0]), float(nearToFar[3][1]), float(nearToFar[3][2]), 0.0f);
+    // the dry-stone walls' cascade: their shadows past the near box, too small for the far one. Cached as the far one:
+    // the box stays where they were drawn until it is 4% of its size away from where it would be
+    const glm::dvec3 wallsCenter = shadowBoxCenter(kShadowWallHalf, kShadowMapWallSize);
+    const double wallsDrift = glm::length(glm::dvec2(wallsCenter - wallShadowCache.center));
+    const bool wallShadowMoved = !wallShadowCache.valid || wallShadowCache.lightDir != lightDir || wallShadowCache.walls != grassEnabled ||
+                                 wallsDrift > (noShadowCache ? 0.0 : 0.04 * kShadowWallHalf);
+    if (wallShadowMoved) {
+      wallShadowCache.valid = true;
+      wallShadowCache.walls = grassEnabled;
+      wallShadowCache.center = wallsCenter;
+      wallShadowCache.lightDir = lightDir;
+    }
+    const mat4 lightViewRelWalls = shadowBoxView(wallShadowCache.center);
+    const mat4 lightProjWalls = shadowProj(kShadowWallHalf);
+    const glm::dmat4 nearToWalls =
+        glm::dmat4(scaleBias * lightProjWalls * lightViewRelWalls) * glm::inverse(glm::dmat4(scaleBias * lightProj * lightViewRel));
 
     // CDLOD node selection for the camera and the shadow map (same LOD ranges, so the terrain shadows itself correctly)
     quadtree.select(cameraPos, terrainLodBase, Frustum(viewProjRel), terrainNodes);
@@ -3682,6 +3753,8 @@ VULKAN_APP_MAIN {
         .shadowFarScale = shadowFarScale,
         .shadowFarOffset = shadowFarOffset,
         .shadowFarFade = vec4(float(farFadeDelta.x), float(farFadeDelta.y), 0.0f, 0.0f),
+        .shadowWallScale = vec4(float(nearToWalls[0][0]), float(nearToWalls[1][1]), float(nearToWalls[2][2]), 0.0f),
+        .shadowWallOffset = vec4(float(nearToWalls[3][0]), float(nearToWalls[3][1]), float(nearToWalls[3][2]), 0.0f),
         .casterView = mat4(0.0f),
         .time = currentTime,
         .windTex = windTexture.index(),
@@ -3732,6 +3805,7 @@ VULKAN_APP_MAIN {
         .texDetail = detailTexture.index(),
         .sampDetail = detailSampler.index(),
         .texCanopy = canopyTexture.index(),
+        .texShadowWalls = shadowMapWalls.index(),
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -3782,6 +3856,8 @@ VULKAN_APP_MAIN {
     const PerFrame perFrameShadow = perFrameFromLight(lightProj, lightViewRel, kShadowMapSize, perFrame.leafLodDist, viewProjRel);
     // the far cascade's field trees: a few leaves, scaled up (the same coverage); all its casters (it is cached)
     const PerFrame perFrameShadowFar = perFrameFromLight(lightProjFar, lightViewRelFar, kShadowMapFarSize, -0.12f, mat4(0.0f));
+    const PerFrame perFrameShadowWalls =
+        perFrameFromLight(lightProjWalls, lightViewRelWalls, kShadowMapWallSize, perFrame.leafLodDist, mat4(0.0f));
 
     const double cpuUpdateMs = msSince(cpuFrameStart);
     const Clock::time_point cpuCommandsStart = Clock::now();
@@ -3816,6 +3892,7 @@ VULKAN_APP_MAIN {
     buffer.cmdUpdateBuffer(bufPerFrame, perFrame);
     buffer.cmdUpdateBuffer(bufPerFrameShadow, perFrameShadow);
     buffer.cmdUpdateBuffer(bufPerFrameShadowFar, perFrameShadowFar);
+    buffer.cmdUpdateBuffer(bufPerFrameShadowWalls, perFrameShadowWalls);
     buffer.cmdUpdateBuffer(bufClouds, cloudParams);
     if (boltDirty && !boltPoints.empty())
       buffer.cmdUpdateBuffer(bufBolt, 0, boltPoints.size() * sizeof(vec4), boltPoints.data());
@@ -3874,6 +3951,29 @@ VULKAN_APP_MAIN {
           .baseDensity = grassDensity,
           .bladeRange = bladeRange,
           .farBlades = grassFarBlades,
+      };
+      buffer.cmdBindRenderPipeline(pipeline);
+      buffer.cmdPushConstants(pc);
+      buffer.cmdDrawMeshTasks({(gridSize * gridSize + 31) / 32, 1, 1});
+    };
+    // the dry-stone walls around the fields (see codeWallCommon), within range of the camera
+    auto drawWalls = [&](lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer) {
+      if (!grassEnabled)
+        return;
+      const float range = 1500.0f;
+      const uint32_t gridSize = 2 * uint32_t(ceilf(range / kFieldCell)) + 1;
+      const struct {
+        uint64_t perFrame;
+        glm::ivec2 cellOrigin;
+        uint32_t gridSize;
+        float range;
+        float pixelAngle;
+      } pc = {
+          .perFrame = ctx->gpuAddress(perFrameBuffer),
+          .cellOrigin = glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kFieldCell)) - glm::ivec2(gridSize / 2),
+          .gridSize = gridSize,
+          .range = range,
+          .pixelAngle = 2.0f / (projMatrix[1][1] * float(height)),
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
@@ -4339,12 +4439,27 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTerrain(pipelineShadowTerrain, bufPerFrameShadow, bufTerrainNodesShadow, (uint32_t)terrainNodesShadow.size());
         drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, grassRange, std::min(grassRange, grassShadowRange));
+        drawWalls(pipelineShadowWall, bufPerFrameShadow);
         drawTrees(buffer, bufPerFrameShadow, pipelineShadowStem, pipelineShadowLeaf, 1);
         drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadow, 1);
         drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadow, false);
       }
       buffer.cmdEndRendering();
       buffer.cmdTransitionToShaderReadOnly({ shadowMap }, {});
+      // the dry-stone walls past the near box (see texShadowWalls): only when its box moved
+      if (wallShadowMoved) {
+        lvk::Framebuffer wallsFramebuffer = {
+            .depthStencil = {shadowMapWalls},
+        };
+        buffer.cmdBeginRendering(
+            lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
+            wallsFramebuffer,
+            {.sampledImages = terrainTextures});
+        buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
+        drawWalls(pipelineShadowWall, bufPerFrameShadowWalls);
+        buffer.cmdEndRendering();
+        buffer.cmdTransitionToShaderReadOnly({ shadowMapWalls }, {});
+      }
       markPass("Shadow near");
 
       // the far cascade: the trees only, every forest tree as its impostor (their crowns shade themselves through their
@@ -4404,6 +4519,7 @@ VULKAN_APP_MAIN {
         // the nearest first: the depth test rejects more of what is behind
         drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf, 0);
         drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange, grassRange);
+        drawWalls(pipelineDepthWall, bufPerFrame);
         drawTerrain(pipelineDepthTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
       }
       buffer.cmdEndRendering();
@@ -4615,6 +4731,7 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Equal, .isDepthWriteEnabled = false});
         drawTrees(buffer, bufPerFrame, pipelineStem, pipelineLeaf, 0);
         markPass("Trees");
+        drawWalls(pipelineWall, bufPerFrame);
         // the grass and the terrain choose the rates of their primitives (COARSE_RATES)
         if (coarseShading)
           buffer.cmdSetFragmentShadingRate({1u, 1u, 1}, lvk::ShadingRateCombinerOp_Replace);
