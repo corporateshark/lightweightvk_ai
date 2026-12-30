@@ -2594,7 +2594,8 @@ const float kRb = 6360.0; // ground radius
 const float kRt = 6460.0; // top of the atmosphere
 const vec3 kRayleighScattering = vec3(5.802, 13.558, 33.1) * 1e-3;
 const float kRayleighScaleHeight = 8.0;
-const float kMieScattering = 3.996e-3;
+// the aerosols over land (dust, smoke) absorb a little more of the blue: the haze they scatter is warmer
+const vec3 kMieScattering = 4.40e-3 * vec3(0.93, 0.89, 0.80);
 const float kMieExtinction = 4.40e-3;
 const float kMieScaleHeight = 1.2;
 const float kMieG = 0.8;
@@ -2603,7 +2604,7 @@ const vec3 kGroundAlbedo = vec3(0.3);
 
 struct Medium {
   vec3 scatR;
-  float scatM;
+  vec3 scatM;
   vec3 ext;
 };
 
@@ -4348,6 +4349,7 @@ void main() {
     vec3 x = decodeResolved(y);
     float lum = dot(x, vec3(0.2126, 0.7152, 0.0722)) / current;
     float w = 1.0 - 0.6 * smoothstep(0.1, 0.7, length((uv - 0.5) * vec2(1.6, 1.0)));
+    w *= mix(0.25, 1.0, smoothstep(0.35, 0.75, uv.y)); // exposed for the land: the lower part of the view
     sumLog += w * log2(clamp(lum, 1e-5, 10.0));
     sumWeight += w;
   }
