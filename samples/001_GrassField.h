@@ -1232,10 +1232,33 @@ float tussocks(vec2 p, float footprint, out vec2 grad) {
   return smoothstep(-0.55, 0.3, fa * a.x + fb * b.x); // (broad tops, narrow gaps)
 }
 
+// footpaths over the open meadows and pastures: the lines where a smooth noise crosses zero (they wander, fork
+// and loop), some of them; not in the forest, not up the steep slopes. x = the path itself (worn to bare soil and
+// stones, its width the pixel footprint at least, fainter then), y = its verges (trampled, the grass shorter)
+vec2 footpath(vec2 p, vec4 attr, float footprint) {
+  float tanSlope = attr.a * 4.0;
+  float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
+  float open = (1.0 - smoothstep(0.08, 0.25, attr.g)) * (1.0 - smoothstep(0.12, 0.25, slope)) *
+               smoothstep(-0.45, -0.15, noised(p * 0.0012 + vec2(31.0, 7.0)).x);
+  if (open <= 0.0)
+    return vec2(0.0);
+  const float f = 0.006;
+  vec3 a = noised(p * f + vec2(3.7, 9.1));
+  vec3 b = noised(p * (3.1 * f) + vec2(1.3, 4.4));
+  float v = a.x + 0.2 * b.x;
+  vec2 g = (a.yz + 0.2 * 3.1 * b.yz) * f;
+  float d = abs(v) / max(length(g), 1e-5); // (meters to the line)
+  float halfWidth = 0.6 + 0.25 * b.x;
+  float aa = max(footprint, 0.05);
+  float path = (1.0 - smoothstep(halfWidth - aa, halfWidth + aa, d)) * min(1.0, halfWidth / aa);
+  float verge = 1.0 - smoothstep(halfWidth, halfWidth + 1.5, d);
+  return open * vec2(path, verge);
+}
+
 // how dense the grass grows [0..1], from the terrain attributes (see texAttrib); the blades (grassCover()) and the
 // terrain (the ground shows through where they thin out) share it: none on the rock, sparser on the steep slopes and
 // under the trees (no forest floor on the faces too steep for them), thinned out in patches
-float grassDensity(vec2 p, vec4 attr) {
+float grassDensityBase(vec2 p, vec4 attr) {
   float tanSlope = attr.a * 4.0;
   float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
   float forest = attr.g * (1.0 - smoothstep(0.18, 0.33, slope));
@@ -1248,6 +1271,15 @@ float grassDensity(vec2 p, vec4 attr) {
   // under a closed canopy thinner grass: a sparse cover, denser patches of it in the lighter spots
   float glades = 0.28 + 0.4 * smoothstep(0.3, 0.75, noised(p * 0.05 + vec2(11.3, 4.7)).x + 0.35 * noised(p * 0.3).x);
   return density * mix(1.0, glades, forest) * clamp(0.8 + 0.5 * noised(p * 0.06).x, 0.0, 1.0);
+}
+
+// ... and none on the footpaths (see footpath())
+float grassDensity(vec2 p, vec4 attr, vec2 path) {
+  return grassDensityBase(p, attr) * (1.0 - 0.95 * path.x);
+}
+
+float grassDensity(vec2 p, vec4 attr) {
+  return grassDensity(p, attr, footpath(p, attr, 0.0));
 }
 
 // the meadow's plants among the blades (see emitPlants() in the grass mesh shader): wildflowers and broad-leaved herbs,
@@ -2390,7 +2422,9 @@ void main() {
   tussockGrad -= 0.6 * canopy.zw;
   // where the blades thin out (see grassDensity()), the ground between them shows: thatch and soil, not the canopy's green
   // (up close, among the blades, smooth green smudges); less so in the distance, where the slopes read as grassland
-  float bare = (1.0 - grassDensity(xz, attr)) * (1.0 - 0.5 * smoothstep(0.3, 1.5, footprint)) * (1.0 - kept);
+  vec2 path = footpath(xz, attr, footprint);
+  float density = grassDensity(xz, attr, path);
+  float bare = (1.0 - density) * (1.0 - 0.5 * smoothstep(0.3, 1.5, footprint)) * (1.0 - kept);
   meadow = mix(meadow, mix(vec3(0.20, 0.17, 0.10), meadow, 0.4), bare);
   // flowering patches in spring and early summer: buttercups in the moist meadows, daisies, clover; at a distance a tint
   float bloom = smoothstep(0.8, 1.2, S) * (1.0 - smoothstep(1.9, 2.4, S));
@@ -2399,7 +2433,7 @@ void main() {
   flowerTint = mix(flowerTint, vec3(0.45, 0.33, 0.45), 0.4 * smoothstep(0.2, 0.7, noised(xz * 0.003 + vec2(5.0)).x));
   vec3 tinted = mix(meadow, flowerTint, 0.22 * flowers * smoothstep(0.3, 0.7, wet + 0.2));
   // the flowers past the plants' range (see plantShares(), plantBloom()), as the blades' tips show them
-  vec4 bloomed = plantBloom(plantShares(xz, attr, wet, grassDensity(xz, attr), S, footprint));
+  vec4 bloomed = plantBloom(plantShares(xz, attr, wet, density, S, footprint));
   float viewDist = distance(pc.perFrame.cameraPos.xyz, surf);
   float cosView = abs(pc.perFrame.cameraPos.y - surf.y) / max(viewDist, 1e-3);
   float flowerShare = min(bloomed.a / max(cosView, 0.15), 0.22) * (1.0 - plantShown(viewDist));
@@ -2451,6 +2485,13 @@ void main() {
     alpine = mix(alpine, vec3(0.15, 0.17, 0.08), 0.6 * smoothstep(0.4, 0.8, patchNoise(xz + vec2(91.0, 13.0), 0.03, 3, footprint)));
   albedo = mix(albedo, alpine, smoothstep(1450.0, 1900.0, h + 150.0 * n0 + 300.0 * breakup));
   albedo = mix(albedo, forestFloor, forest);
+  // the footpaths (see footpath()): worn soil, small stones and gravel trodden into it, lighter in the middle
+  if (path.x > 0.0) {
+    float grit = noised(xz * 7.0 + vec2(5.0, 1.0)).x * fineFade;
+    vec3 soil = mix(vec3(0.25, 0.21, 0.16), vec3(0.36, 0.32, 0.26), clamp(0.5 + 0.6 * grit + 0.25 * n1, 0.0, 1.0));
+    soil = mix(soil, vec3(0.40, 0.38, 0.34), 0.5 * smoothstep(0.35, 0.6, noised(xz * 3.0 + vec2(9.0, 2.0)).x) * fineFade);
+    albedo = mix(albedo, soil, path.x * (1.0 - forest));
+  }
   float meadowShare = (1.0 - forest);
   // rock on the steep slopes and sharp crests; vegetation holds on in the gullies and on the rounded ridges
   float rockAmount = mix(smoothstep(0.28, 0.52, slope + 0.12 * breakup + 0.04 * n1 - 0.12 * curvature),
@@ -4633,7 +4674,7 @@ struct GrassPayload {
 };
 
 // x = how much grass grows here [0..1], y = blade height multiplier
-vec2 grassCover(vec2 p, float h) {
+vec2 grassCover(vec2 p, float h, bool paths) {
   vec4 a = textureBindless2DLod(pc.perFrame.texAttrib, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0);
   float curvature = a.r * 2.0 - 1.0;
   float breakup = a.b - 0.5;
@@ -4643,7 +4684,8 @@ vec2 grassCover(vec2 p, float h) {
   float wet = textureBindless2DLod(pc.perFrame.texEco, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0).r;
   // none above the alpine zone and the snow line either; the turf of the steep slopes is shorter
   float steep = smoothstep(0.1, 0.3, slope);
-  float cover = grassDensity(p, a);
+  vec2 path = paths ? footpath(p, a, 0.0) : vec2(0.0); // (only in the tiles a path is near, see the task shader)
+  float cover = grassDensity(p, a, path);
   float alpine = smoothstep(1450.0, 1900.0, h + 300.0 * breakup);
   cover *= 1.0 - smoothstep(2000.0, 2300.0, h + 200.0 * breakup);
   cover *= 1.0 - smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup);
@@ -4655,6 +4697,7 @@ vec2 grassCover(vec2 p, float h) {
   float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x) * mix(0.8, 1.25, wet);
   heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
   heightScale *= 1.0 - 0.4 * steep * (1.0 - keptHill(p));
+  heightScale *= 1.0 - 0.7 * path.y; // trampled along the paths
   return vec2(cover, heightScale);
 }
 
@@ -4786,7 +4829,7 @@ void main() {
         corner[k] = h;
       hmin = min(hmin, h);
       hmax = max(hmax, h);
-      coverMax = max(coverMax, grassCover(p, h).x);
+      coverMax = max(coverMax, grassCover(p, h, false).x);
     }
     hmin -= rocksOnly ? 0.5 * T : 0.0;
     hmax += rocksOnly ? 0.5 * T : 0.0;
@@ -4837,18 +4880,27 @@ void main() {
       // (the expected number of rocks, rounded up or down at random: a few tiles out of many have one)
       vec2 c = o + vec2(0.5 * T);
       uvec2 h = pcg2d(uvec2(tile.tile) * uvec2(2654435761u, 805459861u));
-      float rocks = kRockDensity * T * T * rockShare(c, terrainAttrib(c, 0.0));
+      vec4 attr = terrainAttrib(c, 0.0);
+      float rocks = kRockDensity * T * T * rockShare(c, attr);
       uint numRocks = min(uint(rocks + float(h.x >> 8u) * (1.0 / 16777216.0)), 3u);
+      // a footpath (or its verges) near the tile: its blades look it up (see grassCover())
+      bool paths = footpath(c, attr, 4.5).x > 0.0;
       uint lods = 0u;
       bool small = false;
       for (uint k = 0u; k < numRocks; k++) {
         uint lod = rockLod(tile.tile, k);
+        // (none on the footpaths)
+        if (lod != 0u && paths) {
+          uvec2 state = rockSeed(tile.tile, k);
+          vec2 xz = (vec2(tile.tile) + rand2(state)) * pc.tileSize;
+          lod = footpath(xz, terrainAttrib(xz, 0.0), 0.0).y < 0.5 ? lod : 0u;
+        }
         lods |= lod << (3u * k);
         small = small || lod == 1u;
         groups += rockPatches(lod);
       }
       groups += small ? 1u : 0u;
-      tile.numPlants = numPlants | (lods << 16u);
+      tile.numPlants = numPlants | (lods << 16u) | (paths ? 1u << 31u : 0u);
     }
   }
 
@@ -5504,7 +5556,7 @@ void main() {
   // density and size from the terrain and the distance
   vec3 cam = pc.perFrame.cameraPos.xyz;
   float ground = terrainHeight(xz, 1.0);
-  vec2 cover = grassCover(xz, ground);
+  vec2 cover = grassCover(xz, ground, (tile.numPlants >> 31u) != 0u);
   // (the tussocks, see tussocks(): taller and denser on them, short and thin in the gaps; the clumps of a meadow)
   vec2 lumpGrad;
   float lump = tussocks(xz, 0.0, lumpGrad);
