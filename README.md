@@ -80,7 +80,8 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 - Brian Karis, ["Physically Based Shading on Mobile"](https://www.unrealengine.com/en-US/blog/physically-based-shading-on-mobile), 2014 – the environment BRDF
 - Sébastien Lagarde and Charles de Rousiers, ["Moving Frostbite to Physically Based Rendering"](https://media.contentapi.ea.com/content/dam/eacom/frostbite/files/course-notes-moving-frostbite-to-pbr-v32.pdf), SIGGRAPH 2014 (Physically Based Shading in Theory and Practice) – the specular occlusion
 - Jimenez et al., ["Practical Real-Time Strategies for Accurate Indirect Occlusion"](https://research.activision.com/publications/archives/practical-real-time-strategies-for-accurate-indirect-occlusion), SIGGRAPH 2016 (Physically Based Shading in Theory and Practice) – the multi-bounce ambient occlusion
-- Ravi Ramamoorthi and Pat Hanrahan, ["An Efficient Representation for Irradiance Environment Maps"](https://doi.org/10.1145/383259.383317), SIGGRAPH 2001 – the sky light as spherical harmonics
+- Ravi Ramamoorthi and Pat Hanrahan, ["An Efficient Representation for Irradiance Environment Maps"](https://doi.org/10.1145/383259.383317), SIGGRAPH 2001 – the sky light and the sky visibility probes as spherical harmonics
+- Gene Greger, Peter Shirley, Philip M. Hubbard and Donald P. Greenberg, ["The Irradiance Volume"](https://doi.org/10.1109/38.656788), IEEE CG&A 1998 – the sky visibility probes in a grid around the camera
 - Tae-Yong Kim and Ulrich Neumann, ["Opacity Shadow Maps"](https://doi.org/10.2312/EGWR/EGWR01/177-182), Eurographics Workshop on Rendering 2001 – the crowns' self-shadowing
 - Ned Greene, Michael Kass and Gavin Miller, ["Hierarchical Z-Buffer Visibility"](https://doi.org/10.1145/166117.166147), SIGGRAPH 1993 – the Hi-Z occlusion culling
 - Randima Fernando, ["Percentage-Closer Soft Shadows"](https://doi.org/10.1145/1187112.1187153), SIGGRAPH 2005 Sketches – the soft shadows and the sunflecks under the crowns
@@ -88,7 +89,7 @@ The `001_GrassField` demo builds on the following papers, talks, articles and pr
 
 ### Vegetation optics
 
-- Masami Monsi and Toshiro Saeki, "Über den Lichtfaktor in den Pflanzengesellschaften und seine Bedeutung für die Stoffproduktion", Japanese Journal of Botany 1953 ([English translation](https://pmc.ncbi.nlm.nih.gov/articles/PMC4246793/)) – the light extinction in the canopy
+- Masami Monsi and Toshiro Saeki, "Über den Lichtfaktor in den Pflanzengesellschaften und seine Bedeutung für die Stoffproduktion", Japanese Journal of Botany 1953 ([English translation](https://pmc.ncbi.nlm.nih.gov/articles/PMC4246793/)) – the light extinction in the canopy and through the crowns in the sky visibility probes
 - Juhan Ross, ["The Radiation Regime and Architecture of Plant Stands"](https://doi.org/10.1007/978-94-009-8647-3), Dr W. Junk Publishers 1981 – the light scattered inside the canopy
 - Wout Verhoef, ["Light scattering by leaf layers with application to canopy reflectance modeling: The SAIL model"](https://doi.org/10.1016/0034-4257(84)90057-9), Remote Sensing of Environment 1984 – the light scattered inside the canopy
 - Andres Kuusk, "The hot-spot effect of a uniform vegetative cover", Soviet Journal of Remote Sensing 1985 – the grass hotspot

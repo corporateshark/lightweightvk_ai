@@ -135,6 +135,15 @@ constexpr float kMaxTreeScale = 2.0f; // no tree is scaled more (see codeForestC
 constexpr uint32_t kImpostorFrames = 12; // kImpostorFrames x kImpostorFrames views of the upper hemisphere
 constexpr uint32_t kImpostorFrameRes = 128;
 constexpr uint32_t kImpostorAtlasSize = kImpostorFrames * kImpostorFrameRes;
+// the sky visibility probes (see codeSkyProbeCompute): kProbeGrid^2 columns of kProbeCell around the camera, each of
+// kProbeLevels cells kProbeDy tall from the ground up; the grid moves in steps of kProbeStep
+constexpr uint32_t kProbeGrid = 128;
+constexpr uint32_t kProbeLevels = 40;
+constexpr float kProbeCell = 1.0f;
+constexpr float kProbeDy = 1.0f;
+constexpr float kProbeStep = 8.0f;
+constexpr uint32_t kProbeSlices = 5; // the levels are traced in this many frames (kProbeLevels / kProbeSlices: 4 at least)
+constexpr uint32_t kProbeMaxCrowns = 4096;
 
 // clang-format off
 
@@ -278,6 +287,9 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint sampDetail;
   uint texCanopy;           // the meadow's canopy from above (see codeCanopyTextureCompute)
   uint texShadowWalls;      // the dry-stone walls past the near shadow map: their shadows are too small for the far one
+  uint texProbeVis;         // the sky visibility probes (see codeSkyProbeCompute), or 0: none
+  uint probePad;            // (padding)
+  vec2 probeOrigin;         // ... the world xz of their grid's corner
 };
 )";
 
@@ -710,6 +722,8 @@ struct ForestProto {
   uvec4 tex; // x = albedo + coverage, y = normal + AO, z = depth + translucency + specular weight (all premultiplied by
              // the coverage),
              // w = the mean extinction of the crown (float bits, 1/m)
+  vec4 crown;    // the ellipsoid around the leaves: center, horizontal radius
+  vec4 crownExt; // x = its vertical radius, y = its mean extinction (1/m), z = the trunk's radius
 };
 
 layout(std430, buffer_reference) readonly buffer Segments { TreeSegment segments[]; };
@@ -2654,7 +2668,10 @@ void main() {
   vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords, 0.0, dzduv) *
            canopySunlight(v_WorldPos, 4.0, shadowMapWeight(v_ShadowCoords));
   // the sky is partly hidden in the hollows and mostly under the canopy
-  float ao = sampleSSAO() * mix(1.0, 0.7, clamp(curvature * 2.0, 0.0, 1.0)) * mix(1.0, 0.45, forest) * skyVisibility(v_WorldPos);
+  float probeWeight;
+  float probes = skyProbes(v_WorldPos, N, probeWeight);
+  float ao = sampleSSAO() * mix(1.0, 0.7, clamp(curvature * 2.0, 0.0, 1.0)) * mix(mix(1.0, 0.45, forest), probes, probeWeight) *
+             skyVisibility(v_WorldPos);
   float roughness = mix(mix(0.85, 0.65, rockAmount), 0.4, snowCover);
   vec3 a = linearAlbedo(albedo);
   // vegetation (the grass beyond its range, the forest floor) is lit like the grass: blades facing all directions, light
@@ -2697,7 +2714,8 @@ void main() {
   float trans = vegetation * (0.25 - 0.25 * dot(L, V)) * (0.45 + 0.35 * pow(max(dot(-L, V), 0.0), 4.0));
   float specular = specularGGX(N, V, L, roughness, 0.03) * mix(1.0, 0.25 + 0.5 * gust, vegetation);
   vec3 aT = a * mix(kLeafTransmission, kBladeTransmission, meadowShare);
-  vec3 color = (E * (a * diffuse + aT * trans) + a * (skyIrradiance(N) * multiBounceAO(ao, a) + strikeIrradiance(v_WorldPos, N))) / PI +
+  vec3 color = (E * (a * diffuse + aT * trans) +
+                a * (skyIrradiance(N) * multiBounceAO(ao, a) + strikeIrradiance(v_WorldPos, N))) / PI +
                E * specular + skySpecular(N, V, roughness, 0.03, ao) * mix(1.0, 0.25, vegetation);
   if (puddle > 0.0) {
     // the water's surface (n = 1.33): a sharp mirror, more so at grazing angles, over the ground seen through it
@@ -3433,6 +3451,39 @@ float canopyLaiAbove(vec3 p, float lai) {
 
 float skyVisibility(vec3 p, float lai) {
   return skyVisibility(p) * exp(-0.8 * canopyLaiAbove(p, lai));
+}
+
+// the share of the sky the crowns around leave a surface at p facing n, from the sky visibility probes (see
+// codeSkyProbeCompute: first order spherical harmonics, cosine-convolved); weight = how much they know at p (they fade
+// out towards the border and the top of their grid)
+float skyProbes(vec3 p, vec3 n, out float weight) {
+  weight = 0.0;
+  if (pc.perFrame.texProbeVis == 0u)
+    return 1.0;
+  vec2 uv = (p.xz - pc.perFrame.probeOrigin) / (kProbeCell * float(kProbeGrid));
+  float k = (p.y - landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r) / kProbeDy;
+  vec2 e = abs(uv - 0.5) * 2.0;
+  weight = (1.0 - smoothstep(0.7, 0.95, max(e.x, e.y))) * (1.0 - smoothstep(0.8, 1.0, k / float(kProbeLevels)));
+  if (weight <= 0.0)
+    return 1.0;
+  vec3 uvw = vec3(uv, clamp(k, 0.5, float(kProbeLevels) - 0.5) / float(kProbeLevels));
+  vec4 c = textureBindless3DLod(pc.perFrame.texProbeVis, pc.perFrame.sampAtmosphere, uvw, 0.0);
+  return clamp(c.w * 0.282095 + 0.325735 * dot(c.xyz, n), 0.0, 1.0); // (band 1 convolved: 2/3 of 0.488603)
+}
+
+// the share of the sky the crowns of the forest around leave: the probes up close, the canopy cover further away
+float canopySky(vec3 p, vec3 n, float lai) {
+  float w;
+  float probes = skyProbes(p, n, w);
+  return w >= 1.0 ? probes : mix(exp(-0.8 * canopyLaiAbove(p, lai)), probes, w);
+}
+
+// the sky over a tree's surface: its own crown's (crown, see computeCanopyAO()), and the probes', a little off the surface
+// (its own trunk or leaves fill the cell): as the more occluded of the two, both see its own crown
+float treeSky(vec3 p, vec3 n, float crown) {
+  float w;
+  float probes = skyProbes(p + n * (0.5 * kProbeCell), n, w);
+  return mix(crown, min(crown, probes), w);
 }
 
 // the sunlight through the crowns of the forest around, the same turbid medium (G = 0.5) along the sun's slanted path: the
@@ -6421,17 +6472,20 @@ void main() {
   vec4 shadowCoords = pc.perFrame.light * vec4(v_WorldPos - pc.perFrame.cameraPos.xyz, 1.0);
   vec3 E0 = sunIrradiance(v_WorldPos) * shadow(shadowCoords) * canopySunlight(v_WorldPos, 4.0, shadowMapWeight(shadowCoords));
   vec3 E = E0 * sunGap;
-  float ao = sampleSSAO() * skyGap * skyVisibility(v_WorldPos, 4.0);
+  // (rocks and walls: off their surface, not in the probes' cells their stones fill, see treeSky())
+  vec3 skyAt = solid ? v_WorldPos + N * (0.5 * kProbeCell) : v_WorldPos;
+  float skyOpen = canopySky(skyAt, solid ? N : vec3(0.0, 1.0, 0.0), 4.0) * skyVisibility(v_WorldPos);
+  float ao = sampleSSAO() * skyGap * skyOpen;
   // the sunlight and the sky light the blades around reflect and transmit (one bounce, arriving from all sides): what the
   // canopy intercepted above this height, spread over its leaf area
-  vec3 bounce = (E0 * L.y * (1.0 - sunGap) + skyIrradiance(vec3(0.0, 1.0, 0.0)) * (1.0 - skyGap)) * 0.5 * (a + aT);
+  vec3 bounce = (E0 * L.y * (1.0 - sunGap) + skyIrradiance(vec3(0.0, 1.0, 0.0)) * skyOpen * (1.0 - skyGap)) * 0.5 * (a + aT);
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + bounce * a;
 
   // the waxy cuticle reflects the sun and the sky: thin streaks along the blades; against a low sun the flatter ones catch
   // it at a grazing angle, a sheen over the meadow. The sky seen in reflection is behind the blades around: the canopy's
   // gap fraction along the reflected direction
   vec3 R = reflect(-V, N);
-  float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyVisibility(v_WorldPos, 4.0);
+  float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyOpen;
   float roughness = wetRoughness(solid || fern ? 0.85 : mix(0.3, 0.7, smoothstep(4.0, 40.0, dist)), pc.perFrame.wetness);
   // specular antialiasing (Tokuyoshi and Kaplanyan 2019): the normals a pixel spans widen the lobe; the swaying blades
   // thinner than a few pixels get a dim sheen, not sparkles
@@ -7696,7 +7750,7 @@ void main() {
   vec3 Ng = normalize(v_Normal);
   vec4 shadowCoords = v_ShadowCoords + pc.perFrame.light * vec4(Ng * (0.02 + 0.06 * (1.0 - clamp(dot(Ng, L), 0.0, 1.0))), 0.0);
   vec3 E = sunIrradiance(v_WorldPos) * shadow(shadowCoords, crownPath + 0.5) * crown * canopySunlight(laiAbove, w);
-  float ao = sampleSSAO() * crownAO * skyVisibility(v_WorldPos) * exp(-0.8 * laiAbove);
+  float ao = sampleSSAO() * skyVisibility(v_WorldPos) * treeSky(v_WorldPos, N, crownAO * exp(-0.8 * laiAbove));
   vec3 a = wetAlbedo(linearAlbedo(albedo), pc.perFrame.wetness * (1.0 - snowCover), 0.8); // wet bark turns dark
   float roughness = wetRoughness(mix(0.8, 0.5, snowCover), pc.perFrame.wetness * (1.0 - snowCover));
   // bark inside a crown: also the green light its leaves scatter
@@ -8283,7 +8337,7 @@ void main() {
     sunlit = shadow(v_ShadowCoords, 0.5) * crown;
   }
   vec3 E = sunIrradiance(v_WorldPos) * sunlit * canopySunlight(laiAbove, w);
-  float ao = sampleSSAO() * v_AO * skyVisibility(v_WorldPos) * exp(-0.8 * laiAbove);
+  float ao = sampleSSAO() * skyVisibility(v_WorldPos) * treeSky(v_WorldPos, N, v_AO * exp(-0.8 * laiAbove));
   // the sky through the gaps, and the sunlight the leaves around scatter (onto both sides)
   vec3 sky = (skyIrradiance(N) * a + skyIrradiance(-N) * aT) * multiBounceAO(ao, a) + crownBounce(sunOpen, v_AO) * (a + aT);
   // rougher once a leaf is a few pixels; a spray of needles faces every way: no coherent reflection off its card
@@ -8852,6 +8906,314 @@ bool shadowVisible(PerFrame pf, mat4 m, vec3 c, float r) {
 }
 )";
 
+// Sky visibility probes: the sky the trees and walls around leave, up close (the canopy cover map is 4 m and smooth).
+// A grid around the camera of kProbeGrid^2 columns kProbeCell wide, each of kProbeLevels cells kProbeDy tall from the
+// ground up. The crowns are soft ellipsoids of their mean extinction (a turbid medium of leaves, see computeCanopyAO()),
+// the trunks and the dry-stone walls as much as they block a ray across a cell; every cell traces rays over the upper
+// hemisphere through them (Beer-Lambert) and
+// keeps the visible sky as first order spherical harmonics, the lower hemisphere open (the ground bounce is the sky
+// light's). Redrawn when the grid moves (see kProbeStep):
+//  - PROBE_CROWNS: the crowns around (one thread per forest cell, see forestTree())
+//  - PROBE_DENSITY: the extinction of the cells (one thread per column)
+//  - PROBE_TRACE: the visibility of the cells
+const char* codeSkyProbeCompute = R"(
+#if defined(PROBE_TRACE)
+layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
+#else
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#endif
+
+%BINDLESS%
+%PER_FRAME%
+%TREE_COMMON%
+
+layout(std430, buffer_reference) buffer ProbeCrowns {
+  uint count;
+  uint pad0, pad1, pad2;
+  vec4 crowns[]; // two per crown, an ellipsoid: its center and horizontal radius, then x = its vertical radius, y = its
+                 // extinction (1/m), z = its trunk's radius, w = the trunk's xz from the center (packHalf2x16, float bits)
+};
+layout(std430, buffer_reference) readonly buffer FieldCrowns { vec4 crowns[]; }; // the field trees' (the same)
+
+#if defined(PROBE_DENSITY)
+layout (set = 0, binding = 2, r16f) uniform writeonly image3D kTextures3DOut[];
+#elif defined(PROBE_TRACE)
+layout (set = 0, binding = 2, rgba16f) uniform writeonly image3D kTextures3DOut[];
+#endif
+
+layout(push_constant) uniform constants {
+  PerFrame perFrame;
+  ForestProtos protos;
+  ProbeCrowns crowns;
+  FieldCrowns fieldCrowns;
+  vec2 origin;      // the world xz of the grid's corner
+  ivec2 cellOrigin; // PROBE_CROWNS: the first forest cell
+  uint cells;       // ... and their number per side
+  float density;    // the forest's density (see codeForestCompute)
+  uint texDensity;
+  uint texVis;
+  uint samp;
+  uint fieldCount;
+  uint firstLevel;  // PROBE_TRACE: the slice of levels traced from this one
+} pc;
+
+%CONSTS%
+%HASH_FUNC%
+%TERRAIN_FUNC%
+%FOREST_SCATTER%
+
+#if defined(PROBE_DENSITY)
+shared uint sCount;
+shared vec4 sCrowns[128];
+
+// how far from its center a crown (a, b: see ProbeCrowns) reaches across, its trunk's too
+float crownReach(vec4 a, vec4 b) {
+  return max(a.w, length(unpackHalf2x16(floatBitsToUint(b.w))) + b.z + kProbeCell);
+}
+
+// the extinction a crown (a, b: see ProbeCrowns) and its trunk add to the cells of the column at xz on the ground
+void addCrown(vec4 a, vec4 b, vec2 xz, float ground, inout float sigma[kProbeLevels]) {
+  // the trunk, from the ground up to the crown's middle: a ray across a cell is blocked by its width (2r of a cell)
+  float dt = distance(xz, a.xz + unpackHalf2x16(floatBitsToUint(b.w)));
+  float trunk = 2.0 * b.z / kProbeCell * (1.0 - smoothstep(0.0, b.z + kProbeCell, dt));
+  int top = min(int(ceil((a.y - ground) / kProbeDy)), int(kProbeLevels));
+  for (int k = 0; k < top && trunk > 0.0; k++)
+    sigma[k] += trunk;
+  vec2 dxz = (xz - a.xz) / a.w;
+  float r2 = 1.0 - dot(dxz, dxz);
+  if (r2 <= 0.0)
+    return;
+  float halfChord = b.x * sqrt(r2);
+  int k0 = max(int(floor((a.y - halfChord - ground) / kProbeDy)), 0);
+  int k1 = min(int(ceil((a.y + halfChord - ground) / kProbeDy)), int(kProbeLevels) - 1);
+  for (int k = k0; k <= k1; k++) {
+    float dy = (ground + (float(k) + 0.5) * kProbeDy - a.y) / b.x;
+    float d = sqrt(dot(dxz, dxz) + dy * dy);
+    sigma[k] += b.y * (1.0 - smoothstep(0.7, 1.0, d)) * 1.25; // (as much foliage as the ellipsoid holds)
+  }
+}
+#endif
+
+#if defined(PROBE_DENSITY)
+// the extinction the dry-stone walls add to the cells of the column at xz (see codeWallMesh: about 0.8 m thick, 1.05 m
+// tall, lower as the farmland ends, gone where a footpath crosses): the share of the column's width a wall covers, stone
+void addWalls(vec2 xz, float ground, inout float sigma[kProbeLevels]) {
+  ivec2 base = ivec2(floor(xz / kFieldCell));
+  uint walls = fieldWallsNear(xz, base, 0.5 * kProbeCell + 0.65);
+  float d = fieldWallLines(xz, walls, base);
+  if (d > 1e8)
+    return;
+  float cover = clamp((0.4 + 0.5 * kProbeCell - d) / kProbeCell, 0.0, 0.8);
+  float H = 1.05 * smoothstep(0.25, 0.5, fieldFarm(xz)) * (1.0 - wallGap(footpath(xz, terrainAttrib(xz, 0.0), 0.0)));
+  for (int k = 0; k != 2; k++)
+    sigma[k] += 5.0 / kProbeCell * cover * clamp(H / kProbeDy - float(k), 0.0, 1.0);
+}
+#endif
+
+// the ground the cells stand on (as landscapeMap(): the shading looks them up with it)
+float probeGround(vec2 xz) {
+  return terrainMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, pc.perFrame.sampTerrain, xz, vec2(0.0)).r;
+}
+
+void main() {
+#if defined(PROBE_CROWNS)
+  uvec2 id = gl_GlobalInvocationID.xy;
+  if (id.x >= pc.cells || id.y >= pc.cells)
+    return;
+  TreeInstance inst;
+  uint proto;
+  if (!forestTree(pc.cellOrigin + ivec2(id), pc.protos, pc.density, vec2(0.0), 1e9, inst, proto))
+    return;
+  ForestProto fp = pc.protos.protos[proto];
+  float scale = inst.posScale.w;
+  uint i = atomicAdd(pc.crowns.count, 1u);
+  if (i < kProbeMaxCrowns) {
+    vec3 center = instTransform(inst, fp.crown.xyz), trunk = instTransform(inst, vec3(0.0)); // (the trunk's foot)
+    pc.crowns.crowns[2u * i] = vec4(center, fp.crown.w * scale);
+    pc.crowns.crowns[2u * i + 1u] =
+        vec4(fp.crownExt.x * scale, fp.crownExt.y / scale, fp.crownExt.z * scale, uintBitsToFloat(packHalf2x16(trunk.xz - center.xz)));
+  }
+#elif defined(PROBE_DENSITY)
+  // (the workgroup's 8x8 columns: the crowns over them gathered, 64 at a time)
+  uvec2 id = gl_GlobalInvocationID.xy;
+  vec2 xz = pc.origin + (vec2(id) + 0.5) * kProbeCell;
+  vec2 lo = pc.origin + vec2(gl_WorkGroupID.xy * 8u) * kProbeCell, hi = lo + 8.0 * kProbeCell;
+  float ground = probeGround(xz);
+  float sigma[kProbeLevels];
+  for (uint k = 0u; k != kProbeLevels; k++)
+    sigma[k] = 0.0;
+  uint n = min(pc.crowns.count, kProbeMaxCrowns);
+  for (uint first = 0u; first < n + pc.fieldCount; first += 64u) {
+    if (gl_LocalInvocationIndex == 0u)
+      sCount = 0u;
+    barrier();
+    uint i = first + gl_LocalInvocationIndex;
+    if (i < n + pc.fieldCount) {
+      vec4 a = i < n ? pc.crowns.crowns[2u * i] : pc.fieldCrowns.crowns[2u * (i - n)];
+      vec4 b = i < n ? pc.crowns.crowns[2u * i + 1u] : pc.fieldCrowns.crowns[2u * (i - n) + 1u];
+      if (distance(clamp(a.xz, lo, hi), a.xz) < crownReach(a, b)) {
+        uint m = atomicAdd(sCount, 1u);
+        sCrowns[2u * m] = a;
+        sCrowns[2u * m + 1u] = b;
+      }
+    }
+    barrier();
+    for (uint m = 0u; m != sCount; m++)
+      addCrown(sCrowns[2u * m], sCrowns[2u * m + 1u], xz, ground, sigma);
+    barrier();
+  }
+  addWalls(xz, ground, sigma);
+  for (uint k = 0u; k != kProbeLevels; k++)
+    imageStore(kTextures3DOut[pc.texDensity], ivec3(ivec2(id), int(k)), vec4(sigma[k]));
+#elif defined(PROBE_TRACE)
+  uvec3 id = gl_GlobalInvocationID + uvec3(0u, 0u, pc.firstLevel);
+  if (id.x >= kProbeGrid || id.y >= kProbeGrid || id.z >= kProbeLevels)
+    return;
+  vec2 xz = pc.origin + (vec2(id.xy) + 0.5) * kProbeCell;
+  vec3 p = vec3(xz.x, probeGround(xz) + (float(id.z) + 0.5) * kProbeDy, xz.y);
+  // rays spread evenly over the upper hemisphere (stratified in height, a golden-angle spiral around), lengthening steps
+  const uint kRays = 16u;
+  const float PI = 3.14159265;
+  vec4 sh = vec4(0.0, -0.488603 * PI, 0.0, 0.282095 * 2.0 * PI); // the lower hemisphere: open
+  for (uint r = 0u; r != kRays; r++) {
+    float y = 1.0 - (float(r) + 0.5) / float(kRays);
+    float a = float(r) * 2.3999632;
+    float x = sqrt(1.0 - y * y);
+    vec3 d = vec3(x * cos(a), y, x * sin(a));
+    float tau = 0.0;
+    float t = 0.25 * kProbeDy;
+    for (int i = 0; i != 16 && tau < 8.0; i++) {
+      float dt = 0.3 * t + 0.5 * kProbeCell;
+      vec3 q = p + d * (t + 0.5 * dt);
+      vec2 uv = (q.xz - pc.origin) / (kProbeCell * float(kProbeGrid));
+      if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0)
+        break;
+      float k = (q.y - probeGround(q.xz)) / kProbeDy;
+      if (k > float(kProbeLevels))
+        break;
+      vec3 uvw = vec3(uv, max(k, 0.5) / float(kProbeLevels));
+      tau += dt * textureLod(nonuniformEXT(sampler3D(kTextures3D[pc.texDensity], kSamplers[pc.samp])), uvw, 0.0).r;
+      t += dt;
+    }
+    sh += exp(-tau) * (2.0 * PI / float(kRays)) * vec4(0.488603 * d, 0.282095);
+  }
+  imageStore(kTextures3DOut[pc.texVis], ivec3(id), sh);
+#endif
+}
+)";
+
+// Shared GLSL: the trees of the forest (injected as %FOREST_SCATTER%, after %TREE_COMMON%, %HASH_FUNC% and
+// %TERRAIN_FUNC%): one candidate tree per cell of a jittered grid, kept by the canopy cover (plus young trees along the
+// forest edges, bushes and a few solitary trees in the meadows); species and size from the ecology
+const char* codeForestScatter = R"(
+vec2 rand2(uvec2 h) {
+  return vec2(h >> 8u) * (1.0 / 16777216.0);
+}
+
+// the tree of a cell, if it has one within maxDist of center: its instance (no opacity) and prototype
+bool forestTree(ivec2 cell, ForestProtos protos, float density, vec2 center, float maxDist, out TreeInstance inst,
+                out uint proto) {
+  uvec2 h0 = pcg2d(uvec2(cell) * uvec2(1597334677u, 3812015801u) + uvec2(0x9e3779b9u, 0x7f4a7c15u));
+  uvec2 h1 = pcg2d(h0 ^ uvec2(0x85ebca6bu, 0xc2b2ae35u));
+  uvec2 h2 = pcg2d(h1 ^ uvec2(0x27d4eb2fu, 0x165667b1u));
+  vec2 r0 = rand2(h0);
+  vec2 r1 = rand2(h1);
+  vec2 r2 = rand2(h2);
+
+  vec2 p = (vec2(cell) + 0.1 + 0.8 * r0) * kForestCell;
+  if (distance(p, center) > maxDist || max(abs(p.x), abs(p.y)) > kFarHalf - 1024.0)
+    return false;
+  vec4 attr = terrainAttrib(p, kForestCell);
+  float canopy = attr.g;
+  // trees follow the canopy cover; along the edges a mantle of young trees; a few big solitary broadleaves stand in the
+  // meadows where trees would grow (about 20 per square kilometer)
+  float edge = 4.0 * canopy * (1.0 - canopy);
+  vec4 eco = terrainEco(p, kForestCell);
+  float pTree = canopy * density;
+  float pYoung = 0.45 * edge * smoothstep(0.08, 0.25, canopy); // (the mantle: along the forest's edge, not out in the meadow)
+  // bushes: the decoration between the grass and the trees (the sparse, far-reaching level of Battlefield 3's terrain
+  // decoration, Widmark 2012): in clumps, along the forest edges (the forest spreading) and over the pastures above the
+  // valley floor and on its slopes; the flat valley meadows stay open. Present at every distance: nothing pops in
+  float h = terrainHeight(p, 1.0);
+  float tanSlope = attr.a * 4.0;
+  float clumps = smoothstep(-0.2, 0.8, noised(p * 0.012 + vec2(41.0, 9.0)).x + 0.6 * noised(p * 0.05 + vec2(3.0, 17.0)).x);
+  // (the trees are the far-reaching level: wood pastures on the slopes above the valley, with groups of trees that still
+  // show kilometers away where a bush is smaller than a pixel)
+  float pSolitary = (0.0012 * smoothstep(0.6, 0.85, eco.b) + 0.007 * clumps * smoothstep(80.0, 400.0, h) *
+                     (1.0 - smoothstep(1700.0, 2000.0, h))) * (1.0 - canopy);
+  float pBush = (0.04 + 0.35 * edge * (1.0 - canopy) + 0.1 * smoothstep(80.0, 400.0, h) + 0.1 * smoothstep(0.1, 0.4, tanSlope)) *
+                clumps * (1.0 - smoothstep(0.5, 0.9, canopy)) * (1.0 - smoothstep(1900.0, 2300.0, h)) *
+                (1.0 - smoothstep(0.6, 1.0, tanSlope)); // (not on the rock)
+  // no trees on the faces too steep to hold their roots: the canopy cover is smoothed over the cells, the slope here is not
+  float rooted = 1.0 - smoothstep(0.7, 1.1, 0.5 * length(vec2(terrainHeight(p + vec2(2.0, 0.0), 2.0) - h,
+                                                              terrainHeight(p + vec2(0.0, 2.0), 2.0) - h)));
+  rooted = mix(rooted, 1.0, keptHill(p));
+  pTree *= rooted;
+  pYoung *= rooted;
+  pSolitary *= rooted;
+  if (r1.x >= pTree + pYoung + pSolitary + pBush)
+    return false;
+  if (footpath(p, attr, 0.0).y > 0.0) // none on the footpaths or their verges (see footpath())
+    return false;
+  bool young = r1.x >= pTree && r1.x < pTree + pYoung;
+  bool solitary = r1.x >= pTree + pYoung && r1.x < pTree + pYoung + pSolitary;
+  bool bush = r1.x >= pTree + pYoung + pSolitary;
+  if (bush && canopy < 0.2 && fract(r1.y * 31.7 + r0.y * 7.9) < 0.015) { // one in 70 out in the open grew into a tree
+    bush = false;
+    solitary = true;
+  }
+  // a mature tree out in the open (alone, or one of a few scattered over a meadow) grows into an open-grown giant; one
+  // in three: they keep their distance (a giant's crown is 20-30 meters across)
+  if (!young && !bush && !solitary && canopy < 0.2) {
+    if (fract(r1.y * 23.3 + r0.x * 11.1) > 0.35)
+      return false;
+    solitary = true;
+  }
+
+  float wet = eco.r;
+  if (solitary && r2.y >= 0.1 * eco.g) {
+    proto = kNumForestProtos - kNumGiants + min(uint(fract(r2.x * 7.31) * float(kNumGiants)), kNumGiants - 1u); // a giant
+  } else if (r2.y < eco.g * (young ? 0.6 : (solitary ? 1.0 : (bush ? 0.15 + 0.6 * smoothstep(1300.0, 1800.0, h) : 1.0)))) {
+    proto = min(uint(r2.x * 3.0), 2u); // spruces
+  } else {
+    // broadleaves: birch is the pioneer (edges, young stands, wet ground, high up), oak likes the dry lowlands, maple
+    // the moist ones; one species dominates each stand
+    vec3 w = vec3(0.3 + 1.2 * edge + (young ? 1.0 : 0.0) + 0.8 * smoothstep(0.6, 0.9, wet) + smoothstep(900.0, 1500.0, h),
+                  (0.4 + wet) * (1.0 - smoothstep(900.0, 1300.0, h)),
+                  (1.2 - wet) * (1.0 - smoothstep(600.0, 1100.0, h)));
+    uint dominant = min(uint(eco.a * 3.0), 2u);
+    w[dominant] *= 4.0;
+    if (bush) { // the rounder, denser crowns (a birch's narrow crown on its long trunk reads as a small tree, not a bush)
+      w.yz += 1.0;
+      w.x *= 0.05;
+    }
+    float pick = fract(r2.x * 7.31) * (w.x + w.y + w.z);
+    uint species = pick < w.x ? 0u : (pick < w.x + w.y ? 1u : 2u);
+    proto = 3u + 2u * species + (fract(r2.x * 17.9) < 0.5 ? 0u : 1u);
+  }
+  // size: vigour of the site, smaller trees towards the edges; young trees are a fraction of it
+  float rnd = fract(r1.y * 13.7 + r0.x * 3.1);
+  float scale = eco.b * (young ? 0.3 + 0.2 * rnd : (0.8 + 0.4 * rnd) * mix(0.75, 1.0, smoothstep(0.3, 0.9, canopy)));
+  if (!young && !bush) // the fewer the neighbors, the wider and taller a tree grows
+    scale *= mix(1.0, 1.3, 1.0 - smoothstep(0.2, 0.6, canopy));
+  if (solitary) // the giants of the meadows, centuries old (their own prototypes; a lone spruce grows big as well)
+    scale = max(eco.b, 0.85) * (proto < 3u ? 1.5 + 0.3 * rnd : 0.9 + 0.25 * rnd);
+  scale = bush ? mix(0.15, 0.35, rnd * rnd) : max(scale, 0.2);
+  float angle = fract(r1.y * 3.71 + r0.y * 5.3) * 6.2831853;
+  uint variant = (h2.x >> 4u) % kAnimVariants;
+  uint rotation = (h2.y >> 7u) & 3u;
+
+  // (a bush: the crown half sunk into the ground, the stems below it are hidden in the grass and the crown's own shade)
+  ForestProto fp = protos.protos[proto];
+  float sink = bush ? max(fp.sphere.y - 0.2 * fp.sphere.w, 0.0) * scale : 0.3 * scale;
+  inst.posScale = vec4(p.x, h - sink, p.y, scale);
+  inst.rot = vec2(cos(angle), sin(angle));
+  inst.fade = 1.0;
+  inst.bits = proto | (variant << 8u) | (rotation << 16u);
+  return true;
+}
+)";
+
 // Forest scattering: one candidate tree per cell of a jittered grid around the camera, kept by the canopy cover (plus young
 // trees along the forest edges and a few solitary trees in the meadows); species and size from the ecology. Every tree is
 // sorted into the lists it is drawn from: geometry (per prototype and distance bucket) or impostors, and the shadow casters.
@@ -8904,9 +9266,7 @@ uint impostorBucketFirst(uint b) {
 %HASH_FUNC%
 %TERRAIN_FUNC%
 
-vec2 rand2(uvec2 h) {
-  return vec2(h >> 8u) * (1.0 / 16777216.0);
-}
+%FOREST_SCATTER%
 
 vec3 shadowFarCoords(vec3 s) {
   return s * pc.perFrame.shadowFarScale.xyz + pc.perFrame.shadowFarOffset.xyz;
@@ -8977,108 +9337,16 @@ void main() {
   if (!sBlockVisible || id.x >= int(pc.gridSize) || id.y >= int(pc.gridSize))
     return;
   ivec2 cell = pc.cellOrigin + id;
-  uvec2 h0 = pcg2d(uvec2(cell) * uvec2(1597334677u, 3812015801u) + uvec2(0x9e3779b9u, 0x7f4a7c15u));
-  uvec2 h1 = pcg2d(h0 ^ uvec2(0x85ebca6bu, 0xc2b2ae35u));
-  uvec2 h2 = pcg2d(h1 ^ uvec2(0x27d4eb2fu, 0x165667b1u));
-  vec2 r0 = rand2(h0);
-  vec2 r1 = rand2(h1);
-  vec2 r2 = rand2(h2);
-
-  vec2 p = (vec2(cell) + 0.1 + 0.8 * r0) * kForestCell;
-  vec3 cam = pc.perFrame.cameraPos.xyz;
-  float dHoriz = distance(p, cam.xz);
-  if (dHoriz > pc.farRange || max(abs(p.x), abs(p.y)) > kFarHalf - 1024.0)
-    return;
-  vec4 attr = terrainAttrib(p, kForestCell);
-  float canopy = attr.g;
-  // trees follow the canopy cover; along the edges a mantle of young trees; a few big solitary broadleaves stand in the
-  // meadows where trees would grow (about 20 per square kilometer)
-  float edge = 4.0 * canopy * (1.0 - canopy);
-  vec4 eco = terrainEco(p, kForestCell);
-  float pTree = canopy * pc.density;
-  float pYoung = 0.45 * edge * smoothstep(0.08, 0.25, canopy); // (the mantle: along the forest's edge, not out in the meadow)
-  // bushes: the decoration between the grass and the trees (the sparse, far-reaching level of Battlefield 3's terrain
-  // decoration, Widmark 2012): in clumps, along the forest edges (the forest spreading) and over the pastures above the
-  // valley floor and on its slopes; the flat valley meadows stay open. Present at every distance: nothing pops in
-  float h = terrainHeight(p, 1.0);
-  float tanSlope = attr.a * 4.0;
-  float clumps = smoothstep(-0.2, 0.8, noised(p * 0.012 + vec2(41.0, 9.0)).x + 0.6 * noised(p * 0.05 + vec2(3.0, 17.0)).x);
-  // (the trees are the far-reaching level: wood pastures on the slopes above the valley, with groups of trees that still
-  // show kilometers away where a bush is smaller than a pixel)
-  float pSolitary = (0.0012 * smoothstep(0.6, 0.85, eco.b) + 0.007 * clumps * smoothstep(80.0, 400.0, h) *
-                     (1.0 - smoothstep(1700.0, 2000.0, h))) * (1.0 - canopy);
-  float pBush = (0.04 + 0.35 * edge * (1.0 - canopy) + 0.1 * smoothstep(80.0, 400.0, h) + 0.1 * smoothstep(0.1, 0.4, tanSlope)) *
-                clumps * (1.0 - smoothstep(0.5, 0.9, canopy)) * (1.0 - smoothstep(1900.0, 2300.0, h)) *
-                (1.0 - smoothstep(0.6, 1.0, tanSlope)); // (not on the rock)
-  // no trees on the faces too steep to hold their roots: the canopy cover is smoothed over the cells, the slope here is not
-  float rooted = 1.0 - smoothstep(0.7, 1.1, 0.5 * length(vec2(terrainHeight(p + vec2(2.0, 0.0), 2.0) - h,
-                                                              terrainHeight(p + vec2(0.0, 2.0), 2.0) - h)));
-  rooted = mix(rooted, 1.0, keptHill(p));
-  pTree *= rooted;
-  pYoung *= rooted;
-  pSolitary *= rooted;
-  if (r1.x >= pTree + pYoung + pSolitary + pBush)
-    return;
-  if (footpath(p, attr, 0.0).y > 0.0) // none on the footpaths or their verges (see footpath())
-    return;
-  bool young = r1.x >= pTree && r1.x < pTree + pYoung;
-  bool solitary = r1.x >= pTree + pYoung && r1.x < pTree + pYoung + pSolitary;
-  bool bush = r1.x >= pTree + pYoung + pSolitary;
-  if (bush && canopy < 0.2 && fract(r1.y * 31.7 + r0.y * 7.9) < 0.015) { // one in 70 out in the open grew into a tree
-    bush = false;
-    solitary = true;
-  }
-  // a mature tree out in the open (alone, or one of a few scattered over a meadow) grows into an open-grown giant; one
-  // in three: they keep their distance (a giant's crown is 20-30 meters across)
-  if (!young && !bush && !solitary && canopy < 0.2) {
-    if (fract(r1.y * 23.3 + r0.x * 11.1) > 0.35)
-      return;
-    solitary = true;
-  }
-
-  float wet = eco.r;
-  uint proto;
-  if (solitary && r2.y >= 0.1 * eco.g) {
-    proto = kNumForestProtos - kNumGiants + min(uint(fract(r2.x * 7.31) * float(kNumGiants)), kNumGiants - 1u); // a giant
-  } else if (r2.y < eco.g * (young ? 0.6 : (solitary ? 1.0 : (bush ? 0.15 + 0.6 * smoothstep(1300.0, 1800.0, h) : 1.0)))) {
-    proto = min(uint(r2.x * 3.0), 2u); // spruces
-  } else {
-    // broadleaves: birch is the pioneer (edges, young stands, wet ground, high up), oak likes the dry lowlands, maple
-    // the moist ones; one species dominates each stand
-    vec3 w = vec3(0.3 + 1.2 * edge + (young ? 1.0 : 0.0) + 0.8 * smoothstep(0.6, 0.9, wet) + smoothstep(900.0, 1500.0, h),
-                  (0.4 + wet) * (1.0 - smoothstep(900.0, 1300.0, h)),
-                  (1.2 - wet) * (1.0 - smoothstep(600.0, 1100.0, h)));
-    uint dominant = min(uint(eco.a * 3.0), 2u);
-    w[dominant] *= 4.0;
-    if (bush) { // the rounder, denser crowns (a birch's narrow crown on its long trunk reads as a small tree, not a bush)
-      w.yz += 1.0;
-      w.x *= 0.05;
-    }
-    float pick = fract(r2.x * 7.31) * (w.x + w.y + w.z);
-    uint species = pick < w.x ? 0u : (pick < w.x + w.y ? 1u : 2u);
-    proto = 3u + 2u * species + (fract(r2.x * 17.9) < 0.5 ? 0u : 1u);
-  }
-  // size: vigour of the site, smaller trees towards the edges; young trees are a fraction of it
-  float rnd = fract(r1.y * 13.7 + r0.x * 3.1);
-  float scale = eco.b * (young ? 0.3 + 0.2 * rnd : (0.8 + 0.4 * rnd) * mix(0.75, 1.0, smoothstep(0.3, 0.9, canopy)));
-  if (!young && !bush) // the fewer the neighbors, the wider and taller a tree grows
-    scale *= mix(1.0, 1.3, 1.0 - smoothstep(0.2, 0.6, canopy));
-  if (solitary) // the giants of the meadows, centuries old (their own prototypes; a lone spruce grows big as well)
-    scale = max(eco.b, 0.85) * (proto < 3u ? 1.5 + 0.3 * rnd : 0.9 + 0.25 * rnd);
-  scale = bush ? mix(0.15, 0.35, rnd * rnd) : max(scale, 0.2);
-  float angle = fract(r1.y * 3.71 + r0.y * 5.3) * 6.2831853;
-  uint variant = (h2.x >> 4u) % kAnimVariants;
-  uint rotation = (h2.y >> 7u) & 3u;
-  float opacity = 1.0 - smoothstep(0.75 * pc.farRange, pc.farRange, dHoriz);
-
   TreeInstance inst;
-  // (a bush: the crown half sunk into the ground, the stems below it are hidden in the grass and the crown's own shade)
+  uint proto;
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  if (!forestTree(cell, pc.protos, pc.density, cam.xz, pc.farRange, inst, proto))
+    return;
+  float dHoriz = distance(inst.posScale.xz, cam.xz);
+  float opacity = 1.0 - smoothstep(0.75 * pc.farRange, pc.farRange, dHoriz);
+  inst.bits |= uint(opacity * 255.0 + 0.5) << 24u;
   ForestProto fp = pc.protos.protos[proto];
-  float sink = bush ? max(fp.sphere.y - 0.2 * fp.sphere.w, 0.0) * scale : 0.3 * scale;
-  inst.posScale = vec4(p.x, h - sink, p.y, scale);
-  inst.rot = vec2(cos(angle), sin(angle));
-  inst.fade = 1.0;
-  inst.bits = proto | (variant << 8u) | (rotation << 16u) | (uint(opacity * 255.0 + 0.5) << 24u);
+  float scale = inst.posScale.w;
 
   vec3 center = instTransform(inst, fp.sphere.xyz) - cam;
   float R = fp.sphere.w * scale;
@@ -9320,8 +9588,11 @@ struct PerFrame {
   uint32_t sampDetail;
   uint32_t texCanopy;
   uint32_t texShadowWalls;
+  uint32_t texProbeVis;
+  uint32_t probePad;
+  vec2 probeOrigin;
 };
-static_assert(sizeof(PerFrame) == 6 * 64 + 8 * 16 + 44 * 4 + 32);
+static_assert(sizeof(PerFrame) == 6 * 64 + 8 * 16 + 46 * 4 + 32 + 8);
 
 // mirrors Clouds in codeCloudParams
 struct CloudParams {
@@ -9357,6 +9628,11 @@ static std::string makeShaderConstants(bool coarseRates) {
   };
   addFloat("kWorldHalf", kWorldHalf);
   addFloat("kFieldCell", kFieldCell);
+  addUint("kProbeGrid", kProbeGrid);
+  addUint("kProbeLevels", kProbeLevels);
+  addFloat("kProbeCell", kProbeCell);
+  addFloat("kProbeDy", kProbeDy);
+  addUint("kProbeMaxCrowns", kProbeMaxCrowns);
   addFloat("kFarHalf", kFarHalf);
   addUint("kHeightmapSize", kHeightmapSize);
   addUint("kFarHeightmapSize", kFarHeightmapSize);
@@ -9873,7 +10149,7 @@ struct GpuStage {
   const char* passes[6];
 };
 const GpuStage kGpuStages[] = {
-    {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Grass motion", "Tree animation", "Forest"}},
+    {"Simulation", ImVec4(1.0f, 0.5f, 0.2f, 1.0f), {"Wind", "Grass motion", "Tree animation", "Sky probes", "Forest"}},
     {"Lighting", ImVec4(1.0f, 0.85f, 0.3f, 1.0f), {"Terrain light", "Atmosphere LUTs", "Clouds"}},
     {"Shadows", ImVec4(0.6f, 0.6f, 0.6f, 1.0f), {"Shadow near", "Shadow far"}},
     {"Depth, SSAO, Hi-Z", ImVec4(0.4f, 1.0f, 0.5f, 1.0f), {"Depth prepass", "SSAO", "Light shafts", "Hi-Z"}},
@@ -10040,6 +10316,8 @@ struct TreeDraw {
 struct ForestProto {
   vec4 sphere;
   glm::uvec4 tex;
+  vec4 crown;
+  vec4 crownExt;
 };
 
 // CPU mirror of codeImpostorFunc
