@@ -708,6 +708,12 @@ VULKAN_APP_MAIN {
   const char* kGrassMeshDepth =
       "#define GRASS_MESH_VERTICES 192\n#define GRASS_MESH_PRIMITIVES 186\n#define GRASS_MESH_THREADS 64\n#define GRASS_DEPTH_ONLY\n";
   const char* kGrassMeshMain = "#define GRASS_MESH_VERTICES 128\n#define GRASS_MESH_PRIMITIVES 120\n#define GRASS_MESH_THREADS 64\n";
+  // the near band (GRASS_NEAR): 5 blades of up to 12 segments (kGrassNearBlades, kGrassMaxSegments), in both passes alike
+#define GRASS_NEAR_DEFINES \
+  "#define GRASS_NEAR\n#define GRASS_MESH_VERTICES 185\n#define GRASS_MESH_PRIMITIVES 230\n#define GRASS_MESH_THREADS 32\n"
+  const char* kGrassMeshNear = GRASS_NEAR_DEFINES;
+  const char* kGrassMeshNearDepth = GRASS_NEAR_DEFINES "#define GRASS_DEPTH_ONLY\n";
+#undef GRASS_NEAR_DEFINES
   // every shader module, compiled on the worker threads while the terrain and the trees are generated (unlisted ones compile on use)
   auto prefetchShader = [&](const char* defines, const char* src, lvk::ShaderStage stage) {
     std::string code = std::string(defines) + buildShader(src);
@@ -729,6 +735,9 @@ VULKAN_APP_MAIN {
     prefetchShader(kGrassMeshDepth, codeGrassMesh, mesh);
     prefetchShader(kGrassMeshMain, codeGrassTask, task);
     prefetchShader(kGrassMeshDepth, codeGrassTask, task);
+    prefetchShader(kGrassMeshNear, codeGrassMesh, mesh);
+    prefetchShader(kGrassMeshNearDepth, codeGrassMesh, mesh);
+    prefetchShader(kGrassMeshNear, codeGrassTask, task);
     prefetchShader("", codeTerrainFS, frag);
     prefetchShader("", codeGrassFS, frag);
     prefetchShader("", codeStemMesh, mesh);
@@ -1560,6 +1569,12 @@ VULKAN_APP_MAIN {
       createShaderVariant(kGrassMeshDepth, codeGrassTask, lvk::Stage_Task, "Shader Module: grass depth (task)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassMeshDepth =
       createShaderVariant(kGrassMeshDepth, codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass depth (mesh)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassTaskNear =
+      createShaderVariant(kGrassMeshNear, codeGrassTask, lvk::Stage_Task, "Shader Module: grass near (task)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassMeshNear =
+      createShaderVariant(kGrassMeshNear, codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass near (mesh)");
+  lvk::Holder<lvk::ShaderModuleHandle> smGrassMeshNearDepth =
+      createShaderVariant(kGrassMeshNearDepth, codeGrassMesh, lvk::Stage_Mesh, "Shader Module: grass near depth (mesh)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassFrag = createShader(codeGrassFS, lvk::Stage_Frag, "Shader Module: grass (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smDepthOnlyFrag = createShader(codeDepthOnlyFS, lvk::Stage_Frag, "Shader Module: depth only (frag)");
   lvk::Holder<lvk::ShaderModuleHandle> smGrassDepthFrag =
@@ -1736,6 +1751,16 @@ VULKAN_APP_MAIN {
       .samplesCount = kMSAASamples,
       .debugName = "Pipeline: grass",
   });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineGrassNear = ctx->createRenderPipeline({
+      .smTask = smGrassTaskNear,
+      .smMesh = smGrassMeshNear,
+      .smFrag = smGrassFrag,
+      .color = {{.format = kHDRFormat}},
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: grass near",
+  });
 
   // the dry-stone walls: shaded as the grass's rocks are
   lvk::Holder<lvk::RenderPipelineHandle> pipelineWall = ctx->createRenderPipeline({
@@ -1783,6 +1808,15 @@ VULKAN_APP_MAIN {
       .cullMode = lvk::CullMode_None,
       .debugName = "Pipeline: shadow grass",
   });
+  // (the near band's blades cast their shadows with the segments they are drawn with: they shadow themselves)
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineShadowGrassNear = ctx->createRenderPipeline({
+      .smTask = smGrassTaskNear,
+      .smMesh = smGrassMeshNearDepth,
+      .smFrag = smGrassDepthFrag,
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .debugName = "Pipeline: shadow grass near",
+  });
 
   // Depth prepass pipelines: the main pass's depth (4x), which it then shades behind an equal depth test; resolved for the SSAO
   lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthTerrain = ctx->createRenderPipeline({
@@ -1803,6 +1837,15 @@ VULKAN_APP_MAIN {
       .cullMode = lvk::CullMode_None,
       .samplesCount = kMSAASamples,
       .debugName = "Pipeline: depth prepass grass",
+  });
+  lvk::Holder<lvk::RenderPipelineHandle> pipelineDepthGrassNear = ctx->createRenderPipeline({
+      .smTask = smGrassTaskNear,
+      .smMesh = smGrassMeshNearDepth,
+      .smFrag = smGrassDepthFrag,
+      .depthFormat = lvk::Format_Z_F32,
+      .cullMode = lvk::CullMode_None,
+      .samplesCount = kMSAASamples,
+      .debugName = "Pipeline: depth prepass grass near",
   });
 
   // Tree pipelines: the same vertex (task and mesh) shaders are used for the main, shadow and depth passes
@@ -3935,11 +3978,15 @@ VULKAN_APP_MAIN {
         };
     // GPU-driven grass: a grid of tiles around the camera, one task shader thread per tile
     // (blades and plants up to bladeRange, the rocks up to range)
+    // band: the near tiles' blades (with pipelines of GRASS_NEAR), the mid range, the far tiles; 0 all of them
     auto drawGrass = [&](lvk::RenderPipelineHandle pipeline, lvk::BufferHandle perFrameBuffer, uint32_t pass, float range,
-                         float bladeRange) {
+                         float bladeRange, uint32_t band) {
       if (!grassEnabled || range <= 0.0f)
         return;
-      const uint32_t gridSize = 2 * uint32_t(ceilf(range / grassTileSize)) + 1;
+      // the near and the mid bands: only the tiles around the camera that can be in them (their centers nearer than
+      // kGrassFoldDist and grassLodDist), not all the tiles in range, each discarded by its task shader
+      const float gridRange = std::min(range, band == 1 ? 6.0f : band == 2 ? grassLodDist : range);
+      const uint32_t gridSize = 2 * uint32_t(ceilf(gridRange / grassTileSize)) + 1;
       const GrassPushConstants pc = {
           .perFrame = ctx->gpuAddress(perFrameBuffer),
           .counters = ctx->gpuAddress(bufGrassCounters),
@@ -3960,6 +4007,7 @@ VULKAN_APP_MAIN {
           .baseDensity = grassDensity,
           .bladeRange = bladeRange,
           .farBlades = grassFarBlades,
+          .band = band,
       };
       buffer.cmdBindRenderPipeline(pipeline);
       buffer.cmdPushConstants(pc);
@@ -4447,7 +4495,9 @@ VULKAN_APP_MAIN {
       {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTerrain(pipelineShadowTerrain, bufPerFrameShadow, bufTerrainNodesShadow, (uint32_t)terrainNodesShadow.size());
-        drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, grassRange, std::min(grassRange, grassShadowRange));
+        drawGrass(pipelineShadowGrassNear, bufPerFrameShadow, 2, grassRange, std::min(grassRange, grassShadowRange), 1);
+        drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, grassRange, std::min(grassRange, grassShadowRange), 2);
+        drawGrass(pipelineShadowGrass, bufPerFrameShadow, 2, grassRange, std::min(grassRange, grassShadowRange), 3);
         drawWalls(pipelineShadowWall, bufPerFrameShadow);
         drawTrees(buffer, bufPerFrameShadow, pipelineShadowStem, pipelineShadowLeaf, 1);
         drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadow, 1);
@@ -4500,7 +4550,7 @@ VULKAN_APP_MAIN {
       {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
         drawTrees(buffer, bufPerFrameShadowFar, pipelineShadowStem, pipelineShadowLeaf, 1, false);
-        drawGrass(pipelineShadowGrass, bufPerFrameShadowFar, 2, grassRange, 0.0f); // the boulders' shadows
+        drawGrass(pipelineShadowGrass, bufPerFrameShadowFar, 2, grassRange, 0.0f, 0); // the boulders' shadows
         drawAirplane(buffer, pipelineShadowAirplane, bufPerFrameShadowFar, false); // its shadow out to the far cascade
       }
       buffer.cmdEndRendering();
@@ -4527,7 +4577,9 @@ VULKAN_APP_MAIN {
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Greater, .isDepthWriteEnabled = true});
         // the nearest first: the depth test rejects more of what is behind
         drawTrees(buffer, bufPerFrame, pipelineDepthStem, pipelineDepthLeaf, 0);
-        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange, grassRange);
+        drawGrass(pipelineDepthGrassNear, bufPerFrame, 1, grassRange, grassRange, 1);
+        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange, grassRange, 2);
+        drawGrass(pipelineDepthGrass, bufPerFrame, 1, grassRange, grassRange, 3);
         drawWalls(pipelineDepthWall, bufPerFrame);
         drawTerrain(pipelineDepthTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
       }
@@ -4744,7 +4796,9 @@ VULKAN_APP_MAIN {
         // the grass and the terrain choose the rates of their primitives (COARSE_RATES)
         if (coarseShading)
           buffer.cmdSetFragmentShadingRate({1u, 1u, 1}, lvk::ShadingRateCombinerOp_Replace);
-        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange, grassRange);
+        drawGrass(pipelineGrassNear, bufPerFrame, 0, grassRange, grassRange, 1);
+        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange, grassRange, 2);
+        drawGrass(pipelineGrass, bufPerFrame, 0, grassRange, grassRange, 3);
         markPass("Grass");
         drawTerrain(pipelineTerrain, bufPerFrame, bufTerrainNodes, (uint32_t)terrainNodes.size());
         markPass("Terrain");

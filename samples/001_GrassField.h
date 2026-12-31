@@ -4719,6 +4719,7 @@ layout(push_constant) uniform constants {
   float baseDensity;     // blades per square meter beyond the near grass
   float bladeRange;      // no blades and plants beyond (the rocks go on to range: their shadows reach further)
   float farBlades;       // the fraction of bladesPerPixel from 100 m on (see grassKeep())
+  uint band;             // the tiles drawn in bands: 1 near (GRASS_NEAR), 2 mid, 3 far; 0 all of them
 } pc;
 )";
 
@@ -4731,7 +4732,7 @@ const uint kTilesPerTask = 32u;
 // the mesh shader is bound by the number of workgroups it runs: a workgroup takes as many blades of its tile as fit into its
 // GRASS_MESH_VERTICES vertices (192: 64, 38 or 27 blades of 1, 2 or 3 segments). The main pass, whose vertices carry
 // attributes, is faster with smaller workgroups (see kGrassMeshMain)
-#if GRASS_MESH_VERTICES > 3 * GRASS_MESH_THREADS
+#if !defined(GRASS_NEAR) && GRASS_MESH_VERTICES > 3 * GRASS_MESH_THREADS
 #error one thread per blade: the blades of 1 segment (3 vertices) past GRASS_MESH_THREADS would be dropped
 #endif
 const uint kMaxMeshVertices = GRASS_MESH_VERTICES;
@@ -4739,6 +4740,16 @@ const uint kMaxMeshPrimitives = GRASS_MESH_PRIMITIVES;
 
 // segments: the blade LOD, kGrassFolded set: folded along its midrib (3 vertices across instead of 2; up close only)
 const uint kGrassFolded = 16u;
+const float kGrassFoldDist = 6.0; // the tiles nearer: their blades folded
+// the near band (GRASS_NEAR, see the mesh shader): the blades get as many segments as their length needs up close
+const uint kGrassMaxSegments = 12u;
+const uint kGrassNearBlades = 5u; // per mesh workgroup (of up to kGrassMaxSegments: 37 vertices, 46 triangles)
+const float kGrassNearSegLen = 0.08; // (m per meter of distance: a blade of 1 m at 1 m has 12 segments)
+
+// the near band: the tiles whose nearest point is nearer; their blades past it have 3 segments, as the tiles past it
+float grassNearDist() {
+  return max(kGrassFoldDist - 0.71 * pc.tileSize, 0.0);
+}
 
 uint bladeVertices(uint segments) {
   uint S = segments & 15u;
@@ -4751,13 +4762,16 @@ uint bladeTriangles(uint segments) {
 }
 
 uint bladesPerGroup(uint segments) {
+#if defined(GRASS_NEAR)
+  return kGrassNearBlades; // (their segments: see the mesh shader)
+#endif
   return min(kMaxMeshVertices / bladeVertices(segments), kMaxMeshPrimitives / bladeTriangles(segments));
 }
 
 struct GrassTile {
   ivec2 tile;
   uint numBlades;  // candidates processed in this tile
-  uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices), kGrassFolded
+  uint segments;   // blade LOD: 3, 2 or 1 segments (7, 5 or 3 vertices), kGrassFolded (the near band: see GRASS_NEAR)
   uint firstGroup; // first mesh workgroup of this tile
   uint bladeGroups; // its blades' workgroups, then its plants' (see emitPlants())
   uint numPlants;   // plant candidates processed in this tile (the low 16 bits), its rocks' LODs (the high 16 bits, 3 bits
@@ -4913,11 +4927,17 @@ void main() {
   uint i = gl_GlobalInvocationID.x;
   uint groups = 0u;
   GrassTile tile;
-  if (i < pc.gridSize * pc.gridSize) {
-    tile.tile = pc.tileOrigin + ivec2(i % pc.gridSize, i / pc.gridSize);
-    float T = pc.tileSize;
-    vec2 o = vec2(tile.tile) * T;
-    vec3 cam = pc.perFrame.cameraPos.xyz;
+  // the tiles are drawn in bands (see pc.band), by their distance from the camera across the ground: the near tiles' blades,
+  // those of the mid range (and the near tiles' plants and rocks), the far ones
+  tile.tile = pc.tileOrigin + ivec2(i % pc.gridSize, i / pc.gridSize);
+  float T = pc.tileSize;
+  vec2 o = vec2(tile.tile) * T;
+  vec3 cam = pc.perFrame.cameraPos.xyz;
+  vec2 rel = cam.xz - (o + 0.5 * T);
+  uint band = length(max(abs(rel) - 0.5 * T, vec2(0.0))) < grassNearDist() ? 1u : length(rel) < pc.lodDist.x ? 2u : 3u;
+  bool drawBlades = pc.band == 0u || pc.band == band;
+  bool drawExtras = pc.band == 0u || pc.band == max(band, 2u);
+  if (i < pc.gridSize * pc.gridSize && (drawBlades || drawExtras)) {
     float hmin = 1e9;
     float hmax = -1e9;
     vec4 corner;
@@ -4938,6 +4958,7 @@ void main() {
     vec3 bmin = vec3(o.x, hmin - 0.3, o.y) - cam;
     vec3 bmax = vec3(o.x + T, hmax + 1.8, o.y + T) - cam;
     float dMin = length(max(max(bmin, -bmax), vec3(0.0)));
+    float dCenter = length(0.5 * (bmin + bmax));
     bool visible = coverMax > 0.0 && dMin < pc.range && boxVisible(pc.perFrame.proj * pc.perFrame.view, bmin, bmax, vec3(0.0));
     // (the trees and the hills hide whole tiles: no mesh workgroups for them)
     visible = visible && (pc.occlusion == uvec2(0u) || !boxOccluded(Occlusion(pc.occlusion), bmin, bmax));
@@ -4957,9 +4978,8 @@ void main() {
       float maxBlades = pc.density * T * T;
       // conservative: the nearest point of the tile and the steepest view
       float cosViewMax = min(max(abs(bmin.y), abs(bmax.y)) / max(dMin, 1e-3), 1.0);
-      tile.numBlades = uint(ceil(maxBlades * grassKeep(dMin, cosViewMax) * min(1.25 * coverMax, 1.0)));
-      float dCenter = length(0.5 * (bmin + bmax));
-      tile.segments = dCenter < pc.lodDist.x ? (dCenter < 6.0 ? 3u | kGrassFolded : 3u) : dCenter < pc.lodDist.y ? 2u : 1u;
+      tile.numBlades = drawBlades ? uint(ceil(maxBlades * grassKeep(dMin, cosViewMax) * min(1.25 * coverMax, 1.0))) : 0u;
+      tile.segments = dCenter < pc.lodDist.x ? (dCenter < kGrassFoldDist ? 3u | kGrassFolded : 3u) : dCenter < pc.lodDist.y ? 2u : 1u;
       groups = (tile.numBlades + bladesPerGroup(tile.segments) - 1u) / bladesPerGroup(tile.segments);
       tile.bladeGroups = groups;
       float plantsMax = 0.0;
@@ -4975,7 +4995,7 @@ void main() {
         tile.plants[k >> 1][(k & 1) * 2 + 1] = packHalf2x16(shares.zw);
         plantsMax = max(plantsMax, dot(shares, vec4(1.0)));
       }
-      numPlants = dMin < kPlantRange ? uint(ceil(kPlantDensity * T * T * plantKeep(dMin) * min(1.25 * plantsMax, 2.5))) : 0u;
+      numPlants = drawExtras && dMin < kPlantRange ? uint(ceil(kPlantDensity * T * T * plantKeep(dMin) * min(1.25 * plantsMax, 2.5))) : 0u;
       groups += (numPlants + plantsPerGroup() - 1u) / plantsPerGroup();
     }
     if (visible) {
@@ -4984,7 +5004,7 @@ void main() {
       uvec2 h = pcg2d(uvec2(tile.tile) * uvec2(2654435761u, 805459861u));
       vec4 attr = terrainAttrib(c, 0.0);
       float rocks = kRockDensity * T * T * rockShare(c, attr);
-      uint numRocks = min(uint(rocks + float(h.x >> 8u) * (1.0 / 16777216.0)), 3u);
+      uint numRocks = drawExtras ? min(uint(rocks + float(h.x >> 8u) * (1.0 / 16777216.0)), 3u) : 0u;
       // a footpath (or its verges) near the tile: its blades look it up (see grassCover()); the field walls through it
       bool paths = footpath(c, attr, 4.5).x > 0.0;
       ivec2 wallBase = ivec2(floor(c / kFieldCell));
@@ -5071,6 +5091,10 @@ layout(std430, buffer_reference) buffer GrassCounters {
 taskPayloadSharedEXT GrassPayload payload;
 
 shared uint sVisible;
+#if defined(GRASS_NEAR)
+shared uint sVertices;  // the blades' vertices and triangles
+shared uint sTriangles;
+#endif
 
 layout (set = 0, binding = 0) uniform utexture2D kTextures2DU[];
 
@@ -5127,6 +5151,39 @@ void bladeRow(BladeBend b, float t, out vec3 center, out vec3 tangent) {
   waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0;
   center.y += (waves.x + waves.y) * 0.008 * t * t / b.stiffness;
   tangent = bladeTangent(b, t);
+}
+
+// a blade's shape of 2 segments (its 1/2 row and tip), its width, and how far its rows of 3 have morphed onto it
+struct BladeRows {
+  vec3 midCenter, midTangent, tipCenter, tipTangent;
+  float w, midWidth, taper, taperPower, morph3;
+};
+
+// its row k of 3 segments (0: the base, 3: the tip; see the geomorphing in the mesh shader)
+void bladeRow3(BladeBend b, BladeRows rows, uint k, out vec3 center, out vec3 tangent, out float width) {
+  float t = float(k) / 3.0;
+  center = k == 3u ? rows.tipCenter : vec3(0.0);
+  tangent = k == 3u ? rows.tipTangent : vec3(0.0, 1.0, 0.0);
+  width = rows.w * (1.0 - rows.taper * pow(t, rows.taperPower));
+  if (k == 0u || k == 3u)
+    return;
+  bladeRow(b, t, center, tangent);
+  bool lower = k == 1u;
+  center = mix(center, lower ? rows.midCenter * (2.0 / 3.0) : mix(rows.midCenter, rows.tipCenter, 1.0 / 3.0), rows.morph3);
+  tangent = normalize(mix(tangent, lower ? mix(vec3(0.0, 1.0, 0.0), rows.midTangent, 2.0 / 3.0)
+                                         : mix(rows.midTangent, rows.tipTangent, 1.0 / 3.0), rows.morph3));
+  width = mix(width, lower ? mix(rows.w, rows.midWidth, 2.0 / 3.0) : rows.midWidth * (2.0 / 3.0), rows.morph3);
+}
+
+// its row k of n segments: those of 3 as above, the others where the blade bends
+void bladeRowOf(BladeBend b, BladeRows rows, uint n, uint k, out vec3 center, out vec3 tangent, out float width) {
+  if (n == 3u) {
+    bladeRow3(b, rows, k, center, tangent, width);
+    return;
+  }
+  float t = float(k) / float(n);
+  bladeRow(b, t, center, tangent);
+  width = rows.w * (1.0 - rows.taper * pow(t, rows.taperPower));
 }
 
 void plantVertex(uint o, vec3 rel, vec3 N, vec3 color, float height, vec3 cam, mat4 viewProj) {
@@ -5571,8 +5628,13 @@ void emitRocks(GrassTile tile, uint group) {
 }
 
 void main() {
-  if (gl_LocalInvocationIndex == 0u)
+  if (gl_LocalInvocationIndex == 0u) {
     sVisible = 0u;
+#if defined(GRASS_NEAR)
+    sVertices = 0u;
+    sTriangles = 0u;
+#endif
+  }
   barrier();
 
   uint g = gl_WorkGroupID.x;
@@ -5694,15 +5756,35 @@ void main() {
   w *= min(inversesqrt(max(keep / grassNearCap(d), 1e-4)), pc.maxWidening); // (thinned out from the base density)
   w = max(w, 0.75 * d * pc.pixelAngle); // no blades thinner than a pixel (they would alias)
   bool visible = lane < bladesPerGroup(tile.segments) && idx < tile.numBlades && h > 0.01;
-
-  uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
-  barrier();
   uint S = tile.segments & 15u;
   bool fold = (tile.segments & kGrassFolded) != 0u;
+#if defined(GRASS_NEAR)
+  // the near band: as many segments as a blade's length needs (see kGrassNearSegLen), back to 3 by grassNearDist() (the
+  // tiles past it have 3). Fractional: a blade's rows slide onto those of one segment less (sMorph)
+  float nearEnd = grassNearDist();
+  float s = min(h / (kGrassNearSegLen * max(d, 0.5)), float(kGrassMaxSegments));
+  s = 3.0 + max(s - 3.0, 0.0) * (1.0 - smoothstep(0.5 * nearEnd, nearEnd + 1e-3, d));
+#endif
+  uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
+  barrier();
+  uint count = sVisible;
+#if defined(GRASS_NEAR)
+  S = uint(ceil(s - 1e-3));
+  float sMorph = float(S) - s;
+  fold = true;
+  uint vpb = bladeVertices(S | kGrassFolded);
+  uint tpb = bladeTriangles(S | kGrassFolded);
+  uint baseVertex = visible ? atomicAdd(sVertices, vpb) : 0u;
+  uint baseTri = visible ? atomicAdd(sTriangles, tpb) : 0u;
+  barrier();
+  SetMeshOutputsEXT(sVertices, sTriangles);
+#else
   uint vpb = bladeVertices(tile.segments);
   uint tpb = bladeTriangles(tile.segments);
-  uint count = sVisible;
+  uint baseVertex = slot * vpb;
+  uint baseTri = slot * tpb;
   SetMeshOutputsEXT(count * vpb, count * tpb);
+#endif
   if (gl_LocalInvocationIndex == 0u && pc.counters != uvec2(0u))
     atomicAdd(GrassCounters(pc.counters).count[pc.counterSlot], count);
   if (!visible)
@@ -5786,7 +5868,6 @@ void main() {
 
   // a row of 2 vertices across (3: the midrib between them) per segment, then the tip: all but the offset across the blade
   // is computed once per row
-  uint baseVertex = slot * vpb;
   uint across = fold ? 3u : 2u;
   // geomorphing: fewer segments cut the arc short (a bent blade of 1 segment lies flat, its broad upper side towards the
   // sky: a seam at the LOD distances). Approaching the distance where its tile drops a segment, a blade's rows slide onto
@@ -5812,6 +5893,7 @@ void main() {
     midTangent = normalize(mix(midTangent, 0.5 * (vec3(0.0, 1.0, 0.0) + tipTangent), morph2));
   }
   float midWidth = mix(w * (1.0 - taper * pow(0.5, taperPower)), 0.5 * w, morph2);
+  BladeRows rows = BladeRows(midCenter, midTangent, tipCenter, tipTangent, w, midWidth, taper, taperPower, morph3);
 
   for (uint r = 0u; r <= S; r++) {
     bool tip = r == S;
@@ -5826,13 +5908,24 @@ void main() {
       center = midCenter;
       tangent = midTangent;
       bladeWidth = midWidth;
-    } else if (r > 0u) { // (3 segments: 1/3 and 2/3)
+    } else if (S == 3u && r > 0u) { // (1/3 and 2/3)
+      bladeRow3(bend, rows, r, center, tangent, bladeWidth);
+    } else if (r > 0u) {
+#if defined(GRASS_NEAR)
+      // more segments (the near band): the rows slide onto the outline of one segment less (sMorph)
+      uint n = S - 1u;
+      float x = t * float(n);
+      uint a = min(uint(x), n - 1u);
+      vec3 c0, t0, c1, t1;
+      float w0, w1;
+      bladeRowOf(bend, rows, n, a, c0, t0, w0);
+      bladeRowOf(bend, rows, n, a + 1u, c1, t1, w1);
+      float f = x - float(a);
       bladeRow(bend, t, center, tangent);
-      bool lower = r == 1u;
-      center = mix(center, lower ? midCenter * (2.0 / 3.0) : mix(midCenter, tipCenter, 1.0 / 3.0), morph3);
-      tangent = normalize(mix(tangent, lower ? mix(vec3(0.0, 1.0, 0.0), midTangent, 2.0 / 3.0) : mix(midTangent, tipTangent, 1.0 / 3.0),
-                              morph3));
-      bladeWidth = mix(bladeWidth, lower ? mix(w, midWidth, 2.0 / 3.0) : midWidth * (2.0 / 3.0), morph3);
+      center = mix(center, mix(c0, c1, f), sMorph);
+      tangent = normalize(mix(tangent, normalize(mix(t0, t1, f)), sMorph));
+      bladeWidth = mix(bladeWidth, mix(w0, w1, f), sMorph);
+#endif
     }
     center += root;
     float ct = cos(twist * t), st = sin(twist * t);
@@ -5878,7 +5971,6 @@ void main() {
       gl_MeshVerticesEXT[o].gl_Position = viewProj * vec4(rel, 1.0);
     }
   }
-  uint baseTri = slot * tpb;
   for (uint k = 0u; k != tpb; k++) {
     uint a = baseVertex + k;
     uvec3 tri = (k & 1u) == 0u ? uvec3(a, a + 1u, a + 2u) : uvec3(a + 1u, a, a + 2u);
@@ -9152,6 +9244,7 @@ struct GrassPushConstants {
   float baseDensity;
   float bladeRange;
   float farBlades;
+  uint32_t band;
 };
 
 struct PerFrame {
