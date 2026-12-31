@@ -142,7 +142,8 @@ constexpr uint32_t kProbeLevels = 40;
 constexpr float kProbeCell = 1.0f;
 constexpr float kProbeDy = 1.0f;
 constexpr float kProbeStep = 8.0f;
-constexpr uint32_t kProbeSlices = 5; // the levels are traced in this many frames (kProbeLevels / kProbeSlices: 4 at least)
+constexpr float kProbeMaxHeight = 300.0f; // no probes for a camera higher above the ground (their grid a speck below it)
+constexpr int32_t kProbeMargin = 16; // columns behind a grid's new edge traced again (they saw nothing past it): 8 * n
 constexpr uint32_t kProbeMaxCrowns = 4096;
 
 // clang-format off
@@ -288,7 +289,7 @@ layout(std430, buffer_reference) readonly buffer PerFrame {
   uint texCanopy;           // the meadow's canopy from above (see codeCanopyTextureCompute)
   uint texShadowWalls;      // the dry-stone walls past the near shadow map: their shadows are too small for the far one
   uint texProbeVis;         // the sky visibility probes (see codeSkyProbeCompute), or 0: none
-  uint probePad;            // (padding)
+  uint sampProbe;           // ... their sampler: repeating across (their grid scrolls, see codeSkyProbeCompute)
   vec2 probeOrigin;         // ... the world xz of their grid's corner
 };
 )";
@@ -3460,14 +3461,14 @@ float skyProbes(vec3 p, vec3 n, out float weight) {
   weight = 0.0;
   if (pc.perFrame.texProbeVis == 0u)
     return 1.0;
-  vec2 uv = (p.xz - pc.perFrame.probeOrigin) / (kProbeCell * float(kProbeGrid));
+  vec2 uv = (p.xz - pc.perFrame.probeOrigin) / (kProbeCell * float(kProbeGrid)); // (in their grid)
   float k = (p.y - landscapeMap(pc.perFrame.texHeight, pc.perFrame.texHeightFar, p.xz).r) / kProbeDy;
   vec2 e = abs(uv - 0.5) * 2.0;
   weight = (1.0 - smoothstep(0.7, 0.95, max(e.x, e.y))) * (1.0 - smoothstep(0.8, 1.0, k / float(kProbeLevels)));
   if (weight <= 0.0)
     return 1.0;
-  vec3 uvw = vec3(uv, clamp(k, 0.5, float(kProbeLevels) - 0.5) / float(kProbeLevels));
-  vec4 c = textureBindless3DLod(pc.perFrame.texProbeVis, pc.perFrame.sampAtmosphere, uvw, 0.0);
+  vec3 uvw = vec3(p.xz / (kProbeCell * float(kProbeGrid)), clamp(k, 0.5, float(kProbeLevels) - 0.5) / float(kProbeLevels));
+  vec4 c = textureBindless3DLod(pc.perFrame.texProbeVis, pc.perFrame.sampProbe, uvw, 0.0);
   return clamp(c.w * 0.282095 + 0.325735 * dot(c.xyz, n), 0.0, 1.0); // (band 1 convolved: 2/3 of 0.488603)
 }
 
@@ -8912,10 +8913,11 @@ bool shadowVisible(PerFrame pf, mat4 m, vec3 c, float r) {
 // the trunks and the dry-stone walls as much as they block a ray across a cell; every cell traces rays over the upper
 // hemisphere through them (Beer-Lambert) and
 // keeps the visible sky as first order spherical harmonics, the lower hemisphere open (the ground bounce is the sky
-// light's). Redrawn when the grid moves (see kProbeStep):
+// light's). The grid scrolls in steps (see kProbeStep): a world column is always the same texel of its textures (its
+// index modulo kProbeGrid), only the columns a step uncovers are redrawn (and kProbeMargin behind them):
 //  - PROBE_CROWNS: the crowns around (one thread per forest cell, see forestTree())
-//  - PROBE_DENSITY: the extinction of the cells (one thread per column)
-//  - PROBE_TRACE: the visibility of the cells
+//  - PROBE_DENSITY: the extinction of the cells (one thread per column of the region redrawn)
+//  - PROBE_TRACE: the visibility of the cells (of the region)
 const char* codeSkyProbeCompute = R"(
 #if defined(PROBE_TRACE)
 layout(local_size_x = 4, local_size_y = 4, local_size_z = 4) in;
@@ -8948,13 +8950,13 @@ layout(push_constant) uniform constants {
   FieldCrowns fieldCrowns;
   vec2 origin;      // the world xz of the grid's corner
   ivec2 cellOrigin; // PROBE_CROWNS: the first forest cell
-  uint cells;       // ... and their number per side
+  ivec4 region;     // the world columns redrawn: the first, how many (8 * n)
+  uint cells;       // PROBE_CROWNS: the forest cells per side
   float density;    // the forest's density (see codeForestCompute)
   uint texDensity;
   uint texVis;
   uint samp;
   uint fieldCount;
-  uint firstLevel;  // PROBE_TRACE: the slice of levels traced from this one
 } pc;
 
 %CONSTS%
@@ -9035,9 +9037,9 @@ void main() {
   }
 #elif defined(PROBE_DENSITY)
   // (the workgroup's 8x8 columns: the crowns over them gathered, 64 at a time)
-  uvec2 id = gl_GlobalInvocationID.xy;
-  vec2 xz = pc.origin + (vec2(id) + 0.5) * kProbeCell;
-  vec2 lo = pc.origin + vec2(gl_WorkGroupID.xy * 8u) * kProbeCell, hi = lo + 8.0 * kProbeCell;
+  ivec2 column = pc.region.xy + ivec2(gl_GlobalInvocationID.xy);
+  vec2 xz = (vec2(column) + 0.5) * kProbeCell;
+  vec2 lo = vec2(pc.region.xy + ivec2(gl_WorkGroupID.xy * 8u)) * kProbeCell, hi = lo + 8.0 * kProbeCell;
   float ground = probeGround(xz);
   float sigma[kProbeLevels];
   for (uint k = 0u; k != kProbeLevels; k++)
@@ -9064,12 +9066,13 @@ void main() {
   }
   addWalls(xz, ground, sigma);
   for (uint k = 0u; k != kProbeLevels; k++)
-    imageStore(kTextures3DOut[pc.texDensity], ivec3(ivec2(id), int(k)), vec4(sigma[k]));
+    imageStore(kTextures3DOut[pc.texDensity], ivec3(column & int(kProbeGrid - 1u), int(k)), vec4(sigma[k]));
 #elif defined(PROBE_TRACE)
-  uvec3 id = gl_GlobalInvocationID + uvec3(0u, 0u, pc.firstLevel);
-  if (id.x >= kProbeGrid || id.y >= kProbeGrid || id.z >= kProbeLevels)
+  uvec3 id = gl_GlobalInvocationID;
+  if (id.x >= uint(pc.region.z) || id.y >= uint(pc.region.w) || id.z >= kProbeLevels)
     return;
-  vec2 xz = pc.origin + (vec2(id.xy) + 0.5) * kProbeCell;
+  ivec2 column = pc.region.xy + ivec2(id.xy);
+  vec2 xz = (vec2(column) + 0.5) * kProbeCell;
   vec3 p = vec3(xz.x, probeGround(xz) + (float(id.z) + 0.5) * kProbeDy, xz.y);
   // rays spread evenly over the upper hemisphere (stratified in height, a golden-angle spiral around), lengthening steps
   const uint kRays = 16u;
@@ -9085,19 +9088,19 @@ void main() {
     for (int i = 0; i != 16 && tau < 8.0; i++) {
       float dt = 0.3 * t + 0.5 * kProbeCell;
       vec3 q = p + d * (t + 0.5 * dt);
-      vec2 uv = (q.xz - pc.origin) / (kProbeCell * float(kProbeGrid));
-      if (uv.x < 0.0 || uv.y < 0.0 || uv.x > 1.0 || uv.y > 1.0)
+      vec2 g = (q.xz - pc.origin) / (kProbeCell * float(kProbeGrid)); // (in the grid)
+      if (g.x < 0.0 || g.y < 0.0 || g.x > 1.0 || g.y > 1.0)
         break;
       float k = (q.y - probeGround(q.xz)) / kProbeDy;
       if (k > float(kProbeLevels))
         break;
-      vec3 uvw = vec3(uv, max(k, 0.5) / float(kProbeLevels));
+      vec3 uvw = vec3(q.xz / (kProbeCell * float(kProbeGrid)), max(k, 0.5) / float(kProbeLevels));
       tau += dt * textureLod(nonuniformEXT(sampler3D(kTextures3D[pc.texDensity], kSamplers[pc.samp])), uvw, 0.0).r;
       t += dt;
     }
     sh += exp(-tau) * (2.0 * PI / float(kRays)) * vec4(0.488603 * d, 0.282095);
   }
-  imageStore(kTextures3DOut[pc.texVis], ivec3(id), sh);
+  imageStore(kTextures3DOut[pc.texVis], ivec3(column & int(kProbeGrid - 1u), int(id.z)), sh);
 #endif
 }
 )";
@@ -9589,7 +9592,7 @@ struct PerFrame {
   uint32_t texCanopy;
   uint32_t texShadowWalls;
   uint32_t texProbeVis;
-  uint32_t probePad;
+  uint32_t sampProbe;
   vec2 probeOrigin;
 };
 static_assert(sizeof(PerFrame) == 6 * 64 + 8 * 16 + 46 * 4 + 32 + 8);

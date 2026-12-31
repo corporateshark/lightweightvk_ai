@@ -2106,23 +2106,23 @@ VULKAN_APP_MAIN {
       createComputeProgram(codeSkyProbeCompute, "Pipeline: sky probe trace", "#define PROBE_TRACE\n");
   lvk::Holder<lvk::TextureHandle> texProbeDensity =
       createStorageTexture({kProbeGrid, kProbeGrid, kProbeLevels}, lvk::Format_R_F16, "Texture: sky probe density");
-  // two: the shading samples one while the other is traced, kProbeSlices levels a frame (see the probes' state below)
-  lvk::Holder<lvk::TextureHandle> texProbeVis[2] = {
-      createStorageTexture({kProbeGrid, kProbeGrid, kProbeLevels}, lvk::Format_RGBA_F16, "Texture: sky probes 0"),
-      createStorageTexture({kProbeGrid, kProbeGrid, kProbeLevels}, lvk::Format_RGBA_F16, "Texture: sky probes 1"),
-  };
+  lvk::Holder<lvk::TextureHandle> texProbeVis =
+      createStorageTexture({kProbeGrid, kProbeGrid, kProbeLevels}, lvk::Format_RGBA_F16, "Texture: sky probes");
+  lvk::Holder<lvk::SamplerHandle> probeSampler = ctx->createSampler({
+      .wrapU = lvk::SamplerWrap_Repeat, // (the grid scrolls: a world column is the same texel, see codeSkyProbeCompute)
+      .wrapV = lvk::SamplerWrap_Repeat,
+      .wrapW = lvk::SamplerWrap_Clamp,
+      .debugName = "Sampler: sky probes",
+  });
   lvk::Holder<lvk::BufferHandle> bufProbeCrowns =
       createDeviceBuffer(16 + 32 * kProbeMaxCrowns, nullptr, "Buffer: sky probe crowns");
   lvk::Holder<lvk::BufferHandle> bufFieldCrowns =
       createDeviceBuffer(fieldCrowns.size() * sizeof(vec4), fieldCrowns.data(), "Buffer: field tree crowns");
   bool skyProbesEnabled = true;
-  // the probes shown (-1: none yet) and their grid, and the ones being traced into the other texture (their next slice of
-  // levels: kProbeSlices = done)
-  int probeShown = -1;
-  vec2 probeShownOrigin(0.0f);
-  vec2 probeBuildOrigin(1e9f);
-  float probeBuildDensity = -1.0f;
-  uint32_t probeBuildSlice = kProbeSlices;
+  // the probes drawn: the world column of their grid's corner, the forest's density (none yet: all redrawn)
+  bool probesDrawn = false;
+  glm::ivec2 probeGridDrawn(0);
+  float probeDensityDrawn = -1.0f;
   const ComputeProgram pipelineForestIndirect = createComputeProgram(codeForestIndirectCompute, "Pipeline: forest indirect draws");
   const ComputeProgram pipelineHiZ = createComputeProgram(codeHiZCompute, "Pipeline: Hi-Z");
   const ComputeProgram pipelineImpostorBounds = createComputeProgram(codeImpostorBoundsCompute, "Pipeline: impostor bounds");
@@ -3852,13 +3852,38 @@ VULKAN_APP_MAIN {
     quadtree.select(cameraPos, terrainLodBase, Frustum(viewProjRel), terrainNodes);
     quadtree.select(cameraPos, terrainLodBase, Frustum(lightProj * lightViewRel), terrainNodesShadow);
 
-    // the sky visibility probes' grid around the camera, in steps
-    const vec2 probeOrigin = glm::floor(vec2(cameraPos.x, cameraPos.z) / kProbeStep) * kProbeStep - 0.5f * kProbeCell * kProbeGrid;
-    if (skyProbesEnabled && (probeOrigin != probeBuildOrigin || forestDensity != probeBuildDensity)) {
-      probeBuildOrigin = probeOrigin; // (a grid that moved again before it was done starts over)
-      probeBuildDensity = forestDensity;
-      probeBuildSlice = 0;
+    // the sky visibility probes' grid around the camera (the world column of its corner), in steps; the regions of world
+    // columns to redraw: those a step uncovered and kProbeMargin behind them, or all
+    const int32_t probeStep = int32_t(kProbeStep / kProbeCell), probeGridSize = int32_t(kProbeGrid);
+    const glm::ivec2 probeGrid =
+        glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kProbeStep)) * probeStep - probeGridSize / 2;
+    glm::ivec4 probeRegions[2];
+    uint32_t numProbeRegions = 0;
+    const bool probesWanted = skyProbesEnabled && cameraPos.y - groundHeight(cameraPos.x, cameraPos.z) < kProbeMaxHeight;
+    probesDrawn = probesDrawn && probesWanted && forestDensity == probeDensityDrawn;
+    if (probesWanted && (!probesDrawn || probeGrid != probeGridDrawn)) {
+      const glm::ivec2 d = probesDrawn ? probeGrid - probeGridDrawn : glm::ivec2(probeGridSize);
+      // the columns along an axis the step uncovered (d of them), and kProbeMargin behind: the first, how many
+      auto strip = [&](int32_t first, int32_t step) {
+        return glm::ivec2(step > 0 ? first + probeGridSize - step - kProbeMargin : first, abs(step) + kProbeMargin);
+      };
+      if (std::max(abs(d.x), abs(d.y)) + kProbeMargin >= probeGridSize) {
+        probeRegions[numProbeRegions++] = glm::ivec4(probeGrid, probeGridSize, probeGridSize);
+      } else {
+        if (d.x != 0) {
+          const glm::ivec2 x = strip(probeGrid.x, d.x);
+          probeRegions[numProbeRegions++] = glm::ivec4(x.x, probeGrid.y, x.y, probeGridSize);
+        }
+        if (d.y != 0) {
+          const glm::ivec2 z = strip(probeGrid.y, d.y);
+          probeRegions[numProbeRegions++] = glm::ivec4(probeGrid.x, z.x, probeGridSize, z.y);
+        }
+      }
+      probesDrawn = true;
+      probeGridDrawn = probeGrid;
+      probeDensityDrawn = forestDensity;
     }
+    const vec2 probeOrigin = vec2(probeGrid) * kProbeCell;
     const PerFrame perFrame = {
         .proj = projMatrix,
         .view = viewRel,
@@ -3923,8 +3948,9 @@ VULKAN_APP_MAIN {
         .sampDetail = detailSampler.index(),
         .texCanopy = canopyTexture.index(),
         .texShadowWalls = shadowMapWalls.index(),
-        .texProbeVis = skyProbesEnabled && probeShown >= 0 ? texProbeVis[probeShown].index() : 0u,
-        .probeOrigin = probeShownOrigin,
+        .texProbeVis = probesWanted ? texProbeVis.index() : 0u,
+        .sampProbe = probeSampler.index(),
+        .probeOrigin = probeOrigin,
     };
 
     // the clouds drift with the wind and slowly evolve; the shadow map follows the camera in whole texels
@@ -4295,57 +4321,56 @@ VULKAN_APP_MAIN {
           .blockPad = forestBlockPad,
           .farCasters = farShadowMoved || farShadowCache.dirty || farShadowSettings != farShadowCache.settings ? 1u : 0u,
       };
-      // the sky visibility probes: traced when their grid moves, a slice of levels a frame; the crowns and their extinction
-      // first. Shown once all done
-      if (skyProbesEnabled && probeBuildSlice < kProbeSlices) {
-        const int target = probeShown == 0 ? 1 : 0;
+      // the sky visibility probes: the regions of their grid to redraw (see probeRegions); the crowns around all of it first
+      if (numProbeRegions) {
         const float pad = 24.0f; // (the widest crowns reach this far from their cells)
-        const glm::ivec2 cell0 = glm::ivec2(glm::floor((probeBuildOrigin - pad) / kForestCell));
+        const glm::ivec2 cell0 = glm::ivec2(glm::floor((probeOrigin - pad) / kForestCell));
         const uint32_t cells = uint32_t(ceilf((kProbeCell * kProbeGrid + 2.0f * pad) / kForestCell)) + 1;
-        const uint32_t levels = kProbeLevels / kProbeSlices;
-        const struct {
+        struct {
           uint64_t perFrame, protos, crowns, fieldCrowns;
           vec2 origin;
           glm::ivec2 cellOrigin;
+          glm::ivec4 region;
           uint32_t cells;
           float density;
-          uint32_t texDensity, texVis, samp, fieldCount, firstLevel;
+          uint32_t texDensity, texVis, samp, fieldCount;
         } probePC = {
             .perFrame = ctx->gpuAddress(bufPerFrame),
             .protos = ctx->gpuAddress(bufForestProtos),
             .crowns = ctx->gpuAddress(bufProbeCrowns),
             .fieldCrowns = ctx->gpuAddress(bufFieldCrowns),
-            .origin = probeBuildOrigin,
+            .origin = probeOrigin,
             .cellOrigin = cell0,
+            .region = probeRegions[0],
             .cells = cells,
-            .density = probeBuildDensity,
+            .density = forestDensity,
             .texDensity = texProbeDensity.index(),
-            .texVis = texProbeVis[target].index(),
-            .samp = atmosphereSampler.index(),
+            .texVis = texProbeVis.index(),
+            .samp = probeSampler.index(),
             .fieldCount = uint32_t(fieldCrowns.size() / 2),
-            .firstLevel = probeBuildSlice * levels,
         };
         lvk::BufferHandle probeBuffers[] = {bufProbeCrowns, bufPerFrame, bufFieldCrowns};
-        if (probeBuildSlice == 0) {
-          buffer.cmdFillBuffer(bufProbeCrowns, 0, 16, 0);
-          buffer.cmdBindComputePipeline(pipelineProbeCrowns);
+        buffer.cmdFillBuffer(bufProbeCrowns, 0, 16, 0);
+        buffer.cmdBindComputePipeline(pipelineProbeCrowns);
+        buffer.cmdPushConstants(probePC);
+        buffer.cmdDispatch(numGroups(cells, cells, 8),
+                           {.sampledImages = terrainTextures,
+                            .buffers = probeBuffers,
+                            .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer});
+        buffer.cmdBindComputePipeline(pipelineProbeDensity);
+        for (uint32_t r = 0; r != numProbeRegions; r++) {
+          probePC.region = probeRegions[r];
           buffer.cmdPushConstants(probePC);
-          buffer.cmdDispatch(numGroups(cells, cells, 8),
-                             {.sampledImages = terrainTextures,
-                              .buffers = probeBuffers,
-                              .buffersSrcStages = lvk::PipelineStageBits_Compute | lvk::PipelineStageBits_Transfer});
-          buffer.cmdBindComputePipeline(pipelineProbeDensity);
-          buffer.cmdPushConstants(probePC);
-          buffer.cmdDispatch(numGroups(kProbeGrid, kProbeGrid, 8), {.storageImages = {texProbeDensity}, .buffers = probeBuffers});
+          buffer.cmdDispatch({uint32_t(probeRegions[r].z) / 8, uint32_t(probeRegions[r].w) / 8, 1},
+                             {.storageImages = {texProbeDensity}, .buffers = probeBuffers});
         }
         lvk::TextureHandle probeSampled[] = {texProbeDensity, texHeight, texHeightFar};
         buffer.cmdBindComputePipeline(pipelineProbeTrace);
-        buffer.cmdPushConstants(probePC);
-        buffer.cmdDispatch({kProbeGrid / 4, kProbeGrid / 4, levels / 4},
-                           {.sampledImages = probeSampled, .storageImages = {texProbeVis[target]}});
-        if (++probeBuildSlice == kProbeSlices) {
-          probeShown = target;
-          probeShownOrigin = probeBuildOrigin;
+        for (uint32_t r = 0; r != numProbeRegions; r++) {
+          probePC.region = probeRegions[r];
+          buffer.cmdPushConstants(probePC);
+          buffer.cmdDispatch({uint32_t(probeRegions[r].z) / 4, uint32_t(probeRegions[r].w) / 4, kProbeLevels / 4},
+                             {.sampledImages = probeSampled, .storageImages = {texProbeVis}});
         }
         markPass("Sky probes");
       }
@@ -4884,8 +4909,7 @@ VULKAN_APP_MAIN {
           texTerrainShadowFar,
           texSkyVisibility,
           texSkyVisibilityFar,
-          texProbeVis[0],
-          texProbeVis[1],
+          texProbeVis,
           texAerialT,
           texSkyShadow,
           texCloudShadow,
