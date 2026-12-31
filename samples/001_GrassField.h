@@ -337,7 +337,7 @@ float softShadow(uint tex, vec3 uvw, vec2 dzduv) {
   // reversed-Z with an infinite far plane: the view depth from the fragment's depth; a pixel covers ~2 / (proj11 * height)
   float pixelMeters = pc.perFrame.proj[3][2] / max(gl_FragCoord.z, 1e-7) * 2.0 * pc.perFrame.viewport.w / pc.perFrame.proj[1][1];
   float footprint = pixelMeters * texelsPerMeter;
-  float searchTexels = max(max(kSoftShadowReach * kSunAngularRadius * texelsPerMeter, footprint), 1.0);
+  float searchTexels = max(max(kSoftShadowReach * kSunAngularRadius * texelsPerMeter, footprint), 2.0);
   // the blockers: their mean distance above the receiver (8 gathers of 4 texels, a spiral)
   float blockers = 0.0, depthSum = 0.0;
   for (int i = 0; i < 8; i++) {
@@ -354,7 +354,9 @@ float softShadow(uint tex, vec3 uvw, vec2 dzduv) {
   if (blockers == 0.0)
     return 1.0;
   float above = max(uvw.z - depthSum / blockers, 0.0) * metersPerDepth;
-  float radius = clamp(max(above * kSunAngularRadius * texelsPerMeter, footprint), 1.0, searchTexels);
+  // never narrower than 2 texels: the blades' shadows open and close gaps thinner than a texel as they sway, which a
+  // narrower filter shows as sunflecks blinking on the bare ground for a frame
+  float radius = clamp(max(above * kSunAngularRadius * texelsPerMeter, footprint), 2.0, searchTexels);
   // the filter: 16 comparisons over a disk as wide as the penumbra
   uvw.z -= 0.5 * size * (abs(dzduv.x) + abs(dzduv.y));
   float lit = 0.0;
@@ -5755,6 +5757,13 @@ void main() {
   w *= 1.0 + (shape == 1u ? 0.3 * shaped : 0.0);
   w *= min(inversesqrt(max(keep / grassNearCap(d), 1e-4)), pc.maxWidening); // (thinned out from the base density)
   w = max(w, 0.75 * d * pc.pixelAngle); // no blades thinner than a pixel (they would alias)
+  if (pc.camera != uvec2(0u)) {
+    // the shadow casters: none thinner than 1.5 of the map's texels (thinner, they cover and miss its texels in turn as they
+    // sway: their shadows flicker on the bare ground between them), fewer of them as they are wider (the same shade)
+    float wider = max(3.0 / (pc.perFrame.proj[0][0] * pc.perFrame.cameraPos.w * w), 1.0);
+    w *= wider;
+    h *= rand2(state).x * wider < 1.0 ? 1.0 : 0.0;
+  }
   bool visible = lane < bladesPerGroup(tile.segments) && idx < tile.numBlades && h > 0.01;
   uint S = tile.segments & 15u;
   bool fold = (tile.segments & kGrassFolded) != 0u;
