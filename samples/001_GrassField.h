@@ -5106,20 +5106,27 @@ struct BladeBend {
   float maxArc;   // (radians, at the tip)
 };
 
-void bladeRow(BladeBend b, float t, out vec3 center, out vec3 tangent) {
-  // main bending: smooth cubic arc from the wind; detail flutter: 4 smooth triangle waves at different frequencies (Crysis)
-  float vtxPhase = t * 1.11 + b.phase;
-  vec4 waves = abs(fract((vec4(vtxPhase, b.phase, vtxPhase, b.phase) + b.time) * vec4(1.975, 0.793, 0.375, 0.193)) * 2.0 - 1.0);
+// its direction at t: away from the vertical by twice its bend's angle there, towards the bend (a circular arc while the bend
+// is the same along it). The bend: the rest curvature, the wind's (cubic) and the flutter, 2 smooth triangle waves (Crysis)
+vec3 bladeTangent(BladeBend b, float t) {
+  vec2 waves = abs(fract((vec2(t * 1.11 + b.phase, b.phase) + b.time) * vec2(1.975, 0.793)) * 2.0 - 1.0);
   waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0;
-  float detailAtten = t * t / b.stiffness;
-  // arc-based bending: rest curvature + wind + lean + flutter, converted to an arc angle around the root
-  vec2 totalBendXZ = b.rest + b.wind * (t * t * t) + b.flutter * ((waves.x + waves.y) * 0.015 * detailAtten);
-  float bendMag = length(totalBendXZ);
-  float arcAngle = clamp(bendMag / max(b.h, 0.01), 0.0, b.maxArc) * t;
-  vec2 bendDir = bendMag > 0.001 ? totalBendXZ / bendMag : vec2(1.0, 0.0);
-  float arcH = sin(arcAngle) * t * b.h;
-  center = vec3(bendDir.x * arcH, cos(arcAngle) * t * b.h + (waves.z + waves.w) * 0.008 * detailAtten, bendDir.y * arcH);
-  tangent = vec3(bendDir.x * sin(arcAngle), cos(arcAngle), bendDir.y * sin(arcAngle));
+  vec2 bend = b.rest + b.wind * (t * t * t) + b.flutter * ((waves.x + waves.y) * 0.015 * t * t / b.stiffness);
+  // (an angle along the bend: smooth through no bend at all, where the bend turns round)
+  vec2 phi = bend * (2.0 * t * min(1.0 / max(b.h, 0.01), b.maxArc / max(length(bend), 1e-6)));
+  float a = length(phi);
+  vec2 across = phi * (a > 1e-4 ? sin(a) / a : 1.0);
+  return vec3(across.x, cos(a), across.y);
+}
+
+void bladeRow(BladeBend b, float t, out vec3 center, out vec3 tangent) {
+  // the centerline: the integral of its direction (Gauss-Legendre, 2 points), its length kept; and a vertical flutter
+  const float g = 0.28867513; // (sqrt(1/3) / 2)
+  center = (bladeTangent(b, t * (0.5 - g)) + bladeTangent(b, t * (0.5 + g))) * (0.5 * t * b.h);
+  vec2 waves = abs(fract((vec2(t * 1.11 + b.phase, b.phase) + b.time) * vec2(0.375, 0.193)) * 2.0 - 1.0);
+  waves = waves * waves * (3.0 - 2.0 * waves) * 2.0 - 1.0;
+  center.y += (waves.x + waves.y) * 0.008 * t * t / b.stiffness;
+  tangent = bladeTangent(b, t);
 }
 
 void plantVertex(uint o, vec3 rel, vec3 N, vec3 color, float height, vec3 cam, mat4 viewProj) {
