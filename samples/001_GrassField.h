@@ -1350,26 +1350,109 @@ float fieldWallLines(vec2 p, uint walls, ivec2 base) {
 }
 
 // footpaths over the open meadows and pastures: the lines where a smooth noise crosses zero (they wander, fork
-// and loop), some of them; not in the forest, not up the steep slopes. x = the path itself (worn to bare soil and
-// stones, its width the pixel footprint at least, fainter then), y = its verges (trampled, the grass shorter)
-vec2 footpath(vec2 p, vec4 attr, float footprint) {
+// and loop), some of them; not in the forest, not up the steep slopes. The nearest one: x = the meters to its line, y =
+// its half-width, z = how much there are paths here (0: none)
+vec3 footpathLine(vec2 p, vec4 attr) {
   float tanSlope = attr.a * 4.0;
   float slope = 1.0 - inversesqrt(1.0 + tanSlope * tanSlope);
   float open = (1.0 - smoothstep(0.08, 0.25, attr.g)) * (1.0 - smoothstep(0.12, 0.25, slope)) *
                smoothstep(-0.45, -0.15, noised(p * 0.0012 + vec2(31.0, 7.0)).x);
   if (open <= 0.0)
-    return vec2(0.0);
+    return vec3(1e9, 1.0, 0.0);
   const float f = 0.006;
   vec3 a = noised(p * f + vec2(3.7, 9.1));
   vec3 b = noised(p * (3.1 * f) + vec2(1.3, 4.4));
   float v = a.x + 0.2 * b.x;
   vec2 g = (a.yz + 0.2 * 3.1 * b.yz) * f;
-  float d = abs(v) / max(length(g), 1e-5); // (meters to the line)
-  float halfWidth = 0.6 + 0.25 * b.x;
+  return vec3(abs(v) / max(length(g), 1e-5), 0.6 + 0.25 * b.x, open);
+}
+
+// x = the path itself (cobbled, see cobble(); its width the pixel footprint at least, fainter then), y = its verges
+// (trampled, the grass shorter)
+vec2 footpath(vec3 line, float footprint) {
+  if (line.z <= 0.0)
+    return vec2(0.0);
   float aa = max(footprint, 0.05);
-  float path = (1.0 - smoothstep(halfWidth - aa, halfWidth + aa, d)) * min(1.0, halfWidth / aa);
-  float verge = 1.0 - smoothstep(halfWidth, halfWidth + 1.5, d);
-  return open * vec2(path, verge);
+  float path = (1.0 - smoothstep(line.y - aa, line.y + aa, line.x)) * min(1.0, line.y / aa);
+  float verge = 1.0 - smoothstep(line.y, line.y + 1.5, line.x);
+  return line.z * vec2(path, verge);
+}
+
+vec2 footpath(vec2 p, vec4 attr, float footprint) {
+  return footpath(footpathLine(p, attr), footprint);
+}
+
+// the cobblestones of the footpaths: irregular setts ~13 cm across, laid tight (the cells of jittered points). x = the
+// meters to the nearest joint (to the bisector of the two nearest centers), y = which stone [0..1), zw = the direction
+// across that joint; center: the stone's center relative to p
+const float kCobble = 0.13;
+const float kCobbleHeight = 0.018; // their tops over the soil in the joints
+vec4 cobble(vec2 p, out vec2 center) {
+  ivec2 c0 = ivec2(floor(p / kCobble));
+  float d1 = 1e9, d2 = 1e9;
+  vec2 p1 = p, p2 = p + vec2(1.0, 0.0);
+  uint h1 = 0u;
+  for (int y = -1; y <= 1; y++)
+    for (int x = -1; x <= 1; x++) {
+      ivec2 c = c0 + ivec2(x, y);
+      uint h = uint(c.x) * 1597334677u ^ uint(c.y) * 3812015801u;
+      h = (h ^ (h >> 16u)) * 0x7feb352du;
+      h = (h ^ (h >> 15u)) * 0x846ca68bu;
+      h ^= h >> 16u;
+      vec2 q = (vec2(c) + 0.2 + 0.6 * vec2(h & 0xffffu, h >> 16u) * (1.0 / 65535.0)) * kCobble;
+      float d = dot(q - p, q - p);
+      if (d < d1) {
+        d2 = d1;
+        p2 = p1;
+        d1 = d;
+        p1 = q;
+        h1 = h;
+      } else if (d < d2) {
+        d2 = d;
+        p2 = q;
+      }
+    }
+  vec2 n = normalize(p2 - p1);
+  center = p1 - p;
+  return vec4(dot(0.5 * (p1 + p2) - p, n), float((h1 * 2654435761u) >> 8u) * (1.0 / 16777216.0), n);
+}
+
+vec4 cobble(vec2 p) {
+  vec2 center;
+  return cobble(p, center);
+}
+
+// a cobblestone's height over the joints at p (see cobble()): the joints ~1.2 cm wide, its edges rounded off, its top
+// worn flat and domed a little, each set a little higher or lower and tilted its own way; none where it is missing
+// (gaps: the share of them missing here). stone = the stone's own height (0 = none); the height: over the moss too, a
+// cushion filling the joints (moss [0..1]: how much of it, see cobbleMoss()) up to just below the stones' tops
+float cobbleHeight(vec2 p, float gaps, float moss, out float stone) {
+  vec2 center;
+  vec4 c = cobble(p, center);
+  float e = clamp((c.x - 0.006) / 0.02, 0.0, 1.0);
+  vec2 tilt = vec2(fract(c.y * 17.0), fract(c.y * 23.0)) - 0.5;
+  float dome = 1.0 - dot(center, center) / (kCobble * kCobble);
+  stone = c.x < 0.006 || fract(c.y * 13.0) < gaps ? 0.0 :
+          kCobbleHeight * (mix(0.55, 0.8, fract(c.y * 7.0)) + 0.25 * dome - 1.5 * dot(center, tilt)) * sqrt(e * (2.0 - e));
+  float cushion = moss * kCobbleHeight * (0.42 + 0.12 * (1.0 - smoothstep(0.0, 0.012, c.x)));
+  return max(stone, cushion);
+}
+
+float cobbleHeight(vec2 p, float gaps, float moss) {
+  float stone;
+  return cobbleHeight(p, gaps, moss, stone);
+}
+
+// the share of a footpath's cobblestones missing (lateral: 0 along its middle, 1 at its edges): towards its edges, the
+// verges' soil and moss in their place
+float cobbleGaps(vec2 p, float lateral) {
+  return smoothstep(0.7, 1.05, lateral + 0.3 * noised(p * 1.3 + vec2(4.0, 9.0)).x);
+}
+
+// the moss in a footpath's joints [0..1] (see cobbleHeight()): in most of them, fuller towards its edges and where the
+// stones are missing, bare soil in patches
+float cobbleMoss(vec2 p, float lateral, float gaps) {
+  return smoothstep(-0.55, 0.1, noised(p * 1.7 + vec2(13.0, 2.0)).x + 0.5 * lateral + 0.6 * gaps);
 }
 
 // how dense the grass grows [0..1], from the terrain attributes (see texAttrib); the blades (grassCover()) and the
@@ -1392,7 +1475,7 @@ float grassDensityBase(vec2 p, vec4 attr) {
 
 // ... and none on the footpaths (see footpath())
 float grassDensity(vec2 p, vec4 attr, vec2 path) {
-  return grassDensityBase(p, attr) * (1.0 - 0.95 * path.x);
+  return grassDensityBase(p, attr) * (1.0 - path.x); // (only the tufts between its stones, see emitPlants())
 }
 
 float grassDensity(vec2 p, vec4 attr) {
@@ -2539,7 +2622,8 @@ void main() {
   tussockGrad -= 0.6 * canopy.zw;
   // where the blades thin out (see grassDensity()), the ground between them shows: thatch and soil, not the canopy's green
   // (up close, among the blades, smooth green smudges); less so in the distance, where the slopes read as grassland
-  vec2 path = footpath(xz, attr, footprint);
+  vec3 pathLine = footpathLine(xz, attr);
+  vec2 path = footpath(pathLine, footprint);
   float density = grassDensity(xz, attr, path);
   float bare = (1.0 - density) * (1.0 - 0.5 * smoothstep(0.3, 1.5, footprint)) * (1.0 - kept);
   meadow = mix(meadow, mix(vec3(0.20, 0.17, 0.10), meadow, 0.4), bare);
@@ -2602,12 +2686,84 @@ void main() {
     alpine = mix(alpine, vec3(0.15, 0.17, 0.08), 0.6 * smoothstep(0.4, 0.8, patchNoise(xz + vec2(91.0, 13.0), 0.03, 3, footprint)));
   albedo = mix(albedo, alpine, smoothstep(1450.0, 1900.0, h + 150.0 * n0 + 300.0 * breakup));
   albedo = mix(albedo, forestFloor, forest);
-  // the footpaths (see footpath()): worn soil, small stones and gravel trodden into it, lighter in the middle
+  // the footpaths (see footpath()): cobbled (see cobble()), soil and moss in the joints, the stones missing towards the
+  // edges. Up close by parallax occlusion: the view ray marched down into them (sunk kCobbleHeight into the ground), their
+  // normals, their shadows, the dark joints; further out their pattern alone, then its mean. Their details fade by a
+  // pixel's mean size, not its longest side (seen at a glancing angle, foreshortened, but still pixels wide)
+  vec3 pathTilt = vec3(0.0);
+  float pathShade = 1.0, pathCavity = 1.0;
+  float pathFootprint = sqrt(length(dFdx(v_WorldPos)) * length(dFdy(v_WorldPos)));
   if (path.x > 0.0) {
-    float grit = noised(xz * 7.0 + vec2(5.0, 1.0)).x * fineFade;
-    vec3 soil = mix(vec3(0.25, 0.21, 0.16), vec3(0.36, 0.32, 0.26), clamp(0.5 + 0.6 * grit + 0.25 * n1, 0.0, 1.0));
-    soil = mix(soil, vec3(0.40, 0.38, 0.34), 0.5 * smoothstep(0.35, 0.6, noised(xz * 3.0 + vec2(9.0, 2.0)).x) * fineFade);
-    albedo = mix(albedo, soil, path.x * (1.0 - forest));
+    float lateral = pathLine.x / pathLine.y;
+    float gaps = cobbleGaps(xz, lateral);
+    float moss = cobbleMoss(xz, lateral, gaps);
+    float on = path.x * (1.0 - forest);
+    float reliefFade = (1.0 - smoothstep(0.005, 0.015, pathFootprint)) * on;
+    float pattern = 1.0 - smoothstep(0.02, 0.045, pathFootprint);
+    vec2 pxz = xz;
+    vec4 c = vec4(0.0);
+    float top = 0.0, stoneTop = 0.0;
+    if (pattern > 0.0) {
+      if (reliefFade > 0.0) {
+        vec3 Vt = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
+        float depth = kCobbleHeight * reliefFade;
+        vec2 march = -Vt.xz / max(Vt.y, 0.15) * depth; // (over the whole depth)
+        // (more steps at grazing angles; then the crossing narrowed down by bisection)
+        int steps = int(mix(6.0, 16.0, 1.0 - Vt.y) * reliefFade + 2.0);
+        float t0 = 0.0, t = 1.0;
+        for (int i = 1; i <= steps; i++) {
+          float ti = float(i) / float(steps);
+          if (cobbleHeight(xz + march * ti, gaps, moss) * reliefFade >= depth * (1.0 - ti)) {
+            t = ti;
+            break;
+          }
+          t0 = ti;
+        }
+        for (int i = 0; i != 4; i++) {
+          float tm = 0.5 * (t0 + t);
+          bool under = cobbleHeight(xz + march * tm, gaps, moss) * reliefFade >= depth * (1.0 - tm);
+          t0 = under ? t0 : tm;
+          t = under ? tm : t;
+        }
+        pxz = xz + march * t;
+      }
+      c = cobble(pxz);
+      top = cobbleHeight(pxz, gaps, moss, stoneTop);
+      // the normal (differences over a pixel at least), the shadows towards the sun, the joints darker
+      float e = max(0.004, pathFootprint);
+      vec2 tilt = vec2(cobbleHeight(pxz + vec2(e, 0.0), gaps, moss) - top, cobbleHeight(pxz + vec2(0.0, e), gaps, moss) - top) / e;
+      pathTilt = vec3(tilt.x, 0.0, tilt.y) * (min(length(tilt), 1.0) / max(length(tilt), 1e-6) * on * pattern);
+      vec3 Ls = normalize(pc.perFrame.lightDir.xyz);
+      if (Ls.y > 0.0 && reliefFade > 0.0) {
+        float lit = 1.0;
+        for (int i = 1; i <= 3; i++) {
+          float s = float(i) * 0.008;
+          lit = min(lit, clamp(1.0 - (cobbleHeight(pxz + Ls.xz / max(Ls.y, 0.1) * s, gaps, moss) - top - s) / 0.003, 0.0, 1.0));
+        }
+        pathShade = mix(1.0, lit, reliefFade);
+      }
+      pathCavity = mix(1.0, mix(0.6, 1.0, smoothstep(0.0, 0.6 * kCobbleHeight, top)), on * pattern);
+    }
+    // the stones: weathered sandstone and limestone, warm greys and buffs, each of its own shade, speckled, their worn tops
+    // paler; the joints: a cushion of moss (see cobbleMoss()) creeping onto their edges, dark soil where it is bare
+    float u = fract(c.y * 5.0);
+    vec3 stone = u < 0.35 ? vec3(0.42, 0.38, 0.32) : u < 0.6 ? vec3(0.36, 0.32, 0.27) : u < 0.85 ? vec3(0.46, 0.43, 0.38) :
+                 vec3(0.30, 0.28, 0.25);
+    float speckle = noised(pxz * 60.0 + vec2(c.y * 40.0)).x * (1.0 - smoothstep(0.003, 0.01, pathFootprint));
+    stone *= clamp(1.0 + 0.2 * speckle + 0.12 * noised(pxz * 9.0 + vec2(c.y * 20.0)).x, 0.7, 1.3) *
+             mix(0.85, 1.05, top / kCobbleHeight);
+    float clump = noised(pxz * 45.0 + vec2(7.0, 3.0)).x * (1.0 - smoothstep(0.004, 0.012, pathFootprint));
+    vec3 mossy = mix(vec3(0.055, 0.10, 0.025), vec3(0.14, 0.21, 0.05), smoothstep(-0.5, 0.5, clump + 0.4 * speckle));
+    // (where the stones are missing, soil and thatch in patches through it)
+    float bare = gaps * smoothstep(-0.2, 0.4, noised(pxz * 6.0 + vec2(1.0, 8.0)).x + 0.3 * clump);
+    vec3 joint = mix(vec3(0.17, 0.14, 0.10), mossy, smoothstep(0.1, 0.5, moss) * (1.0 - 0.8 * bare));
+    float cushion = moss * kCobbleHeight * 0.5; // (the moss over the stone's foot, where it is low)
+    float aa = max(0.0015, 0.5 * pathFootprint);
+    float stoneMask = stoneTop > 0.0 ? smoothstep(cushion - aa, cushion + aa, stoneTop) *
+                                       smoothstep(0.005, 0.005 + max(0.003, 0.6 * pathFootprint), c.x) : 0.0;
+    vec3 ground = mix(joint, stone, stoneMask);
+    vec3 mean = mix(mix(vec3(0.40, 0.36, 0.31), joint, 0.25), joint, gaps); // (their pattern's mean)
+    albedo = mix(albedo, mix(mean, ground, pattern), on);
   }
   float meadowShare = (1.0 - forest);
   // rock on the steep slopes and sharp crests; vegetation holds on in the gullies and on the rounded ridges
@@ -2657,7 +2813,7 @@ void main() {
                 (rockBumpAmount > 0.0 ? rockBumpAmount * rockBump(surf, N, footprint) : vec3(0.0)) +
                 (bumpAmount > 0.0 ? bumpAmount * meadowBump(xz, N, footprint) : vec3(0.0)) -
                 (1.0 - rockAmount) * forest * vec3(relief.y + litterTilt.x, 0.0, relief.z + litterTilt.y) -
-                (1.0 - rockAmount) * meadowShare * vec3(tussockGrad.x, 0.0, tussockGrad.y));
+                (1.0 - rockAmount) * meadowShare * vec3(tussockGrad.x, 0.0, tussockGrad.y) - (1.0 - rockAmount) * pathTilt);
 
   // snow: seasonal cover everywhere plus the snow line on the mountains; it slides off steep rock
   float snowLine = smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup + 120.0 * n0 + 400.0 * max(curvature, 0.0));
@@ -2667,12 +2823,12 @@ void main() {
   vec3 L = normalize(pc.perFrame.lightDir.xyz);
   vec3 V = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
   vec3 E = sunIrradiance(v_WorldPos) * shadow(v_ShadowCoords, 0.0, dzduv) *
-           canopySunlight(v_WorldPos, 4.0, shadowMapWeight(v_ShadowCoords));
+           canopySunlight(v_WorldPos, 4.0, shadowMapWeight(v_ShadowCoords)) * pathShade;
   // the sky is partly hidden in the hollows and mostly under the canopy
   float probeWeight;
   float probes = skyProbes(v_WorldPos, N, probeWeight);
   float ao = sampleSSAO() * mix(1.0, 0.7, clamp(curvature * 2.0, 0.0, 1.0)) * mix(mix(1.0, 0.45, forest), probes, probeWeight) *
-             skyVisibility(v_WorldPos);
+             skyVisibility(v_WorldPos) * pathCavity;
   float roughness = mix(mix(0.85, 0.65, rockAmount), 0.4, snowCover);
   vec3 a = linearAlbedo(albedo);
   // vegetation (the grass beyond its range, the forest floor) is lit like the grass: blades facing all directions, light
@@ -4852,8 +5008,14 @@ vec2 grassCover(vec2 p, float h, bool paths, uint walls, ivec2 wallBase) {
   float wet = textureBindless2DLod(pc.perFrame.texEco, pc.perFrame.sampTerrain, p / (2.0 * kWorldHalf) + 0.5, 0.0).r;
   // none above the alpine zone and the snow line either; the turf of the steep slopes is shorter
   float steep = smoothstep(0.1, 0.3, slope);
-  vec2 path = paths ? footpath(p, a, 0.0) : vec2(0.0); // (only in the tiles a path is near, see the task shader)
+  vec3 line = paths ? footpathLine(p, a) : vec3(1e9, 1.0, 0.0); // (only in the tiles a path is near, see the task shader)
+  vec2 path = footpath(line, 0.0);
   float cover = grassDensity(p, a, path);
+  if (path.x > 0.0) { // (none on its stones, not even at its edges)
+    float lateral = line.x / line.y, stone;
+    cobbleHeight(p, cobbleGaps(p, lateral), 0.0, stone);
+    cover = stone > 0.0 ? 0.0 : cover;
+  }
   float alpine = smoothstep(1450.0, 1900.0, h + 300.0 * breakup);
   cover *= 1.0 - smoothstep(2000.0, 2300.0, h + 200.0 * breakup);
   cover *= 1.0 - smoothstep(-150.0, 150.0, h - pc.perFrame.snowLine + 250.0 * breakup);
@@ -4865,7 +5027,7 @@ vec2 grassCover(vec2 p, float h, bool paths, uint walls, ivec2 wallBase) {
   float heightScale = (1.0 - 0.6 * alpine) * (1.0 - 0.35 * forest) * (0.85 + 0.35 * noised(p * 0.035 + 5.3).x) * mix(0.8, 1.25, wet);
   heightScale *= 1.0 - 0.4 * pc.perFrame.snow;
   heightScale *= 1.0 - 0.4 * steep * (1.0 - keptHill(p));
-  heightScale *= (1.0 - 0.7 * path.y) * (1.0 - 0.75 * path.x); // trampled along the paths, the few blades on them short
+  heightScale *= 1.0 - 0.3 * path.y; // trampled along the paths
   if (walls != 0u) // none in the walls (see fieldWallsNear())
     cover *= max(smoothstep(0.55, 0.85, fieldWallLines(p, walls, wallBase)), wallGap(path));
   return vec2(cover, heightScale);
@@ -5049,6 +5211,8 @@ void main() {
         tile.plants[k >> 1][(k & 1) * 2 + 1] = packHalf2x16(shares.zw);
         plantsMax = max(plantsMax, dot(shares, vec4(1.0)));
       }
+      vec2 mid = o + vec2(0.5 * T);
+      plantsMax = footpath(mid, terrainAttrib(mid, 0.0), 4.5).x > 0.0 ? 2.0 : plantsMax; // (the path's tufts, see emitPlants())
       numPlants = drawExtras && dMin < kPlantRange ? uint(ceil(kPlantDensity * T * T * plantKeep(dMin) * min(1.25 * plantsMax, 2.5))) : 0u;
       groups += (numPlants + plantsPerGroup() - 1u) / plantsPerGroup();
     }
@@ -5240,12 +5404,13 @@ void bladeRowOf(BladeBend b, BladeRows rows, uint n, uint k, out vec3 center, ou
   width = rows.w * (1.0 - rows.taper * pow(t, rows.taperPower));
 }
 
+float sPlantMatte = 0.0; // (-1: a tuft between a footpath's cobblestones, matte; see the grass fragment shader)
 void plantVertex(uint o, vec3 rel, vec3 N, vec3 color, float height, vec3 cam, mat4 viewProj) {
   v_Height[o] = height;
   v_Gust[o] = 0.0;
 #if !defined(GRASS_DEPTH_ONLY)
   v_Color[o] = color;
-  v_BendAmount[o] = 0.0;
+  v_BendAmount[o] = sPlantMatte;
   v_Normal[o] = N;
   v_WorldPos[o] = cam + rel;
 #endif
@@ -5323,6 +5488,34 @@ void emitPlants(GrassTile tile, uint group) {
   // (a forb or a fern: see fernShare())
   bool fern = type == 3u && r - (shares.x + shares.y + shares.z) <
                                 fernShare(xz, terrainAttrib(xz, 0.0), terrainEco(xz, 0.0).r, pc.perFrame.season);
+  // on a footpath (see footpath()) only small tufts of grass in the mossy joints between its cobblestones (moved into the
+  // nearest one, rooted in its moss; none if that is still on a stone), a few in its middle, more towards its edges and
+  // where stones are missing
+  bool tuft = false, openJoint = false; // (open: no stones on either side, where they are missing)
+  vec2 jointDir = vec2(1.0, 0.0);
+  float sunk = 0.0;
+  if ((tile.numPlants >> 31u) != 0u) {
+    vec3 line = footpathLine(xz, terrainAttrib(xz, 0.0));
+    if (footpath(line, 0.0).x > 0.3) {
+      float lateral = line.x / line.y;
+      float gaps = cobbleGaps(xz, lateral);
+      float moss = cobbleMoss(xz, lateral, gaps);
+      tuft = rand2(state).x < (0.15 + 0.45 * smoothstep(0.5, 1.0, lateral) + 0.4 * gaps) * smoothstep(0.3, 0.7, moss);
+      vec4 c = cobble(xz);
+      xz += c.zw * c.x;
+      jointDir = vec2(-c.w, c.z);
+      float stone;
+      float top = cobbleHeight(xz, gaps, moss, stone);
+      openJoint = stone == 0.0 && cobbleHeight(xz + 0.02 * c.zw, gaps, 0.0) + cobbleHeight(xz - 0.02 * c.zw, gaps, 0.0) == 0.0;
+      tuft = tuft && stone == 0.0;
+      sunk = kCobbleHeight - top;
+      float candidates = kPlantDensity * pc.tileSize * pc.tileSize * keep * 2.5; // (all of them: see numPlants)
+      fade = tuft ? clamp((candidates - float(idx)) / max(0.25 * candidates, 1.0), 0.0, 1.0) *
+                    (1.0 - smoothstep(0.7 * kPlantRange, kPlantRange, d)) : 0.0;
+      type = 3u;
+      fern = false;
+    }
+  }
   bool visible = lane < plantsPerGroup() && idx < (tile.numPlants & 0xffffu) && fade > 0.02;
 
   uint slot = visible ? atomicAdd(sVisible, 1u) : 0u;
@@ -5337,7 +5530,7 @@ void emitPlants(GrassTile tile, uint group) {
   mat4 viewProj = pc.perFrame.proj * pc.perFrame.view;
   vec2 camRightXZ = normalize(vec2(pc.perFrame.view[0][0], pc.perFrame.view[2][0]));
   vec3 right = vec3(camRightXZ.x, 0.0, camRightXZ.y);
-  vec3 root = vec3(xz.x, ground, xz.y) - cam;
+  vec3 root = vec3(xz.x, ground - sunk, xz.y) - cam;
   // the wind and the walker sway the stems (stiffer than the blades), a little lean of their own
   mat2 motion = grassMotion(xz);
   float phase = u3.x * 6.2831853;
@@ -5499,6 +5692,40 @@ void emitPlants(GrassTile tile, uint group) {
     }
     used = 32u;
     usedTris = 24u;
+  } else if (tuft) {
+    // a tuft between the cobblestones: 6 narrow blades of a few centimeters, up and along the joint (not over its stones;
+    // where those are missing fanning out all around), arching over a little (each a strip bent at its middle, its tip a
+    // point, rounded across), a fresh green
+    sPlantMatte = -1.0;
+    vec3 green = mix(vec3(0.09, 0.20, 0.04), vec3(0.15, 0.30, 0.06), u3.y);
+    float size = mix(0.7, 1.3, u3.x) * scale;
+    for (uint i = 0u; i != 6u; i++) {
+      float a = float(i) * 2.39996 + u3.x * 6.2831853; // (the golden angle)
+      float f = fract(float(i) * 0.618 + u2.x);
+      vec2 side = jointDir * (float(i & 1u) * 2.0 - 1.0) + 0.25 * vec2(-jointDir.y, jointDir.x) * sin(a);
+      vec2 dir = openJoint ? vec2(cos(a), sin(a)) : normalize(side);
+      vec3 out_ = vec3(dir.x, 0.0, dir.y);
+      vec3 across = vec3(-out_.z, 0.0, out_.x);
+      float len = mix(0.07, 0.16, fract(float(i) * 0.37 + u2.y)) * size, wid = mix(0.0025, 0.004, f) * size;
+      float lean = mix(0.3, 0.95, f) * (openJoint ? 1.0 : 0.6); // (the outer ones arch over more)
+      vec3 base = root + out_ * (0.012 * size * fract(float(i) * 0.71 + u3.y));
+      vec3 mid = base + (vec3(0.0, 0.6, 0.0) + out_ * (0.3 * lean)) * len;
+      vec3 tip = base + (vec3(0.0, 0.85 - 0.5 * lean * lean, 0.0) + out_ * (0.75 * lean + 0.1)) * len;
+      vec3 N = normalize(cross(across, tip - base));
+      N = N.y < 0.0 ? -N : N;
+      vec3 c = green * mix(0.8, 1.15, fract(float(i) * 0.7 + u2.y));
+      uint o = v + 5u * i;
+      plantVertex(o, base + across * wid, normalize(N + 0.5 * across), c * 0.7, 0.0, cam, viewProj);
+      plantVertex(o + 1u, base - across * wid, normalize(N - 0.5 * across), c * 0.7, 0.0, cam, viewProj);
+      plantVertex(o + 2u, mid + across * (0.8 * wid), normalize(N + 0.4 * across), c, 0.6, cam, viewProj);
+      plantVertex(o + 3u, mid - across * (0.8 * wid), normalize(N - 0.4 * across), c, 0.6, cam, viewProj);
+      plantVertex(o + 4u, tip, N, c * 1.1, 1.0, cam, viewProj);
+      plantTriangle(k + 3u * i, uvec3(o, o + 1u, o + 2u));
+      plantTriangle(k + 3u * i + 1u, uvec3(o + 1u, o + 3u, o + 2u));
+      plantTriangle(k + 3u * i + 2u, uvec3(o + 2u, o + 3u, o + 4u));
+    }
+    used = 30u;
+    usedTris = 18u;
   } else {
     // forbs: broad leaves at different heights up a hidden stem (plantain, sorrel, dock), turned out and up
     float h = mix(0.12, 0.35, u2.x);
@@ -6487,13 +6714,14 @@ void main() {
   // gap fraction along the reflected direction
   vec3 R = reflect(-V, N);
   float specGap = exp(-0.5 * above / clamp(R.y, 0.05, 1.0)) * sampleSSAO() * skyOpen;
-  float roughness = wetRoughness(solid || fern ? 0.85 : mix(0.3, 0.7, smoothstep(4.0, 40.0, dist)), pc.perFrame.wetness);
+  bool matte = fern || (!solid && v_BendAmount < -0.5); // (and the tufts between the cobblestones, see emitPlants())
+  float roughness = wetRoughness(solid || matte ? 0.85 : mix(0.3, 0.7, smoothstep(4.0, 40.0, dist)), pc.perFrame.wetness);
   // specular antialiasing (Tokuyoshi and Kaplanyan 2019): the normals a pixel spans widen the lobe; the swaying blades
   // thinner than a few pixels get a dim sheen, not sparkles
   vec3 dNdx = dFdx(N), dNdy = dFdy(N);
   float alpha2 = roughness * roughness * roughness * roughness;
   roughness = sqrt(sqrt(clamp(alpha2 + min(0.5 * (dot(dNdx, dNdx) + dot(dNdy, dNdy)), 0.18), 0.0, 1.0)));
-  float sheen = mix(1.0, 0.5, smoothstep(5.0, 15.0, dist)) * (fern ? 0.3 : 1.0); // (a fern's fronds: matte, not waxy)
+  float sheen = mix(1.0, 0.5, smoothstep(5.0, 15.0, dist)) * (matte ? 0.3 : 1.0); // (a fern's fronds: matte, not waxy)
   // the blades against the sun: thin, more forward-scattering than leaves (see leafTransmission()), the light through
   // them a yellow-green
   float glowLobe = pow(max(dot(-L, V), 0.0), 8.0) * 4.5;
