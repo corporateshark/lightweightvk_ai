@@ -30,6 +30,17 @@
 #include <implot.h>
 #endif // LVK_WITH_IMPLOT
 
+// uniform numbers in [a, b) from std::mt19937 (itself the same everywhere), the same with every compiler and library:
+// std::uniform_real_distribution is not. Bit for bit what MSVC's made the trees with: the top 24 bits (P0952), u * (b - a) + a
+struct UniformFloat {
+  float a = 0.0f, b = 1.0f;
+  float operator()(std::mt19937& rng) const {
+    const float u = float(rng() >> 8u) * 0x1.0p-24f;
+    volatile float scaled = u * (b - a); // volatile: no compiler can fuse it into an FMA (that changes the last bit)
+    return scaled + a;
+  }
+};
+
 constexpr float kFieldSize = 20.0f;
 constexpr uint32_t kWindTexSize = 256;
 // the grass's motion (see codeGrassFieldCompute): a field of kGrassField^2 cells of kGrassFieldCell meters around the camera
@@ -11466,7 +11477,7 @@ class TreeBuilder {
   std::mt19937& rng_;
   std::vector<TreeSegment> (&segments_)[kMaxStemLevels];
   std::vector<TreeLeaf>& leaves_;
-  std::uniform_real_distribution<float> dist01_{0.0f, 1.0f};
+  UniformFloat dist01_{0.0f, 1.0f};
   std::mt19937 sprigRng_; // the sprigs draw their own numbers: they leave the shape of the tree as it was
 };
 

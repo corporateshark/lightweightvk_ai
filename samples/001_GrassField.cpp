@@ -980,8 +980,8 @@ VULKAN_APP_MAIN {
   std::vector<vec4> fieldCrowns; // the field trees': two per tree (see codeSkyProbeCompute)
   {
     std::mt19937 treeRng(123);
-    std::uniform_real_distribution<float> dist01(0.0f, 1.0f);
-    std::uniform_real_distribution<float> distTree(-kFieldSize + 1.5f, kFieldSize - 1.5f);
+    UniformFloat dist01{0.0f, 1.0f};
+    UniformFloat distTree{-kFieldSize + 1.5f, kFieldSize - 1.5f};
 
     Species species[Species_Count];
     for (int i = 0; i != Species_Count; i++)
@@ -2260,7 +2260,7 @@ VULKAN_APP_MAIN {
   constexpr float kLightningNear = 8000.0f, kLightningFar = 11000.0f; // m from the camera: never close by
   bool lightningEnabled = true;
   std::mt19937 lightningRng(2024);
-  std::uniform_real_distribution<float> uniform01(0.0f, 1.0f);
+  UniformFloat uniform01{0.0f, 1.0f};
   float lightningWait = firstLightning; // s until the next strike
   float lightningAge = -1.0f; // s since the strike began (< 0: none)
   vec3 lightningPos(0.0f); // xz = world, y = the height in the cloud layer [0..1]
