@@ -1378,7 +1378,7 @@ vec3 footpathLine(vec2 p, vec4 attr) {
   return vec3(abs(v) / max(length(g), 1e-5), 0.6 + 0.25 * b.x, open);
 }
 
-// x = the path itself (cobbled, see cobble(); its width the pixel footprint at least, fainter then), y = its verges
+// x = the path itself (cobbled, see cobbleAt(); its width the pixel footprint at least, fainter then), y = its verges
 // (trampled, the grass shorter)
 vec2 footpath(vec3 line, float footprint) {
   if (line.z <= 0.0)
@@ -1393,16 +1393,23 @@ vec2 footpath(vec2 p, vec4 attr, float footprint) {
   return footpath(footpathLine(p, attr), footprint);
 }
 
-// the cobblestones of the footpaths: irregular setts ~13 cm across, laid tight (the cells of jittered points). x = the
-// meters to the nearest joint (to the bisector of the two nearest centers), y = which stone [0..1), zw = the direction
-// across that joint; center: the stone's center relative to p
+// the cobblestones of the footpaths: irregular setts ~13 cm across, laid tight (the cells of jittered points)
 const float kCobble = 0.13;
 const float kCobbleHeight = 0.018; // their tops over the soil in the joints
-vec4 cobble(vec2 p, out vec2 center) {
+struct Cobble {
+  float joint;  // the meters to the nearest joint (to the bisector of the two nearest centers)
+  float id;     // which stone [0..1)
+  vec2 across;  // the direction across that joint
+  vec2 center;  // the stone's center relative to the point
+  vec2 center2; // the next one's (across the joint)
+  float id2;
+};
+
+Cobble cobbleAt(vec2 p) {
   ivec2 c0 = ivec2(floor(p / kCobble));
   float d1 = 1e9, d2 = 1e9;
   vec2 p1 = p, p2 = p + vec2(1.0, 0.0);
-  uint h1 = 0u;
+  uint h1 = 0u, h2 = 0u;
   for (int y = -1; y <= 1; y++)
     for (int x = -1; x <= 1; x++) {
       ivec2 c = c0 + ivec2(x, y);
@@ -1415,43 +1422,73 @@ vec4 cobble(vec2 p, out vec2 center) {
       if (d < d1) {
         d2 = d1;
         p2 = p1;
+        h2 = h1;
         d1 = d;
         p1 = q;
         h1 = h;
       } else if (d < d2) {
         d2 = d;
         p2 = q;
+        h2 = h;
       }
     }
-  vec2 n = normalize(p2 - p1);
-  center = p1 - p;
-  return vec4(dot(0.5 * (p1 + p2) - p, n), float((h1 * 2654435761u) >> 8u) * (1.0 / 16777216.0), n);
+  Cobble k;
+  k.across = normalize(p2 - p1);
+  k.joint = dot(0.5 * (p1 + p2) - p, k.across);
+  k.id = float((h1 * 2654435761u) >> 8u) * (1.0 / 16777216.0);
+  k.center = p1 - p;
+  k.center2 = p2 - p;
+  k.id2 = float((h2 * 2654435761u) >> 8u) * (1.0 / 16777216.0);
+  return k;
 }
 
-vec4 cobble(vec2 p) {
-  vec2 center;
-  return cobble(p, center);
-}
-
-// a cobblestone's height over the joints at p (see cobble()): the joints ~1.2 cm wide, its edges rounded off, its top
-// worn flat and domed a little, each set a little higher or lower and tilted its own way; none where it is missing
-// (gaps: the share of them missing here). stone = the stone's own height (0 = none); the height: over the moss too, a
-// cushion filling the joints (moss [0..1]: how much of it, see cobbleMoss()) up to just below the stones' tops
-float cobbleHeight(vec2 p, float gaps, float moss, out float stone) {
-  vec2 center;
-  vec4 c = cobble(p, center);
-  float e = clamp((c.x - 0.006) / 0.02, 0.0, 1.0);
-  vec2 tilt = vec2(fract(c.y * 17.0), fract(c.y * 23.0)) - 0.5;
+// a cobblestone's top (id: which, see Cobble; center: its center relative to the point): worn flat and domed a little, each
+// set a little higher or lower and tilted its own way
+float cobbleTop(float id, vec2 center) {
+  vec2 tilt = vec2(fract(id * 17.0), fract(id * 23.0)) - 0.5;
   float dome = 1.0 - dot(center, center) / (kCobble * kCobble);
-  stone = c.x < 0.006 || fract(c.y * 13.0) < gaps ? 0.0 :
-          kCobbleHeight * (mix(0.55, 0.8, fract(c.y * 7.0)) + 0.25 * dome - 1.5 * dot(center, tilt)) * sqrt(e * (2.0 - e));
-  float cushion = moss * kCobbleHeight * (0.42 + 0.12 * (1.0 - smoothstep(0.0, 0.012, c.x)));
-  return max(stone, cushion);
+  return kCobbleHeight * (mix(0.55, 0.8, fract(id * 7.0)) + 0.25 * dome - 1.5 * dot(center, tilt));
+}
+
+// ... its height x meters from its joint: the joints ~1.2 cm wide, its edges rounded off; none where it is missing (gaps:
+// the share of them missing here)
+float cobbleStone(float id, vec2 center, float x, float gaps) {
+  float e = clamp((x - 0.006) / 0.02, 0.0, 1.0);
+  return fract(id * 13.0) < gaps ? 0.0 : cobbleTop(id, center) * sqrt(e * (2.0 - e));
+}
+
+// the moss x meters from a joint: a cushion filling it up to just below the stones' tops (moss [0..1]: how much of it, see
+// cobbleMoss())
+float cobbleCushion(float moss, float x) {
+  return moss * kCobbleHeight * (0.42 + 0.12 * (1.0 - smoothstep(0.0, 0.012, x)));
+}
+
+// the height over the joints' soil at p (see cobbleAt()): the stones and the moss between them. stone = the stone's own
+// height (0 = none)
+float cobbleHeight(vec2 p, float gaps, float moss, out float stone) {
+  Cobble k = cobbleAt(p);
+  stone = cobbleStone(k.id, k.center, k.joint, gaps);
+  return max(stone, cobbleCushion(moss, k.joint));
 }
 
 float cobbleHeight(vec2 p, float gaps, float moss) {
   float stone;
   return cobbleHeight(p, gaps, moss, stone);
+}
+
+// ... and its slope (d height / d p): along the joint worked out, across it by differences over w meters (over the stone,
+// the moss and the next stone: no search for the stones again)
+float cobbleHeight(Cobble k, float gaps, float moss, float w, out float stone, out vec2 slope) {
+  vec2 tilt = vec2(fract(k.id * 17.0), fract(k.id * 23.0)) - 0.5;
+  float top = cobbleTop(k.id, k.center);
+  stone = cobbleStone(k.id, k.center, k.joint, gaps);
+  float cushion = cobbleCushion(moss, k.joint);
+  float x0 = k.joint - 0.5 * w, x1 = k.joint + 0.5 * w; // (x0 < 0: over the joint, on the next stone)
+  float h0 = max(x0 < 0.0 ? cobbleStone(k.id2, k.center2, -x0, gaps) : cobbleStone(k.id, k.center, x0, gaps), cobbleCushion(moss, abs(x0)));
+  float h1 = max(cobbleStone(k.id, k.center, x1, gaps), cobbleCushion(moss, x1));
+  float along = stone >= cushion && top > 0.0 ? stone / top : 0.0;
+  slope = kCobbleHeight * (0.5 * k.center / (kCobble * kCobble) + 1.5 * tilt) * along - (h1 - h0) / w * k.across;
+  return max(stone, cushion);
 }
 
 // the share of a footpath's cobblestones missing (lateral: 0 along its middle, 1 at its edges): towards its edges, the
@@ -2697,7 +2734,7 @@ void main() {
     alpine = mix(alpine, vec3(0.15, 0.17, 0.08), 0.6 * smoothstep(0.4, 0.8, patchNoise(xz + vec2(91.0, 13.0), 0.03, 3, footprint)));
   albedo = mix(albedo, alpine, smoothstep(1450.0, 1900.0, h + 150.0 * n0 + 300.0 * breakup));
   albedo = mix(albedo, forestFloor, forest);
-  // the footpaths (see footpath()): cobbled (see cobble()), soil and moss in the joints, the stones missing towards the
+  // the footpaths (see footpath()): cobbled (see cobbleAt()), soil and moss in the joints, the stones missing towards the
   // edges. Up close by parallax occlusion: the view ray marched down into them (sunk kCobbleHeight into the ground), their
   // normals, their shadows, the dark joints; further out their pattern alone, then its mean. Their details fade by a
   // pixel's mean size, not its longest side (seen at a glancing angle, foreshortened, but still pixels wide)
@@ -2719,8 +2756,9 @@ void main() {
         vec3 Vt = normalize(pc.perFrame.cameraPos.xyz - v_WorldPos);
         float depth = kCobbleHeight * reliefFade;
         vec2 march = -Vt.xz / max(Vt.y, 0.15) * depth; // (over the whole depth)
-        // (more steps at grazing angles; then the crossing narrowed down by bisection)
-        int steps = int(mix(6.0, 16.0, 1.0 - Vt.y) * reliefFade + 2.0);
+        // (a step every ~6 mm over the ground: more at glancing angles, fewer looking down; then the crossing narrowed down
+        // by bisection)
+        int steps = int(clamp(length(march) / 0.006, 2.0, 18.0));
         float t0 = 0.0, t = 1.0;
         for (int i = 1; i <= steps; i++) {
           float ti = float(i) / float(steps);
@@ -2738,18 +2776,23 @@ void main() {
         }
         pxz = xz + march * t;
       }
-      c = cobble(pxz);
-      top = cobbleHeight(pxz, gaps, moss, stoneTop);
-      // the normal (differences over a pixel at least), the shadows towards the sun, the joints darker
-      float e = max(0.004, pathFootprint);
-      vec2 tilt = vec2(cobbleHeight(pxz + vec2(e, 0.0), gaps, moss) - top, cobbleHeight(pxz + vec2(0.0, e), gaps, moss) - top) / e;
+      // the normal (its slope smoothed over a pixel at least), the shadows towards the sun, the joints darker
+      vec2 tilt;
+      Cobble k = cobbleAt(pxz);
+      c = vec4(k.joint, k.id, k.across);
+      top = cobbleHeight(k, gaps, moss, max(0.004, pathFootprint), stoneTop, tilt);
       pathTilt = vec3(tilt.x, 0.0, tilt.y) * (min(length(tilt), 1.0) / max(length(tilt), 1e-6) * on * pattern);
       vec3 Ls = normalize(pc.perFrame.lightDir.xyz);
       if (Ls.y > 0.0 && reliefFade > 0.0) {
         float lit = 1.0;
+        // (over this stone, the next one across the joint and the moss between them: no search for the stones again)
         for (int i = 1; i <= 3; i++) {
           float s = float(i) * 0.008;
-          lit = min(lit, clamp(1.0 - (cobbleHeight(pxz + Ls.xz / max(Ls.y, 0.1) * s, gaps, moss) - top - s) / 0.003, 0.0, 1.0));
+          vec2 o = Ls.xz / max(Ls.y, 0.1) * s;
+          float x = k.joint - dot(o, k.across);
+          float h = max(max(cobbleStone(k.id, k.center - o, x, gaps), cobbleStone(k.id2, k.center2 - o, -x, gaps)),
+                        cobbleCushion(moss, abs(x)));
+          lit = min(lit, clamp(1.0 - (h - top - s) / 0.003, 0.0, 1.0));
         }
         pathShade = mix(1.0, lit, reliefFade);
       }
@@ -5022,7 +5065,7 @@ vec2 grassCover(vec2 p, float h, bool paths, uint walls, ivec2 wallBase) {
   vec3 line = paths ? footpathLine(p, a) : vec3(1e9, 1.0, 0.0); // (only in the tiles a path is near, see the task shader)
   vec2 path = footpath(line, 0.0);
   float cover = grassDensity(p, a, path);
-  if (path.x > 0.0) { // (none on its stones, not even at its edges)
+  if (path.x > 0.0 && cover > 0.0) { // (none on its stones, not even at its edges)
     float lateral = line.x / line.y, stone;
     cobbleHeight(p, cobbleGaps(p, lateral), 0.0, stone);
     cover = stone > 0.0 ? 0.0 : cover;
@@ -5223,7 +5266,8 @@ void main() {
         plantsMax = max(plantsMax, dot(shares, vec4(1.0)));
       }
       vec2 mid = o + vec2(0.5 * T);
-      plantsMax = footpath(mid, terrainAttrib(mid, 0.0), 4.5).x > 0.0 ? 2.0 : plantsMax; // (the path's tufts, see emitPlants())
+      // (a path near it: its tufts, see emitPlants())
+      plantsMax = footpath(mid, terrainAttrib(mid, 0.0), 4.5).x > 0.0 ? max(plantsMax, 1.2) : plantsMax;
       numPlants = drawExtras && dMin < kPlantRange ? uint(ceil(kPlantDensity * T * T * plantKeep(dMin) * min(1.25 * plantsMax, 2.5))) : 0u;
       groups += (numPlants + plantsPerGroup() - 1u) / plantsPerGroup();
     }
@@ -5511,18 +5555,22 @@ void emitPlants(GrassTile tile, uint group) {
       float lateral = line.x / line.y;
       float gaps = cobbleGaps(xz, lateral);
       float moss = cobbleMoss(xz, lateral, gaps);
-      tuft = rand2(state).x < (0.15 + 0.45 * smoothstep(0.5, 1.0, lateral) + 0.4 * gaps) * smoothstep(0.3, 0.7, moss);
-      vec4 c = cobble(xz);
-      xz += c.zw * c.x;
-      jointDir = vec2(-c.w, c.z);
-      float stone;
-      float top = cobbleHeight(xz, gaps, moss, stone);
-      openJoint = stone == 0.0 && cobbleHeight(xz + 0.02 * c.zw, gaps, 0.0) + cobbleHeight(xz - 0.02 * c.zw, gaps, 0.0) == 0.0;
-      tuft = tuft && stone == 0.0;
-      sunk = kCobbleHeight - top;
-      float candidates = kPlantDensity * pc.tileSize * pc.tileSize * keep * 2.5; // (all of them: see numPlants)
-      fade = tuft ? clamp((candidates - float(idx)) / max(0.25 * candidates, 1.0), 0.0, 1.0) *
-                    (1.0 - smoothstep(0.7 * kPlantRange, kPlantRange, d)) : 0.0;
+      float candidates = kPlantDensity * pc.tileSize * pc.tileSize * keep * 1.5; // (all of them: see numPlants)
+      float grown = clamp((candidates - float(idx)) / max(0.25 * candidates, 1.0), 0.0, 1.0) *
+                    (1.0 - smoothstep(0.7 * kPlantRange, kPlantRange, d));
+      float roll = rand2(state).x;
+      tuft = grown > 0.02 && roll < (0.25 + 0.75 * smoothstep(0.5, 1.0, lateral) + 0.67 * gaps) * smoothstep(0.3, 0.7, moss);
+      if (tuft) { // (the stones looked up only for the tufts kept)
+        Cobble k = cobbleAt(xz);
+        xz += k.across * k.joint;
+        jointDir = vec2(-k.across.y, k.across.x);
+        k = cobbleAt(xz);
+        float stone = cobbleStone(k.id, k.center, k.joint, gaps);
+        openJoint = fract(k.id * 13.0) < gaps && fract(k.id2 * 13.0) < gaps;
+        tuft = stone == 0.0;
+        sunk = kCobbleHeight - max(stone, cobbleCushion(moss, k.joint));
+      }
+      fade = tuft ? grown : 0.0;
       type = 3u;
       fern = false;
     }
