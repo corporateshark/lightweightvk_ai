@@ -3178,11 +3178,21 @@ VULKAN_APP_MAIN {
       // one page per subject
       if (ImGui::BeginTabBar("Pages")) {
         if (ImGui::BeginTabItem("Rendering")) {
-          ImGui::Text("Camera");
-          if (ImGui::Button("Fly-by (F)"))
+          // the fly-by: a large amber button, seen at once
+          ImGui::PushStyleVar(ImGuiStyleVar_FrameRounding, 6.0f);
+          ImGui::PushStyleVar(ImGuiStyleVar_FramePadding, ImVec2(ImGui::GetFontSize(), 0.6f * ImGui::GetFontSize()));
+          ImGui::PushStyleColor(ImGuiCol_Button, ImVec4(1.00f, 0.72f, 0.15f, 0.95f));
+          ImGui::PushStyleColor(ImGuiCol_ButtonHovered, ImVec4(1.00f, 0.82f, 0.35f, 1.00f));
+          ImGui::PushStyleColor(ImGuiCol_ButtonActive, ImVec4(0.95f, 0.60f, 0.08f, 1.00f));
+          ImGui::PushStyleColor(ImGuiCol_Text, ImVec4(0.08f, 0.05f, 0.02f, 1.00f));
+          ImGui::SetWindowFontScale(1.4f);
+          if (ImGui::Button("Play the Fly-by (F)"))
             startFlyby(0.0f);
-          ImGui::SameLine();
-          if (ImGui::Button("Record (R)")) // an uncompressed AVI at 30 fps, without the UI; R again stops it
+          ImGui::SetWindowFontScale(1.0f);
+          ImGui::PopStyleColor(4);
+          ImGui::PopStyleVar(2);
+          ImGui::Text("Camera");
+          if (ImGui::Button("Record AVI (R)")) // an uncompressed AVI at 30 fps, without the UI; R again stops it
             g_recordToggle = true;
           ImGui::SameLine();
           ImGui::SliderFloat("Camera Speed", &cameraSpeed, 1.0f, 2000.0f, "%.0f m/s", ImGuiSliderFlags_Logarithmic);
