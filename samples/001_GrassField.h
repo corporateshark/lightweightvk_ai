@@ -6756,8 +6756,13 @@ void main() {
   // depth in the sward: dark crevices between the blades' bases (the ground and the litter the light hardly reaches),
   // bright tips standing clear of their neighbours (about as much light overall)
   float crevice = solid ? 1.0 : mix(0.8, 1.0, smoothstep(0.0, 0.25, v_Height)) * (1.0 + 0.3 * smoothstep(0.6, 1.0, v_Height));
-  vec4 shadowCoords = pc.perFrame.light * vec4(v_WorldPos - pc.perFrame.cameraPos.xyz, 1.0);
-  vec3 E0 = sunIrradiance(v_WorldPos) * shadow(shadowCoords) * canopySunlight(v_WorldPos, 4.0, shadowMapWeight(shadowCoords));
+  // a wall: its sides face the low sun at a grazing angle, steeper than the biases allow for (the walls' cascade has 0.39 m
+  // texels): the lookup off its surface and further towards the sun, or its stones shade themselves in stripes
+  bool wall = v_Height > 2.5;
+  vec3 offset = wall ? normalize(v_Normal) * 0.1 : vec3(0.0);
+  vec4 shadowCoords = pc.perFrame.light * vec4(v_WorldPos - pc.perFrame.cameraPos.xyz + offset, 1.0);
+  vec3 E0 = sunIrradiance(v_WorldPos) * shadow(shadowCoords, wall ? 0.5 : 0.0) *
+            canopySunlight(v_WorldPos, 4.0, shadowMapWeight(shadowCoords));
   vec3 E = E0 * sunGap;
   // (rocks and walls: off their surface, not in the probes' cells their stones fill, see treeSky())
   vec3 skyAt = solid ? v_WorldPos + N * (0.5 * kProbeCell) : v_WorldPos;
