@@ -75,6 +75,7 @@ constexpr uint32_t kAerialLutSize = 48; // depth slices
 constexpr float kAerialMaxKm = 64.0f; // aerial perspective slices are spread quadratically up to this distance
 constexpr uint32_t kShadowMapSize = 4096;
 constexpr uint32_t kShadowMapFarSize = 4096; // the far cascade: the trees out to 1.5 km
+constexpr uint32_t kFarCacheSlices = 8; // the far cascade's next cache is drawn over this many frames (see shadowMapFarCaches)
 constexpr uint32_t kShadowMapWallSize = 4096; // the dry-stone walls past the near cascade (see texShadowWalls)
 constexpr float kShadowWallHalf = 800.0f; // its box's half-size (m): 0.39 m texels, a wall ~3 of them across
 constexpr uint32_t kNumTrees = 52;
@@ -9533,6 +9534,7 @@ layout(push_constant) uniform constants {
   ForestProtos protos;
   Occlusion occlusion;
   HeightBounds heights; // the terrain's (min, max) height of every node of a level of its quadtree (kForestBoundsNode)
+  vec4 farBox;          // the far cascade's cache: shadow map coordinates -> its coordinates, xy * farBox.xy + farBox.zw
   ivec2 cellOrigin;
   uint gridSize;
   float density;
@@ -9543,6 +9545,8 @@ layout(push_constant) uniform constants {
   float shadowSwitch; // shadow casters: geometry closer than this, impostors further away
   float blockPad;     // how far a tree reaches from its cell and from the ground: the largest one
   uint farCasters;    // the far cascade's cache is redrawn: its casters are wanted
+  uint farSlice;      // of them: the rows of blocks farSlice, farSlice + farSlices, ... (see farSliceRow())
+  uint farSlices;
 } pc;
 
 shared bool sBlockVisible;
@@ -9563,8 +9567,14 @@ uint impostorBucketFirst(uint b) {
 
 %FOREST_SCATTER%
 
-vec3 shadowFarCoords(vec3 s) {
-  return s * pc.perFrame.shadowFarScale.xyz + pc.perFrame.shadowFarOffset.xyz;
+vec2 farCasterCoords(vec2 s) {
+  return s * pc.farBox.xy + pc.farBox.zw;
+}
+
+// the far cascade's casters of this frame: those in a slice of the rows of blocks (in the world's block grid: the camera's
+// grid moves with it between the slices)
+bool farSliceRow(int row) {
+  return uint(row) % pc.farSlices == pc.farSlice;
 }
 
 // Whether any tree of the block of cells from cell0 can be kept (see main()): the box around them all (the terrain's
@@ -9597,14 +9607,17 @@ bool blockVisible(ivec2 cell0) {
   for (int i = 0; i != 8; i++) {
     vec3 c = vec3((i & 1) != 0 ? bmax.x : bmin.x, (i & 2) != 0 ? bmax.y : bmin.y, (i & 4) != 0 ? bmax.z : bmin.z);
     vec4 sh = pc.perFrame.light * vec4(c, 1.0);
-    vec3 shf = shadowFarCoords(sh.xyz / sh.w);
+    vec2 shf = farCasterCoords(sh.xy / sh.w);
     sMin = min(sMin, sh.xy);
     sMax = max(sMax, sh.xy);
     fMin = min(fMin, shf.xy);
     fMax = max(fMax, shf.xy);
   }
   bool isInFar = all(lessThan(fMin, vec2(1.0))) && all(greaterThan(fMax, vec2(0.0)));
-  if (isInFar && pc.farCasters != 0u)
+  // (a block not aligned with the world's grid: in two of its rows)
+  int row0 = int(floor(float(cell0.y) / float(kForestBlock)));
+  int row1 = int(floor(float(cell0.y + int(kForestBlock) - 1) / float(kForestBlock)));
+  if (isInFar && pc.farCasters != 0u && (farSliceRow(row0) || farSliceRow(row1)))
     return true;
   bool isInNear = all(lessThan(sMin, vec2(1.0))) && all(greaterThan(sMax, vec2(0.0)));
   // as shadowVisible(), swept as far as its highest point is swept
@@ -9668,9 +9681,10 @@ void main() {
   }
 
   // the far cascade: every tree in it as an impostor (when its cache is redrawn)
-  vec3 shf = shadowFarCoords(sh.xyz / sh.w);
-  float rsf = rs * pc.perFrame.shadowFarScale.x;
-  if (pc.farCasters != 0u && shf.x > -rsf && shf.x < 1.0 + rsf && shf.y > -rsf && shf.y < 1.0 + rsf) {
+  vec2 shf = farCasterCoords(sh.xy / sh.w);
+  float rsf = rs * pc.farBox.x;
+  bool farRow = farSliceRow(int(floor(float(cell.y) / float(kForestBlock))));
+  if (pc.farCasters != 0u && farRow && shf.x > -rsf && shf.x < 1.0 + rsf && shf.y > -rsf && shf.y < 1.0 + rsf) {
     inst.fade = 0.0;
     uint i = atomicAdd(pc.counters.count[kNearSlots + 2u], 1u);
     if (i < kMaxFarShadowImpostors)

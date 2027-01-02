@@ -1507,14 +1507,21 @@ VULKAN_APP_MAIN {
   });
   // the far cascade's impostors, cached: they stand still, so they are drawn again only when the sun, the forest or its
   // impostors change, or when the far box has to move (see the shadow pass); every frame starts from a copy of them
-  lvk::Holder<lvk::TextureHandle> shadowMapFarCache = ctx->createTexture({
-      .type = lvk::TextureType_2D,
-      .format = lvk::Format_Z_F32,
-      .dimensions = {kShadowMapFarSize, kShadowMapFarSize},
-      .usage = lvk::TextureUsageBits_Attachment,
-      .debugName = "Texture: shadow map (far cascade, cached impostors)",
-  });
+  // Two of them: when the box moves, the next one is drawn over kFarCacheSlices frames (a part of its trees in each),
+  // while the shadows still come from the current one
+  lvk::Holder<lvk::TextureHandle> shadowMapFarCaches[2];
+  for (uint32_t i = 0; i != 2; i++)
+    shadowMapFarCaches[i] = ctx->createTexture({
+        .type = lvk::TextureType_2D,
+        .format = lvk::Format_Z_F32,
+        .dimensions = {kShadowMapFarSize, kShadowMapFarSize},
+        .usage = lvk::TextureUsageBits_Attachment,
+        .debugName = i ? "Texture: shadow map (far cascade, cached impostors 1)" : "Texture: shadow map (far cascade, cached impostors 0)",
+    });
   struct {
+    uint32_t front = 0; // the cache the shadows come from (shadowMapFarCaches)
+    int32_t slice = -1; // the slice of the next cache drawn this frame, -1: none
+    glm::dvec3 nextCenter = {}; // of the next cache's box
     bool valid = false;
     bool dirty = true; // an impostor was baked again
     glm::dvec3 center = {}; // of the box, in light space
@@ -1549,6 +1556,12 @@ VULKAN_APP_MAIN {
       .storage = lvk::StorageType_HostVisible,
       .size = sizeof(PerFrame),
       .debugName = "Buffer: per frame (far shadow cascade)",
+  });
+  lvk::Holder<lvk::BufferHandle> bufPerFrameShadowFarNext = ctx->createBuffer({
+      .usage = lvk::BufferUsageBits_Storage,
+      .storage = lvk::StorageType_HostVisible,
+      .size = sizeof(PerFrame),
+      .debugName = "Buffer: per frame (far shadow cascade, the next cache)",
   });
   lvk::Holder<lvk::BufferHandle> bufPerFrameShadowWalls = ctx->createBuffer({
       .usage = lvk::BufferUsageBits_Storage,
@@ -3813,24 +3826,38 @@ VULKAN_APP_MAIN {
     const mat4 lightProj = shadowProj(shadowDistance);
     // the far cascade: the same orientation and depth range, so it is the near one scaled and offset
     const float farHalf = std::max(shadowDistanceFar, shadowDistance);
-    // its impostors are cached: the box stays where they were drawn until it is 4% of its size away from where it would be
-    // (walking: every few seconds; at the far edge of the box the shadows end up to 16 m sooner or later)
+    // its impostors are cached: the box stays where they were drawn until it is 3% of its size away from where it would be
+    // (walking: every few seconds; at the far edge of the box the shadows end up to 16 m sooner or later). Then the next
+    // cache is drawn around where it would be, a slice of it per frame (see shadowMapFarCaches), and takes over when done.
+    // A new sun, box size or first frame: all of it at once
     const glm::dvec3 farCenter = shadowBoxCenter(farHalf, kShadowMapFarSize);
     const bool farShadowMoved = !farShadowCache.valid || farShadowCache.lightDir != lightDir || farShadowCache.halfSize != farHalf ||
-                                glm::length(glm::dvec2(farCenter - farShadowCache.center)) > (noShadowCache ? 0.0 : 0.04 * farHalf);
+                                (noShadowCache && farCenter != farShadowCache.center);
     if (farShadowMoved) {
       farShadowCache.center = farCenter;
       farShadowCache.lightDir = lightDir;
       farShadowCache.halfSize = farHalf;
+      farShadowCache.slice = -1;
+    } else if (farShadowCache.slice >= 0) {
+      farShadowCache.slice++;
+    } else if (glm::length(glm::dvec2(farCenter - farShadowCache.center)) > 0.03 * farHalf) {
+      farShadowCache.slice = 0;
+      farShadowCache.nextCenter = farCenter;
     }
-    const mat4 lightViewRelFar = shadowBoxView(farShadowCache.center);
+    // the next cache's last slice: it takes over in this frame
+    const bool farCacheSwap = farShadowCache.slice == int32_t(kFarCacheSlices) - 1;
+    const glm::dvec3 farShownCenter = farCacheSwap ? farShadowCache.nextCenter : farShadowCache.center;
+    const mat4 lightViewRelFar = shadowBoxView(farShownCenter);
+    const mat4 lightViewRelFarNext = shadowBoxView(farShadowCache.nextCenter);
     // the fade box: where the box would be now, relative to the map (in its coordinates)
-    const glm::dvec3 farFadeDelta = (farCenter - farShadowCache.center) / (2.0 * farHalf);
+    const glm::dvec3 farFadeDelta = (farCenter - farShownCenter) / (2.0 * farHalf);
     const mat4 lightProjFar = shadowProj(farHalf);
     const glm::dmat4 nearToFar =
         glm::dmat4(scaleBias * lightProjFar * lightViewRelFar) * glm::inverse(glm::dmat4(scaleBias * lightProj * lightViewRel));
     const vec4 shadowFarScale(float(nearToFar[0][0]), float(nearToFar[1][1]), float(nearToFar[2][2]), 1.0f / (2.0f * kShadowDepth));
     const vec4 shadowFarOffset(float(nearToFar[3][0]), float(nearToFar[3][1]), float(nearToFar[3][2]), 0.0f);
+    const glm::dmat4 nearToFarNext =
+        glm::dmat4(scaleBias * lightProjFar * lightViewRelFarNext) * glm::inverse(glm::dmat4(scaleBias * lightProj * lightViewRel));
     // the dry-stone walls' cascade: their shadows past the near box, too small for the far one. Cached as the far one:
     // the box stays where they were drawn until it is 4% of its size away from where it would be
     const glm::dvec3 wallsCenter = shadowBoxCenter(kShadowWallHalf, kShadowMapWallSize);
@@ -4001,6 +4028,7 @@ VULKAN_APP_MAIN {
     const PerFrame perFrameShadow = perFrameFromLight(lightProj, lightViewRel, kShadowMapSize, perFrame.leafLodDist, viewProjRel);
     // the far cascade's field trees: a few leaves, scaled up (the same coverage); all its casters (it is cached)
     const PerFrame perFrameShadowFar = perFrameFromLight(lightProjFar, lightViewRelFar, kShadowMapFarSize, -0.12f, mat4(0.0f));
+    const PerFrame perFrameShadowFarNext = perFrameFromLight(lightProjFar, lightViewRelFarNext, kShadowMapFarSize, -0.12f, mat4(0.0f));
     const PerFrame perFrameShadowWalls =
         perFrameFromLight(lightProjWalls, lightViewRelWalls, kShadowMapWallSize, perFrame.leafLodDist, mat4(0.0f));
 
@@ -4037,6 +4065,7 @@ VULKAN_APP_MAIN {
     buffer.cmdUpdateBuffer(bufPerFrame, perFrame);
     buffer.cmdUpdateBuffer(bufPerFrameShadow, perFrameShadow);
     buffer.cmdUpdateBuffer(bufPerFrameShadowFar, perFrameShadowFar);
+    buffer.cmdUpdateBuffer(bufPerFrameShadowFarNext, perFrameShadowFarNext);
     buffer.cmdUpdateBuffer(bufPerFrameShadowWalls, perFrameShadowWalls);
     buffer.cmdUpdateBuffer(bufClouds, cloudParams);
     if (boltDirty && !boltPoints.empty())
@@ -4247,7 +4276,14 @@ VULKAN_APP_MAIN {
     // the far cascade's cache: redrawn when its box moved or what its trees look like changed (see "the far cascade" below)
     const std::array<float, 7> farShadowSettings = {forestEnabled ? 1.0f : 0.0f, forestDensity, forestNearRange,
                                                     forestFadeBand, forestFarRange, season, snow};
+    // the far cascade's box in the forest scattering: the shown one redrawn at once, or the next cache's (see farCacheSwap)
+    auto farCasterBox = [&](bool all) {
+      return all ? vec4(shadowFarScale.x, shadowFarScale.y, shadowFarOffset.x, shadowFarOffset.y)
+                 : vec4(float(nearToFarNext[0][0]), float(nearToFarNext[1][1]), float(nearToFarNext[3][0]), float(nearToFarNext[3][1]));
+    };
 
+    // (an impostor baked again in this frame: in the next one)
+    const bool farCacheAll = farShadowMoved || farShadowCache.dirty || farShadowSettings != farShadowCache.settings;
     // 2c. Forest: the impostors follow the seasons (all prototypes at start-up, then the most outdated one per frame);
     // the trees are scattered over the canopy cover and sorted into geometry trees, impostors and shadow casters
     if (forestEnabled) {
@@ -4297,12 +4333,14 @@ VULKAN_APP_MAIN {
       const float L = leafLodDist;
       const struct {
         uint64_t perFrame, inst, counters, protos, occlusion, heights;
+        vec4 farBox;
         glm::ivec2 cellOrigin;
         uint32_t gridSize;
         float density;
         float leafLodDist;
         float nearRange, fadeBand, farRange, shadowSwitch, blockPad;
         uint32_t farCasters;
+        uint32_t farSlice, farSlices;
       } forestPC = {
           .perFrame = ctx->gpuAddress(bufPerFrame),
           .inst = ctx->gpuAddress(bufTreeInstances),
@@ -4310,6 +4348,7 @@ VULKAN_APP_MAIN {
           .protos = ctx->gpuAddress(bufForestProtos),
           .occlusion = ctx->gpuAddress(bufOcclusion),
           .heights = ctx->gpuAddress(bufHeightBounds),
+          .farBox = farCasterBox(farCacheAll),
           .cellOrigin = glm::ivec2(glm::floor(vec2(cameraPos.x, cameraPos.z) / kForestCell)) - glm::ivec2(gridSize / 2),
           .gridSize = gridSize,
           .density = forestDensity,
@@ -4319,7 +4358,9 @@ VULKAN_APP_MAIN {
           .farRange = forestFarRange,
           .shadowSwitch = std::min(forestNearRange, shadowDistance) - 0.5f * forestFadeBand,
           .blockPad = forestBlockPad,
-          .farCasters = farShadowMoved || farShadowCache.dirty || farShadowSettings != farShadowCache.settings ? 1u : 0u,
+          .farCasters = farCacheAll || farShadowCache.slice >= 0 ? 1u : 0u,
+          .farSlice = farCacheAll ? 0u : uint32_t(std::max(farShadowCache.slice, 0)),
+          .farSlices = farCacheAll ? 1u : kFarCacheSlices,
       };
       // the sky visibility probes: the regions of their grid to redraw (see probeRegions); the crowns around all of it first
       if (numProbeRegions) {
@@ -4671,22 +4712,34 @@ VULKAN_APP_MAIN {
       // atlases), the field trees as geometry; and the airplane. The impostors stand still: they are drawn into the cache
       // only when its box moved or what they look like changed; every frame copies them, then draws what moves (the field
       // trees sway in the wind)
-      if (farShadowMoved || farShadowCache.dirty || farShadowSettings != farShadowCache.settings) {
+      // (all of it: into the shown cache; a slice of the next one: into the other, which takes over after its last slice)
+      const bool farCacheSlice = !farCacheAll && farShadowCache.slice >= 0;
+      if (farCacheAll || farCacheSlice) {
         lvk::Framebuffer cacheFramebuffer = {
-            .depthStencil = {shadowMapFarCache},
+            .depthStencil = {shadowMapFarCaches[farCacheAll ? farShadowCache.front : farShadowCache.front ^ 1u]},
         };
-        buffer.cmdBeginRendering(
-            lvk::RenderPass{.color = {}, .depth = {.loadOp = lvk::LoadOp_Clear, .storeOp = lvk::StoreOp_Store, .clearDepth = 1.0f}},
-            cacheFramebuffer,
-            {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
+        const bool clear = farCacheAll || farShadowCache.slice == 0;
+        buffer.cmdBeginRendering(lvk::RenderPass{.color = {},
+                                                 .depth = {.loadOp = clear ? lvk::LoadOp_Clear : lvk::LoadOp_Load,
+                                                           .storeOp = lvk::StoreOp_Store,
+                                                           .clearDepth = 1.0f}},
+                                 cacheFramebuffer,
+                                 {.sampledImages = {shadowSampled.data(), shadowSampled.size()}, .buffers = treeBuffers});
         buffer.cmdBindDepthState({.compareOp = lvk::CompareOp_Less, .isDepthWriteEnabled = true});
-        drawImpostors(buffer, pipelineShadowImpostor, bufPerFrameShadowFar, 2);
+        drawImpostors(buffer, pipelineShadowImpostor, farCacheAll ? bufPerFrameShadowFar : bufPerFrameShadowFarNext, 2);
         buffer.cmdEndRendering();
+      }
+      if (farCacheAll) {
         farShadowCache.valid = true;
         farShadowCache.dirty = false;
         farShadowCache.settings = farShadowSettings;
       }
-      buffer.cmdCopyImage(shadowMapFarCache, shadowMapFar, {kShadowMapFarSize, kShadowMapFarSize, 1});
+      if (farCacheAll || farCacheSwap) {
+        farShadowCache.front ^= farCacheSlice ? 1u : 0u;
+        farShadowCache.center = farShownCenter;
+        farShadowCache.slice = -1;
+      }
+      buffer.cmdCopyImage(shadowMapFarCaches[farShadowCache.front], shadowMapFar, {kShadowMapFarSize, kShadowMapFarSize, 1});
       lvk::Framebuffer shadowFarFramebuffer = {
           .depthStencil = {shadowMapFar},
       };
