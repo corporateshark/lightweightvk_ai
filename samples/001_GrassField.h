@@ -3956,6 +3956,7 @@ const uint kDirs = kThetaSteps * kPhiSteps;
 
 shared vec3 sSum[9][256];
 shared vec3 sUp[256];
+shared vec2 sClouds[256]; // the clouds' transmittance over the sky (weighted by the height of the direction), the weights
 
 // uniform over the sphere
 vec3 direction(uint i) {
@@ -3988,6 +3989,7 @@ void main() {
   for (int k = 0; k != 9; k++)
     sum[k] = vec3(0.0);
   vec3 up = vec3(0.0);
+  vec2 clouds = vec2(0.0);
   // the sky (and the air in front of the ground)
   for (uint i = t; i < kDirs; i += 256u) {
     vec3 d = direction(i);
@@ -3998,6 +4000,7 @@ void main() {
       vec2 uv = vec2(atan(d.z, d.x) / (2.0 * PI) + 0.5, acos(clamp(d.y, -1.0, 1.0)) / PI);
       vec4 cloud = textureBindless2DLod(pc.texClouds, pc.samp, uv, 0.0);
       L = L * cloud.a + cloud.rgb;
+      clouds += vec2(cloud.a, 1.0) * max(d.y, 0.0);
     }
     float y[9];
     basis(d, y);
@@ -4008,15 +4011,20 @@ void main() {
   }
   const float dw = 4.0 * PI / float(kDirs);
   sUp[t] = up * dw;
+  sClouds[t] = clouds;
   barrier();
   for (uint n = 128u; n != 0u; n >>= 1u) {
-    if (t < n)
+    if (t < n) {
       sUp[t] += sUp[t + n];
+      sClouds[t] += sClouds[t + n];
+    }
     barrier();
   }
+  // the share of the landscape the clouds leave in the sun: their mean transmittance over the sky
+  float sunlit = sClouds[0].y > 0.0 ? sClouds[0].x / sClouds[0].y : 1.0;
   // the ground: lit by the sun and the sky, a Lambertian reflector
   vec3 sunT = sampleLut(pc.texTransmittance, pc.samp, transmittanceUv(r, sunDir.y));
-  vec3 Lg = pc.groundAlbedo.rgb / PI * (sunT * (max(sunDir.y, 0.0) * pc.groundAlbedo.w) + sUp[0]);
+  vec3 Lg = pc.groundAlbedo.rgb / PI * (sunT * (max(sunDir.y, 0.0) * pc.groundAlbedo.w * sunlit) + sUp[0]);
   for (uint i = t; i < kDirs; i += 256u) {
     vec3 d = direction(i);
     if (raySphere(ro, d, kRb) > 0.0) {
