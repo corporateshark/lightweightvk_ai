@@ -4369,14 +4369,18 @@ float skyShare(float a, float b) {
   return 0.52 * exp(-0.43 * a) + 1.2 * (b + 1.0) / (a + b + 2.0) * (1.0 - exp(-1.49 * a)) * (1.0 - exp(-0.28 * (a + b)));
 }
 
-// the sunlight scattered by the cloud more than once (isotropic), per unit irradiance: tauSun = optical depth towards the
-// sun, tauUp/tauDown = vertical optical depths of the cloud above and below, mu0 = sine of the sun's elevation (fitted to
-// a slab). A cumulus is no slab: the light diffusing in through its top has to cross the cloud sideways to reach the flank
+// the sunlight scattered by the cloud more than once, per unit irradiance: tauSun = optical depth towards the sun,
+// tauUp/tauDown = vertical optical depths of the cloud above and below, mu0 = sine of the sun's elevation, mu = the cosine
+// between the view and the sun (fitted to a slab). The low orders keep some of the droplets' forward peak: a lobe that
+// fades with the depth towards the sun (thin cloud glows around the sun; the diffusion is isotropic; a Monte Carlo slab).
+// A cumulus is no slab: the light diffusing in through its top has to cross the cloud sideways to reach the flank
 // turned away from the sun. There the path towards the sun is longer than through a slab (tauSun * mu0 > tauUp), and the
 // diffused light falls off with that excess (diffusion: about inversely with the distance, the transport mean free path
 // is ~7 optical depths: 1 / (1 - g))
-float sunMultiple(float tauSun, float tauUp, float tauDown, float mu0) {
-  float lowOrders = 0.96 * exp(-0.39 * tauSun) * (1.0 - exp(-0.72 * (tauUp + tauDown)));
+float sunMultiple(float tauSun, float tauUp, float tauDown, float mu0, float mu) {
+  float forward = 0.4 * exp(-0.2 * tauSun);
+  float lowOrders = 0.96 * exp(-0.39 * tauSun) * (1.0 - exp(-0.72 * (tauUp + tauDown))) *
+                    (1.0 - forward + forward * 4.0 * PI * henyeyGreenstein(mu, 0.8));
   float diffusion = 7.9 * pow(mu0, 1.38) * (tauDown + 0.5) / (tauUp + tauDown + 1.0) * (1.0 - exp(-0.56 * tauUp));
   float lateral = max(tauSun * mu0 - tauUp, 0.0);
   return (lowOrders + diffusion / (1.0 + lateral / 7.0)) / (4.0 * PI);
@@ -4578,7 +4582,7 @@ void main() {
             // the vertical optical depths of the cloud above and below (coarse, out to 900 m, finer close by)
             float tauUp = verticalDepth(c, p, thickness, 1.0);
             float tauDown = verticalDepth(c, p, thickness, -1.0);
-            sun = E * (phase0 * exp(-tau) + sunMultiple(tau, tauUp, tauDown, mu0)) * (1.0 - deck);
+            sun = E * (phase0 * exp(-tau) + sunMultiple(tau, tauUp, tauDown, mu0, mu)) * (1.0 - deck);
             ambient = (skyAbove * skyShare(tauUp, tauDown) + skyBelow * skyShare(tauDown, tauUp)) * (1.0 - deck);
           }
           if (deck > 0.0) {
